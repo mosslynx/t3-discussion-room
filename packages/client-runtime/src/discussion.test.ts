@@ -25,11 +25,14 @@ import {
   discussionReplyStep,
   discussionStageReviewStep,
   resolveDiscussionStageReviewForThread,
+  type DiscussionHistoryMeta,
   type DiscussionImplementationLink,
   type DiscussionInput,
   type DiscussionMessage,
+  type DiscussionTurnIndexEntry,
   type ServerProvider,
   type WorkflowRun,
+  type WorkflowRunDetail,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import { mSource } from "gt-i18n";
@@ -78,6 +81,8 @@ import {
   discussionFindResult,
   discussionFindRevealTargets,
   discussionIndependentPriorRoundCount,
+  discussionInheritedContextCount,
+  discussionInheritedContextCounts,
   discussionInput,
   discussionLifecycleStatus,
   discussionMemberAccent,
@@ -90,13 +95,17 @@ import {
   discussionMentionedSkills,
   discussionMentions,
   discussionMessageAudience,
+  discussionNextTurn,
   discussionOutlineTurns,
   discussionPlainSummary,
+  discussionPublicTurnCount,
   discussionQueuedCancelDraftRestore,
   discussionQueuedSummary,
   discussionQuotePreview,
   discussionReplyChainPreview,
   discussionReplyTo,
+  discussionResolveReferencedQuote,
+  discussionResolveReferencedSource,
   discussionRunningScopes,
   discussionSendActionMode,
   discussionSources,
@@ -110,6 +119,7 @@ import {
   discussionViewItems,
   discussionVisibleTurnFromRects,
   discussionWorkLabel,
+  effectiveDiscussionReviewTurns,
   findDiscussionMemberMentions,
   findDiscussionSourceFromMessages,
   findDiscussionSourcesFromMessages,
@@ -153,6 +163,7 @@ import {
   resolveDiscussionTurnDeliveries,
   resolveNewDiscussionProjects,
   searchSidebarDiscussions,
+  selectDiscussionImplementationTargetTurn,
   setDiscussionProcessOverrides,
   shareSelection,
   shouldShowDiscussionScrollToBottom,
@@ -3909,5 +3920,530 @@ describe("client-runtime discussion logic", () => {
     expect(multiRoundResolved.byTurn.get(1)?.[0]?.canReview).toBe(false);
     expect(multiRoundResolved.byTurn.get(1)?.[0]?.canContinue).toBe(false);
     expect(multiRoundResolved.continueCandidates).toEqual([]);
+  });
+
+  it("supports bounded discussionHistory windows across timeline, outline, branches, members, collapse, and cross-turn quotes", () => {
+    const baseInput = discussionInput(
+      PROJ_A,
+      SHA,
+      "Initial round 0 question",
+      "chat",
+      [codex, agy],
+      names,
+    )!;
+    const allMembers = baseInput.participants;
+    const allModels = allMembers.map(({ model }) => ({ model }));
+    const chatInput: DiscussionInput = {
+      ...baseInput,
+      chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+    };
+    const turnIndex: DiscussionTurnIndexEntry[] = [
+      {
+        turn: 0,
+        visibility: "public",
+        scope: "public",
+        automatic: false,
+        questionPreview: "Initial round 0 question",
+        startedAt: "2026-06-01T10:00:00.000Z",
+        endedAt: "2026-06-01T10:00:30.000Z",
+        replyCount: 2,
+        hasSummary: true,
+        summaryStatus: "completed",
+        isRunning: false,
+        hasEffectiveReview: true,
+      },
+      {
+        turn: 1,
+        visibility: "single",
+        audience: [0],
+        scope: "0",
+        automatic: false,
+        questionPreview: "Private unloaded check",
+        startedAt: "2026-06-01T10:01:00.000Z",
+        endedAt: null,
+        replyCount: 1,
+        hasSummary: false,
+        isRunning: true,
+      },
+      {
+        turn: 2,
+        visibility: "public",
+        scope: "public",
+        automatic: false,
+        questionPreview: "Public loaded round 2",
+        startedAt: "2026-06-01T10:02:00.000Z",
+        endedAt: "2026-06-01T10:02:30.000Z",
+        replyCount: 2,
+        hasSummary: false,
+        isRunning: false,
+      },
+      {
+        turn: 3,
+        visibility: "public",
+        scope: "public",
+        automatic: false,
+        questionPreview: "Public loaded round 3",
+        startedAt: "2026-06-01T10:03:00.000Z",
+        endedAt: "2026-06-01T10:03:30.000Z",
+        replyCount: 2,
+        hasSummary: false,
+        isRunning: false,
+      },
+      {
+        turn: 4,
+        visibility: "public",
+        scope: "public",
+        automatic: false,
+        questionPreview: "Public loaded round 4",
+        startedAt: "2026-06-01T10:04:00.000Z",
+        endedAt: "2026-06-01T10:04:30.000Z",
+        replyCount: 2,
+        hasSummary: false,
+        isRunning: false,
+      },
+    ];
+    const history: DiscussionHistoryMeta = {
+      totalTurns: 5,
+      loadedTurns: [2, 3, 4],
+      oldestLoadedTurn: 2,
+      hasMoreEarlier: true,
+      turnIndex,
+      memberLatestThreads: [
+        {
+          member: 0,
+          scope: "public",
+          threadId: ThreadId.make("t-0-0"),
+          environmentId: ENV_LOCAL,
+          turn: 0,
+          status: "completed",
+          completedPublic: true,
+        },
+        {
+          member: 0,
+          scope: "0",
+          threadId: ThreadId.make("t-1-0"),
+          environmentId: ENV_LOCAL,
+          turn: 1,
+          status: "completed",
+        },
+      ],
+    };
+
+    // Steps include cross-turn quoted step `reply-0-0-0` (turn 0 is NOT in loadedTurns) plus turns 2..4.
+    const quotedStep = makeStep("reply-0-0-0", "t-0-0", "Quoted insight from turn 0");
+    const steps: WorkflowStep[] = [
+      quotedStep,
+      makeStep(discussionMessageStep(2), null, {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Public loaded round 2",
+        models: allModels,
+        members: allMembers,
+      }),
+      makeStep("reply-2-0-0", "t-2-0", "Codex turn 2"),
+      makeStep("reply-2-0-1", "t-2-1", "AGY turn 2"),
+      makeStep(discussionMessageStep(3), null, {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Public loaded round 3",
+        models: allModels,
+        members: allMembers,
+      }),
+      makeStep("reply-3-0-0", "t-3-0", "Codex turn 3"),
+      makeStep("reply-3-0-1", "t-3-1", "AGY turn 3"),
+      makeStep(discussionMessageStep(4), null, {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: ["reply-0-0-0"],
+        question: "Public loaded round 4",
+        models: allModels,
+        members: allMembers,
+      }),
+      makeStep("reply-4-0-0", "t-4-0", "Codex turn 4"),
+      makeStep("reply-4-0-1", "t-4-1", "AGY turn 4"),
+    ];
+
+    const timeline = discussionTimeline(chatInput, steps, history);
+    // Turn 0 is not in loadedTurns so quotedStep does not spawn a partial turn 0.
+    expect(timeline.map((item) => item.turn)).toEqual([2, 3, 4]);
+
+    const detail = {
+      run: makeRun("run-hist", { status: "running", title: "Discussion" }),
+      input: baseInput,
+      steps,
+      discussionHistory: history,
+    } as unknown as WorkflowRunDetail;
+    expect(discussionNextTurn(detail, timeline)).toBe(5);
+
+    // Tightened process collapse default: turn 2 is 2+ rounds behind latest (4) so it collapses even without summary;
+    // turn 3 is 1 round behind latest (4) with 2 replies and no summary so it stays expanded.
+    const collapsible = discussionCollapsibleProcessState({
+      allTimeline: timeline,
+      memberCount: allMembers.length,
+      steps,
+      processOpenOverrides: new Map(),
+      latestAllTurn: 4,
+      runEnded: false,
+      runStatus: "waiting",
+    });
+    expect(collapsible.collapsibleTurns).toEqual([2, 3, 4]);
+    expect(collapsible.expandedTurns).toEqual([3, 4]);
+
+    // Outline includes unloaded turns 0 and 1 from turnIndex alongside loaded turns 2..4.
+    const outline = discussionOutlineTurns(timeline, steps, allMembers, history);
+    expect(outline.map((item) => [item.turn, item.loaded, item.replyCount])).toEqual([
+      [0, false, 2],
+      [1, false, 1],
+      [2, true, 2],
+      [3, true, 2],
+      [4, true, 2],
+    ]);
+    expect(outline[0]?.summary).toEqual({ status: "completed", hasContent: true });
+
+    // Branches, counts, running scopes, title, impl target, and review turns all honor history.
+    expect(discussionBranchSummaries(timeline, allMembers.length, history)).toEqual([
+      { audience: [0], count: 1 },
+    ]);
+    expect(discussionPublicTurnCount(timeline, history)).toBe(4);
+    expect(discussionIndependentPriorRoundCount(timeline, history)).toBe(4);
+    expect([...discussionRunningScopes(timeline, allMembers.length, true, history)]).toEqual(["0"]);
+    expect(
+      resolveDiscussionPublicTitle({
+        mode: "chat",
+        runTitle: "Private initial title",
+        publicTurns: [],
+        discussionHistory: {
+          turnIndex: [
+            {
+              ...turnIndex[0]!,
+              visibility: "single",
+              audience: [0],
+              scope: "0",
+              questionPreview: "Private initial title",
+            },
+            {
+              turn: 1,
+              visibility: "public",
+              scope: "public",
+              automatic: false,
+              questionPreview: "First unloaded public question",
+              startedAt: "2026-06-01T10:01:00.000Z",
+              endedAt: "2026-06-01T10:01:30.000Z",
+              replyCount: 2,
+              hasSummary: false,
+              isRunning: false,
+            },
+          ],
+        },
+      }),
+    ).toBe("First unloaded public question");
+    expect(
+      selectDiscussionImplementationTargetTurn(timeline, steps, allMembers.length, history)?.turn,
+    ).toBe(4);
+    expect(effectiveDiscussionReviewTurns(steps, history).has(0)).toBe(true);
+
+    // Member summaries & compact targets resolve unloaded private scope thread from memberLatestThreads,
+    // while keeping unstarted member 1's private thread null (no fallback to public).
+    const privateMembers = discussionActiveMemberSummaries({
+      allTimeline: timeline,
+      audience: [0],
+      participants: allMembers,
+      selections: [codex, agy],
+      discussionEnvironmentId: ENV_LOCAL,
+      runActive: true,
+      discussionHistory: history,
+    });
+    expect(privateMembers[0]?.threadRef?.threadId).toBe(ThreadId.make("t-1-0"));
+    expect(privateMembers[0]?.hasScopedThread).toBe(true);
+    expect(privateMembers[1]?.threadRef).toBeNull();
+    expect(privateMembers[1]?.hasScopedThread).toBe(false);
+    expect(
+      discussionCompactMemberTarget({
+        scopedTimeline: [],
+        allTimeline: timeline,
+        participants: allMembers,
+        selections: [codex, agy],
+        discussionEnvironmentId: ENV_LOCAL,
+        runActive: true,
+        memberIndex: 0,
+        audience: [0],
+        discussionHistory: history,
+      })?.threadRef?.threadId,
+    ).toBe(ThreadId.make("t-1-0"));
+
+    // Memory eligibility sees completed public history from memberLatestThreads even when turns were unloaded.
+    const memoryEligibility = resolveDiscussionMemberMemoryEligibility(chatInput, [], {
+      discussionHistory: history,
+    });
+    expect(memoryEligibility.get(0)?.eligible).toBe(true);
+    expect(memoryEligibility.get(0)?.threadId).toBe(ThreadId.make("t-0-0"));
+    expect(memoryEligibility.get(1)?.eligible).toBe(false);
+
+    // Cross-turn quoted/shared step resolves from stepByName even when turn 0 is unloaded.
+    const stepByName = new Map(steps.map((step) => [step.name, step]));
+    const resolvedSource = discussionResolveReferencedSource(
+      "reply-0-0-0",
+      new Map(),
+      stepByName,
+      allMembers,
+    );
+    expect(resolvedSource).toMatchObject({
+      id: "reply-0-0-0",
+      turn: 0,
+      author: "Codex",
+      text: "Quoted insight from turn 0",
+    });
+    expect(
+      discussionResolveReferencedSource("message-0", new Map(), stepByName, allMembers, chatInput),
+    ).toMatchObject({
+      id: "message-0",
+      turn: 0,
+      author: null,
+      text: "Initial round 0 question",
+    });
+    expect(discussionResolveReferencedQuote("reply-0-0-0", new Map(), stepByName)).toEqual({
+      member: 0,
+      step: quotedStep,
+    });
+  });
+
+  it("handles memberLatestThreads ordering with threadless failures, multi-pass replies, historical memberMemoryThreads, and independent inherited context counts", () => {
+    const baseInput = discussionInput(
+      PROJ_A,
+      SHA,
+      "Public root question",
+      "chat",
+      [codex, agy, claude],
+      names,
+    )!;
+    const allMembers = baseInput.participants;
+    const allModels = allMembers.map(({ model }) => ({ model }));
+    const chatInput: DiscussionInput = {
+      ...baseInput,
+      chat: { visibility: "public", recipients: [0, 1, 2], automatic: false, quotes: [] },
+    };
+
+    // P2-3: Out-of-order cross-channel loading + threadless newer failure + multi-pass ordering + completedPublic guard.
+    const stepsForMembers: WorkflowStep[] = [
+      makeStep(discussionMessageStep(2), null, {
+        visibility: "public",
+        recipients: [0, 1, 2],
+        automatic: true,
+        followUps: 2,
+        quotes: [],
+        question: "Loaded earlier public round 2",
+        models: allModels,
+        members: allMembers,
+      }),
+      makeStep("reply-2-0-0", "t-2-0-pub", "Codex public turn 2 pass 0"),
+      makeStep("reply-2-0-1", "t-2-1-pub", "AGY public turn 2 pass 0"),
+    ];
+    const memberHistory: Pick<DiscussionHistoryMeta, "loadedTurns" | "memberLatestThreads"> = {
+      loadedTurns: [2],
+      memberLatestThreads: [
+        // Member 0: Turn 10 private failure (newer than loaded Turn 2 public reply!)
+        {
+          member: 0,
+          scope: "0",
+          threadId: ThreadId.make("t-10-0-priv"),
+          environmentId: ENV_LOCAL,
+          turn: 10,
+          pass: 0,
+          status: "failed",
+        },
+        // Member 0: older completedPublic entry at Turn 2 must NOT overwrite Turn 10 status or thread.
+        {
+          member: 0,
+          scope: "public",
+          threadId: ThreadId.make("t-2-0-pub"),
+          environmentId: ENV_LOCAL,
+          turn: 2,
+          pass: 0,
+          status: "completed",
+          completedPublic: true,
+        },
+        // Member 1: latest threaded reply at Turn 5 completed, plus newer threadless Turn 10 failure!
+        {
+          member: 1,
+          scope: "public",
+          threadId: ThreadId.make("t-5-1-pub"),
+          environmentId: ENV_LOCAL,
+          turn: 5,
+          pass: 0,
+          status: "completed",
+          latestStatus: "failed",
+          latestStatusTurn: 10,
+          latestStatusPass: 0,
+        },
+        // Member 1: same-turn higher pass in public (pass 1 running beats pass 0).
+        {
+          member: 2,
+          scope: "public",
+          threadId: ThreadId.make("t-6-2-p0"),
+          environmentId: ENV_LOCAL,
+          turn: 6,
+          pass: 0,
+          status: "completed",
+          completedPublic: true,
+        },
+        {
+          member: 2,
+          scope: "public",
+          threadId: ThreadId.make("t-6-2-p1"),
+          environmentId: ENV_LOCAL,
+          turn: 6,
+          pass: 1,
+          status: "failed",
+        },
+      ],
+    };
+
+    const memberTimeline = discussionTimeline(chatInput, stepsForMembers, memberHistory);
+    const activePublic = discussionActiveMemberSummaries({
+      allTimeline: memberTimeline,
+      audience: null,
+      participants: allMembers,
+      selections: [codex, agy, claude],
+      discussionEnvironmentId: ENV_LOCAL,
+      runActive: true,
+      discussionHistory: memberHistory,
+    });
+    // Member 0 keeps Turn 10 failed status (not overwritten by loaded Turn 2) and public threadRef from Turn 2.
+    expect(activePublic[0]?.status).toBe("failed");
+    expect(activePublic[0]?.threadRef?.threadId).toBe(ThreadId.make("t-2-0-pub"));
+    // Member 1 preserves Turn 5 threadRef AND Turn 10 threadless failed status.
+    expect(activePublic[1]?.status).toBe("failed");
+    expect(activePublic[1]?.threadRef?.threadId).toBe(ThreadId.make("t-5-1-pub"));
+    // Member 2 picks Turn 6 pass 1 over pass 0 (and completedPublic pass 0 never overwrites pass 1).
+    expect(activePublic[2]?.status).toBe("failed");
+    expect(activePublic[2]?.threadRef?.threadId).toBe(ThreadId.make("t-6-2-p1"));
+
+    // P2-4: Historical 21-turn repro (member 0 replied Turn 2 & Turn 18, throughTurn = 12 -> eligible from Turn 2;
+    // member 1 has no public reply; member 2 has only private reply; removed member index 3 ignored cleanly).
+    const eligibility = resolveDiscussionMemberMemoryEligibility(chatInput, [], {
+      throughTurn: 12,
+      discussionHistory: {
+        memberLatestThreads: [
+          {
+            member: 0,
+            scope: "public",
+            threadId: ThreadId.make("t-18-0"),
+            environmentId: ENV_LOCAL,
+            turn: 18,
+            pass: 0,
+            status: "completed",
+            completedPublic: true,
+          },
+          {
+            member: 2,
+            scope: "2",
+            threadId: ThreadId.make("t-4-2-priv"),
+            environmentId: ENV_LOCAL,
+            turn: 4,
+            pass: 0,
+            status: "completed",
+          },
+        ],
+        memberMemoryThreads: [
+          {
+            member: 0,
+            scope: "public",
+            threadId: ThreadId.make("t-2-0"),
+            environmentId: ENV_LOCAL,
+            turn: 2,
+            pass: 1,
+            status: "completed",
+            completedPublic: true,
+          },
+          {
+            member: 3,
+            scope: "public",
+            threadId: ThreadId.make("t-2-3-removed"),
+            environmentId: ENV_LOCAL,
+            turn: 2,
+            pass: 0,
+            status: "completed",
+            completedPublic: true,
+          },
+        ],
+      },
+    });
+    expect(eligibility.get(0)).toMatchObject({
+      eligible: true,
+      latestPublicTurn: 2,
+      latestPublicPass: 1,
+      threadId: ThreadId.make("t-2-0"),
+    });
+    expect(eligibility.get(1)?.eligible).toBe(false);
+    expect(eligibility.get(2)?.eligible).toBe(false);
+    expect(eligibility.get(3)).toBeUndefined();
+
+    // P2-7: Independent turn where A(0) replied, B(1) passed ([[PASS]]), C(2) failed ->
+    // A count is 1, B & C count are 0 across unloaded, loaded, and group states, including 0-public-turn rooms!
+    const indepSteps: WorkflowStep[] = [
+      makeStep("reply-0-0-0", "t-indep-0", "A valid answer"),
+      makeStep("reply-0-0-1", "t-indep-1", DISCUSSION_PASS),
+      makeStep("reply-0-0-2", null, null, { status: "failed" }),
+    ];
+    const indepInput: DiscussionInput = {
+      ...baseInput,
+      chat: { visibility: "independent", recipients: [0, 1, 2], automatic: false, quotes: [] },
+    };
+    const indepHistoryUnloaded: Pick<DiscussionHistoryMeta, "loadedTurns" | "turnIndex"> = {
+      loadedTurns: [],
+      turnIndex: [
+        {
+          turn: 0,
+          visibility: "independent",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Independent check",
+          startedAt: "2026-06-01T10:00:00.000Z",
+          endedAt: "2026-06-01T10:00:30.000Z",
+          replyCount: 1,
+          hasSummary: false,
+          isRunning: false,
+          independentReplyMembers: [0],
+        },
+      ],
+    };
+    const unloadedTimeline = discussionTimeline(indepInput, [], indepHistoryUnloaded);
+    const loadedHistory: Pick<DiscussionHistoryMeta, "loadedTurns" | "turnIndex"> = {
+      ...indepHistoryUnloaded,
+      loadedTurns: [0],
+    };
+    const loadedTimeline = discussionTimeline(indepInput, indepSteps, loadedHistory);
+
+    // Unloaded state (0 public turns, 1 unloaded independent turn for member 0 only)
+    expect(discussionInheritedContextCounts(unloadedTimeline, [0], indepHistoryUnloaded)).toEqual({
+      total: 1,
+      publicCount: 0,
+      independentCount: 1,
+      unloadedTotal: 1,
+      unloadedPublicCount: 0,
+      unloadedIndependentCount: 1,
+    });
+    expect(discussionInheritedContextCount(unloadedTimeline, indepHistoryUnloaded, [1])).toBe(0);
+    expect(discussionInheritedContextCount(unloadedTimeline, indepHistoryUnloaded, [2])).toBe(0);
+    // Group chat never inherits independent turns.
+    expect(discussionInheritedContextCount(unloadedTimeline, indepHistoryUnloaded, [0, 1])).toBe(0);
+
+    // Loaded state matches unloaded counts identically (and unloadedTotal drops to 0).
+    expect(discussionInheritedContextCounts(loadedTimeline, [0], loadedHistory)).toEqual({
+      total: 1,
+      publicCount: 0,
+      independentCount: 1,
+      unloadedTotal: 0,
+      unloadedPublicCount: 0,
+      unloadedIndependentCount: 0,
+    });
+    expect(discussionInheritedContextCount(loadedTimeline, loadedHistory, [1])).toBe(0);
+    expect(discussionInheritedContextCount(loadedTimeline, loadedHistory, [2])).toBe(0);
+    expect(discussionInheritedContextCount(loadedTimeline, loadedHistory, [0, 1])).toBe(0);
   });
 });

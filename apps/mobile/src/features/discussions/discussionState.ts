@@ -443,7 +443,7 @@ const discussionSourceCandidatesAtom = Atom.family((key: string) => {
   const [environmentId, runIds] = JSON.parse(key) as [EnvironmentId, ReadonlyArray<string>];
   return Atom.make((get): ReadonlyArray<DiscussionSourceCandidateQueryResult> =>
     runIds.map((runId) => {
-      const result = get(serverEnvironment.workflowRun({ environmentId, input: { runId } }));
+      const result = get(serverEnvironment.discussionRun({ environmentId, runId }));
       return {
         runId,
         detail: AsyncResult.getOrElse(result, () => null),
@@ -767,19 +767,27 @@ export async function fetchFreshDiscussionDetail(
   | { readonly ok: true; readonly detail: WorkflowRunDetail }
   | { readonly ok: false; readonly interrupted: boolean; readonly cause: unknown }
 > {
-  const result = await executeAtomQuery(
-    appAtomRegistry,
-    serverEnvironment.workflowRun({ environmentId, input: { runId } }),
-    { refresh: true, reportFailure: false },
-  );
-  if (result._tag === "Failure") {
-    return {
-      ok: false,
-      interrupted: isAtomCommandInterrupted(result),
-      cause: result.cause,
-    };
+  const detailAtom = serverEnvironment.discussionRun({ environmentId, runId });
+  const unmount = appAtomRegistry.mount(detailAtom);
+  try {
+    const current = appAtomRegistry.get(detailAtom);
+    if (current._tag !== "Initial" && !current.waiting) {
+      serverEnvironment.refreshDiscussionRun(appAtomRegistry, { environmentId, runId });
+    }
+    const result = await executeAtomQuery(appAtomRegistry, detailAtom, {
+      reportFailure: false,
+    });
+    if (result._tag === "Failure") {
+      return {
+        ok: false,
+        interrupted: isAtomCommandInterrupted(result),
+        cause: result.cause,
+      };
+    }
+    return { ok: true, detail: result.value };
+  } finally {
+    unmount();
   }
-  return { ok: true, detail: result.value };
 }
 
 function dismissDeletedDiscussionIfActive(environmentId: EnvironmentId, runId: string): void {
@@ -985,7 +993,7 @@ export function useDiscussionActions() {
         : Option.getOrNull(
             AsyncResult.value(
               appAtomRegistry.get(
-                serverEnvironment.workflowRun({ environmentId, input: { runId: run.runId } }),
+                serverEnvironment.discussionRun({ environmentId, runId: run.runId }),
               ),
             ),
           )?.discussion;

@@ -54,7 +54,7 @@ function DiscussionLinkRedirect() {
     ) ?? null;
   const detail = useEnvironmentQuery(
     workflowsEnabled && cachedRun === null
-      ? serverEnvironment.workflowRun({ environmentId, input: { runId } })
+      ? serverEnvironment.discussionRun({ environmentId, runId })
       : null,
   );
 

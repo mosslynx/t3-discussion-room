@@ -109,9 +109,7 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
     reportFailure: false,
   });
   const [mutatingLifecycle, setMutatingLifecycle] = useState(false);
-  const detail = useEnvironmentQuery(
-    serverEnvironment.workflowRun({ environmentId, input: { runId } }),
-  );
+  const detail = useEnvironmentQuery(serverEnvironment.discussionRun({ environmentId, runId }));
   const data = detail.data;
   const { validDiscussion: isValidDiscussion, linkedThread: isThreadLinkedInDetail } =
     isDiscussionRoomDetailValidForThread({
@@ -201,7 +199,8 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
   const roster = input && data ? resolveDiscussionRoster(input.participants, data.steps) : null;
   const members = roster?.participants ?? [];
   const removedMembers = roster?.removedMembers ?? [];
-  const timeline = input && data ? discussionTimeline(input, data.steps) : [];
+  const timeline =
+    input && data ? discussionTimeline(input, data.steps, data.discussionHistory) : [];
   const latest = timeline.at(-1)?.message;
   const selections: ReadonlyArray<ModelSelection> = roster
     ? roster.participants.map((participant, index) => {
@@ -250,6 +249,7 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
         runTitle: data.run.title,
         publicTurns,
         fallbackTitle: gt`Multi-agent discussion`,
+        discussionHistory: data.discussionHistory,
       })
     : gt`Multi-agent discussion`;
 
@@ -435,6 +435,7 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
       effortDisplay={settings.effortDisplay}
       timeline={timeline}
       steps={data?.steps}
+      discussionHistory={data?.discussionHistory}
       runStartedAt={data?.run.startedAt}
       onJumpToTarget={handleJumpToTarget}
       runActive={data !== null && !ended}

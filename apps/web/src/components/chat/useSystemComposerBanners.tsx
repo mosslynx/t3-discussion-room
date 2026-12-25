@@ -15,6 +15,7 @@ import {
   resolveDiscussionStageReviewRerunPlan,
   resolveStageReviewActiveStepThreadRefs,
   resolveStageReviewReplyProgress,
+  selectDiscussionImplementationTargetTurn,
 } from "@t3tools/client-runtime/discussion";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -381,6 +382,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
                   discussionTimeline(
                     resolvedDiscussionBackLink.detail.discussion,
                     resolvedDiscussionBackLink.detail.steps,
+                    resolvedDiscussionBackLink.detail.discussionHistory,
                   ),
                   resolveDiscussionRoster(
                     resolvedDiscussionBackLink.detail.discussion.participants,
@@ -389,6 +391,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
                 )
               : [],
             fallbackTitle: gt`Discussion`,
+            discussionHistory: resolvedDiscussionBackLink.detail.discussionHistory,
           }),
         ) || gt`Discussion`
       : discussionDisplayTitle(resolvedDiscussionBackLink.remembered.title) || gt`Discussion`
@@ -462,19 +465,28 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     ) {
       return;
     }
-    const publicTurns = resolvedDiscussionBackLink.detail.discussion
-      ? collectDiscussionPublicTurns(
-          discussionTimeline(
-            resolvedDiscussionBackLink.detail.discussion,
-            resolvedDiscussionBackLink.detail.steps,
-          ),
-          resolveDiscussionRoster(
-            resolvedDiscussionBackLink.detail.discussion.participants,
-            resolvedDiscussionBackLink.detail.steps,
-          ).participants.length,
+    const detailTimeline = resolvedDiscussionBackLink.detail.discussion
+      ? discussionTimeline(
+          resolvedDiscussionBackLink.detail.discussion,
+          resolvedDiscussionBackLink.detail.steps,
+          resolvedDiscussionBackLink.detail.discussionHistory,
         )
       : [];
-    const targetTurn = publicTurns.at(-1)?.turn ?? resolvedDiscussionBackLink.link?.turn ?? 0;
+    const participantCount = resolvedDiscussionBackLink.detail.discussion
+      ? resolveDiscussionRoster(
+          resolvedDiscussionBackLink.detail.discussion.participants,
+          resolvedDiscussionBackLink.detail.steps,
+        ).participants.length
+      : undefined;
+    const targetTurn =
+      selectDiscussionImplementationTargetTurn(
+        detailTimeline,
+        resolvedDiscussionBackLink.detail.steps,
+        participantCount,
+        resolvedDiscussionBackLink.detail.discussionHistory,
+      )?.turn ??
+      resolvedDiscussionBackLink.link?.turn ??
+      0;
     setRearmingStageReview(true);
     await rearmDiscussionStageReview({
       environmentId: resolvedDiscussionBackLink.environmentId,

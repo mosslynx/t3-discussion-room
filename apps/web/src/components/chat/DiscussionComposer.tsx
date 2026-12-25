@@ -1,5 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
+import {
+  EMPTY_DISCUSSION_HISTORY_OVERLAY,
+  parseDiscussionPerTurnStepNumber,
+  resolveDiscussionHistoryViewState,
+  type DiscussionLoadEarlierOptions,
+} from "@t3tools/client-runtime/state/discussion-history";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { Atom } from "effect/reactivity";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -192,19 +199,23 @@ import {
   discussionFindResult,
   discussionFindRevealTargets,
   discussionIndependentPriorRoundCount,
+  discussionInheritedContextCounts,
   discussionInput,
   discussionMentionedSkills,
   discussionMembers,
   discussionMentions,
+  discussionNextTurn,
   discussionPlainSummary,
   discussionQueuedCancelDraftRestore,
   discussionQueuedSummary,
   discussionQuotePreview,
+  discussionResolveReferencedSource,
   discussionSearchParamValue,
   discussionSendActionMode,
   discussionSummaryMarkdown,
   discussionTimeline,
   discussionSources,
+  discussionTurnSummary,
   discussionUnsupportedSlashCommand,
   discussionViewItems,
   formatDiscussionQueuedScope,
@@ -217,6 +228,7 @@ import {
   resolveDiscussionLinkableImplementations,
   resolveDiscussionPublicTitle,
   resolveDiscussionReviewStagedState,
+  resolvePendingDiscussionShares,
   selectDiscussionImplementationTargetTurn,
   setDiscussionProcessOverrides,
   type DiscussionActiveMemberSummary,
@@ -310,6 +322,337 @@ function useStablePromptTokenOptions(
 }
 
 const EMPTY_SHARES: readonly string[] = [];
+const EMPTY_STEP_MAP: ReadonlyMap<string, WorkflowRunDetail["steps"][number]> = new Map();
+const EMPTY_DISCUSSION_HISTORY_OVERLAY_ATOM = Atom.make(EMPTY_DISCUSSION_HISTORY_OVERLAY);
+
+interface PendingShareResolverState {
+  readonly inFlightKeys: Set<string>;
+  selectedScopeIds: Set<string>;
+}
+
+let nextPendingShareResolverId = 0;
+const pendingShareResolversByInstance = new Map<number, PendingShareResolverState>();
+
+export async function resolveDiscussionImplementSummary<
+  TResult extends
+    | { readonly _tag: "Success"; readonly value: WorkflowRunDetail | null }
+    | { readonly _tag: "Failure"; readonly cause: unknown },
+>(params: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly data: WorkflowRunDetail;
+  readonly targetTurn: number;
+  readonly knownSummaryMarkdown?: string | null | undefined;
+  readonly formatSummaryMarkdown: (
+    summary: DiscussionRoundSummary | null | undefined,
+  ) => string | null;
+  readonly ensureTurnLoaded: (args: {
+    readonly environmentId: EnvironmentId;
+    readonly input: {
+      readonly runId: string;
+      readonly turn: number;
+      readonly forceReload?: boolean | undefined;
+    };
+  }) => Promise<TResult>;
+}): Promise<
+  | { readonly ok: true; readonly summaryMarkdown: string | null }
+  | { readonly ok: false; readonly result: Extract<TResult, { readonly _tag: "Failure" }> }
+> {
+  const {
+    environmentId,
+    runId,
+    data,
+    targetTurn,
+    knownSummaryMarkdown,
+    formatSummaryMarkdown,
+    ensureTurnLoaded,
+  } = params;
+  const turnEntry = data.discussionHistory?.turnIndex.find((entry) => entry.turn === targetTurn);
+  const localSummary = discussionTurnSummary(data.steps, targetTurn);
+  if (turnEntry === undefined) {
+    const resolvedLocalMarkdown =
+      knownSummaryMarkdown ??
+      (localSummary.status === "completed" ? formatSummaryMarkdown(localSummary.summary) : null);
+    return { ok: true, summaryMarkdown: resolvedLocalMarkdown };
+  }
+  const missingCompletedSummary =
+    localSummary.status !== "completed" &&
+    turnEntry.hasSummary &&
+    turnEntry.summaryStatus === "completed";
+  const result = await ensureTurnLoaded({
+    environmentId,
+    input: {
+      runId,
+      turn: targetTurn,
+      ...(missingCompletedSummary ? { forceReload: true } : {}),
+    },
+  });
+  if (result._tag === "Failure") {
+    return {
+      ok: false,
+      result: result as Extract<TResult, { readonly _tag: "Failure" }>,
+    };
+  }
+  const reconciledSummary = result.value
+    ? discussionTurnSummary(result.value.steps, targetTurn)
+    : null;
+  return {
+    ok: true,
+    summaryMarkdown:
+      reconciledSummary?.status === "completed"
+        ? formatSummaryMarkdown(reconciledSummary.summary)
+        : null,
+  };
+}
+
+export function usePendingDiscussionShareResolution(params: {
+  readonly environmentId: EnvironmentId;
+  readonly activeRunId: string | null;
+  readonly scope: string;
+  readonly sources: readonly DiscussionSource[];
+  readonly stepByName: ReadonlyMap<string, WorkflowRunDetail["steps"][number]>;
+  readonly members: ReadonlyArray<{ readonly name: string }>;
+  readonly discussionInput: WorkflowRunDetail["discussion"];
+  readonly canFetchMissing: boolean;
+  readonly ensureTurnLoaded: (args: {
+    readonly environmentId: EnvironmentId;
+    readonly input: { readonly runId: string; readonly turn: number };
+  }) => Promise<
+    | { readonly _tag: "Success"; readonly value: WorkflowRunDetail | null }
+    | { readonly _tag: "Failure"; readonly cause: unknown }
+  >;
+}) {
+  const {
+    environmentId,
+    activeRunId,
+    scope,
+    sources,
+    stepByName,
+    members,
+    discussionInput: input,
+    canFetchMissing,
+    ensureTurnLoaded,
+  } = params;
+  const [resolverInstanceId] = useState(() => {
+    nextPendingShareResolverId += 1;
+    return nextPendingShareResolverId;
+  });
+  const [sharesByScope, setSharesByScope] = useState<ReadonlyMap<string, readonly string[]>>(
+    () => new Map(),
+  );
+  const [shareSnapshotsByScope, setShareSnapshotsByScope] = useState<
+    ReadonlyMap<string, ReadonlyMap<string, DiscussionSource>>
+  >(() => new Map());
+  const [shareFetchStateByScopeId, setShareFetchStateByScopeId] = useState<
+    ReadonlyMap<string, "loading" | "failed">
+  >(() => new Map());
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifetime and cleans up per-instance pending share resolver state on unmount
+  useEffect(() => {
+    if (!pendingShareResolversByInstance.has(resolverInstanceId)) {
+      pendingShareResolversByInstance.set(resolverInstanceId, {
+        inFlightKeys: new Set(),
+        selectedScopeIds: new Set(),
+      });
+    }
+    return () => {
+      pendingShareResolversByInstance.delete(resolverInstanceId);
+    };
+  }, [resolverInstanceId]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps per-instance selected share keys synchronized so late failures only commit for still-selected sources
+  useEffect(() => {
+    const instance = pendingShareResolversByInstance.get(resolverInstanceId);
+    if (!instance) return;
+    const nextSelected = new Set<string>();
+    for (const [scopeKey, scopeIds] of sharesByScope) {
+      for (const id of scopeIds) {
+        nextSelected.add(`${scopeKey}\0${id}`);
+      }
+    }
+    instance.selectedScopeIds = nextSelected;
+  }, [resolverInstanceId, sharesByScope]);
+
+  const shares = sharesByScope.get(scope) ?? EMPTY_SHARES;
+  const clearAllShares = () => {
+    setSharesByScope(new Map());
+    setShareSnapshotsByScope(new Map());
+    setShareFetchStateByScopeId(new Map());
+  };
+  const setSharesForScope = (
+    targetScope: string,
+    ids: readonly string[],
+    snapshotSources?: readonly DiscussionSource[],
+  ) => {
+    const uniqueIds = [...new Set(ids)];
+    const previousIds = new Set(sharesByScope.get(targetScope) ?? EMPTY_SHARES);
+    setSharesByScope((previous) => {
+      const next = new Map(previous);
+      if (uniqueIds.length > 0) next.set(targetScope, uniqueIds);
+      else next.delete(targetScope);
+      return next;
+    });
+    const sourceLookup = new Map(
+      (snapshotSources ?? sources).map((source) => [source.id, source] as const),
+    );
+    setShareSnapshotsByScope((previous) => {
+      const next = new Map(previous);
+      if (uniqueIds.length === 0) {
+        next.delete(targetScope);
+        return next;
+      }
+      const existing = previous.get(targetScope);
+      const nextScopeSnapshots = new Map<string, DiscussionSource>();
+      for (const id of uniqueIds) {
+        const resolved =
+          discussionResolveReferencedSource(
+            id,
+            sourceLookup,
+            stepByName,
+            members as NonNullable<WorkflowRunDetail["discussion"]>["participants"],
+            input,
+          ) ??
+          existing?.get(id) ??
+          null;
+        if (resolved !== null) {
+          nextScopeSnapshots.set(id, resolved);
+        }
+      }
+      next.set(targetScope, nextScopeSnapshots);
+      return next;
+    });
+    const retainedIds = new Set(uniqueIds);
+    setShareFetchStateByScopeId((previous) => {
+      const prefix = `${targetScope}\0`;
+      let changed = false;
+      const next = new Map(previous);
+      for (const key of previous.keys()) {
+        if (!key.startsWith(prefix)) continue;
+        const id = key.slice(prefix.length);
+        // Clear both removed IDs and newly re-added IDs so a prior failure never sticks across remove + re-add.
+        if (!retainedIds.has(id) || !previousIds.has(id)) {
+          next.delete(key);
+          changed = true;
+        }
+      }
+      return changed ? next : previous;
+    });
+  };
+
+  const scopeFetchStates = new Map<string, "loading" | "failed">();
+  const scopePrefix = `${scope}\0`;
+  for (const [key, state] of shareFetchStateByScopeId) {
+    if (key.startsWith(scopePrefix)) {
+      scopeFetchStates.set(key.slice(scopePrefix.length), state);
+    }
+  }
+  const pendingShares = resolvePendingDiscussionShares({
+    shareIds: shares,
+    sources,
+    stepByName,
+    snapshots: shareSnapshotsByScope.get(scope),
+    members: members as NonNullable<WorkflowRunDetail["discussion"]>["participants"],
+    discussionInput: input,
+    fetchStates: scopeFetchStates,
+    canFetchMissing,
+  });
+  const missingShareKey =
+    activeRunId === null
+      ? ""
+      : pendingShares
+          .filter((item) => item.source === null && item.status !== "failed")
+          .map((item) => item.id)
+          .join("\0");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches unloaded turns per pending share independently without aborting siblings on rerender or scope switch
+  useEffect(() => {
+    if (activeRunId === null || missingShareKey.length === 0) return;
+    let instance = pendingShareResolversByInstance.get(resolverInstanceId);
+    if (instance === undefined) {
+      instance = { inFlightKeys: new Set(), selectedScopeIds: new Set() };
+      pendingShareResolversByInstance.set(resolverInstanceId, instance);
+    }
+    const { inFlightKeys } = instance;
+    const targetEnvironmentId = environmentId;
+    const targetRunId = activeRunId;
+    const targetScope = scope;
+    const targetMembers = members as NonNullable<WorkflowRunDetail["discussion"]>["participants"];
+    const targetInput = input;
+    const missingIds = missingShareKey.split("\0").filter(Boolean);
+    for (const id of missingIds) {
+      const turnNum = parseDiscussionPerTurnStepNumber(id);
+      if (turnNum === null) continue;
+      const requestKey = `${targetEnvironmentId}\0${targetRunId}\0${targetScope}\0${id}`;
+      if (inFlightKeys.has(requestKey)) continue;
+      inFlightKeys.add(requestKey);
+      const stateKey = `${targetScope}\0${id}`;
+      void ensureTurnLoaded({
+        environmentId: targetEnvironmentId,
+        input: { runId: targetRunId, turn: turnNum },
+      }).then(
+        (result) => {
+          inFlightKeys.delete(requestKey);
+          const currentInstance = pendingShareResolversByInstance.get(resolverInstanceId);
+          if (!currentInstance || !currentInstance.selectedScopeIds.has(stateKey)) return;
+          if (result._tag === "Failure") {
+            setShareFetchStateByScopeId((previous) => new Map(previous).set(stateKey, "failed"));
+            return;
+          }
+          const fetchedDetail = result.value;
+          const fetchedSteps = fetchedDetail
+            ? new Map(fetchedDetail.steps.map((step) => [step.name, step] as const))
+            : EMPTY_STEP_MAP;
+          const resolved = discussionResolveReferencedSource(
+            id,
+            new Map(),
+            fetchedSteps,
+            targetMembers,
+            fetchedDetail?.discussion ?? targetInput,
+          );
+          if (resolved !== null) {
+            setShareSnapshotsByScope((previous) => {
+              const next = new Map(previous);
+              const scopeMap = new Map(previous.get(targetScope));
+              scopeMap.set(id, resolved);
+              next.set(targetScope, scopeMap);
+              return next;
+            });
+            setShareFetchStateByScopeId((previous) => {
+              if (!previous.has(stateKey)) return previous;
+              const next = new Map(previous);
+              next.delete(stateKey);
+              return next;
+            });
+            return;
+          }
+          setShareFetchStateByScopeId((previous) => new Map(previous).set(stateKey, "failed"));
+        },
+        () => {
+          inFlightKeys.delete(requestKey);
+          const currentInstance = pendingShareResolversByInstance.get(resolverInstanceId);
+          if (!currentInstance || !currentInstance.selectedScopeIds.has(stateKey)) return;
+          setShareFetchStateByScopeId((previous) => new Map(previous).set(stateKey, "failed"));
+        },
+      );
+    }
+  }, [
+    activeRunId,
+    ensureTurnLoaded,
+    environmentId,
+    input,
+    members,
+    missingShareKey,
+    resolverInstanceId,
+    scope,
+  ]);
+
+  return {
+    sharesByScope,
+    shares,
+    pendingShares,
+    hasUnresolvedShares: pendingShares.some((item) => item.source === null),
+    hasLoadingShares: pendingShares.some((item) => item.status === "loading"),
+    setSharesForScope,
+    clearAllShares,
+  };
+}
 const EMPTY_PROCESS_OPEN_OVERRIDES: ReadonlyMap<number, boolean> = new Map();
 const EMPTY_COLLAPSIBLE_PROCESS_STATE: DiscussionCollapsibleProcessState = {
   collapsibleTurns: [],
@@ -380,11 +723,25 @@ export function DiscussionComposer({
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const input = data?.discussion;
   const roster = input && data ? resolveDiscussionRoster(input.participants, data.steps) : null;
-  const timeline = input && data ? discussionTimeline(input, data.steps) : [];
+  const timeline =
+    input && data ? discussionTimeline(input, data.steps, data.discussionHistory) : [];
   const latest = timeline.at(-1)?.message;
   const run = data?.run;
+  const activeRunId = run?.runId ?? runId;
+  const historyOverlay = useAtomValue(
+    activeRunId === null
+      ? EMPTY_DISCUSSION_HISTORY_OVERLAY_ATOM
+      : serverEnvironment.discussionHistoryOverlay({ environmentId, runId: activeRunId }),
+  );
+  const loadEarlierHistory = useAtomCommand(serverEnvironment.loadEarlierDiscussionHistory, {
+    reportFailure: false,
+  });
+  const ensureTurnLoaded = useAtomCommand(serverEnvironment.ensureDiscussionTurnLoaded, {
+    reportFailure: false,
+  });
+  const [loadingImplementTurn, setLoadingImplementTurn] = useState(false);
   const queuedDiscussion = data?.queuedDiscussion;
-  const turn = timeline.length;
+  const turn = discussionNextTurn(data, timeline);
   const ready = !run || (run.status === "waiting" && run.detail === discussionMessageStep(turn));
   const ended = !!run && run.endedAt !== null;
   const archived = !!run && !ended && isDiscussionArchived(run);
@@ -463,7 +820,7 @@ export function DiscussionComposer({
     threadsById: implementationThreadsById,
   });
   const latestReviewedTurnByThreadId = data
-    ? collectLatestReviewedTurnByThreadId(data.steps)
+    ? collectLatestReviewedTurnByThreadId(data.steps, data.discussionHistory)
     : new Map<ThreadId, number>();
   const [lastAppliedStagedAt, setLastAppliedStagedAt] = useState<number | null>(
     () => readStagedDiscussionReview(environmentId, run?.runId ?? runId)?.stagedAt ?? null,
@@ -597,9 +954,6 @@ export function DiscussionComposer({
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
     latest?.runtimeMode ?? input?.runtimeMode ?? "approval-required",
   );
-  const [sharesByScope, setSharesByScope] = useState<ReadonlyMap<string, readonly string[]>>(
-    () => new Map(),
-  );
   const [replyQuotesByScope, setReplyQuotesByScope] = useState<
     ReadonlyMap<string, readonly DiscussionDraftQuote[]>
   >(() => new Map());
@@ -713,14 +1067,36 @@ export function DiscussionComposer({
     group: gt`Group discussion`,
   };
   const scope = audience === null ? "public" : [...audience].sort((a, b) => a - b).join(",");
-  const shares = sharesByScope.get(scope) ?? EMPTY_SHARES;
-  const setSharesForScope = (targetScope: string, ids: readonly string[]) => {
-    setSharesByScope((previous) => {
-      const next = new Map(previous);
-      if (ids.length > 0) next.set(targetScope, ids);
-      else next.delete(targetScope);
-      return next;
-    });
+  const stepByName = data
+    ? new Map(data.steps.map((step) => [step.name, step] as const))
+    : EMPTY_STEP_MAP;
+  const sources = discussionSources(timeline, members);
+  const {
+    sharesByScope,
+    shares,
+    pendingShares,
+    hasUnresolvedShares,
+    hasLoadingShares,
+    setSharesForScope,
+    clearAllShares,
+  } = usePendingDiscussionShareResolution({
+    environmentId,
+    activeRunId,
+    scope,
+    sources,
+    stepByName,
+    members,
+    discussionInput: input,
+    canFetchMissing: activeRunId !== null && data?.discussionHistory !== undefined,
+    ensureTurnLoaded,
+  });
+  const removeShareIdForScope = (targetScope: string, idToRemove: string) => {
+    const currentIds = sharesByScope.get(targetScope) ?? EMPTY_SHARES;
+    const nextIds = currentIds.filter((id) => id !== idToRemove);
+    setSharesForScope(targetScope, nextIds);
+    if (nextIds.length === 0 && targetScope === scope && response === "share") {
+      setResponse("normal");
+    }
   };
   const replyQuotes = replyQuotesByScope.get(scope) ?? EMPTY_REPLY_QUOTES;
   const addReplyQuotesForScope = (
@@ -757,8 +1133,6 @@ export function DiscussionComposer({
       return next;
     });
   };
-  const sources = discussionSources(timeline, members);
-  const sharePreview = sources.filter((source) => shares.includes(source.id));
   const mode =
     effectiveResponse === "independent"
       ? "independent"
@@ -771,7 +1145,106 @@ export function DiscussionComposer({
   const target = useStableScopedThreadRef(environmentId, draftKey);
   const currentDraft = useComposerThreadDraft(target);
   const scopedTimeline = discussionViewItems(timeline, audience, members.length);
-  const priorDiscussionCount = discussionIndependentPriorRoundCount(timeline);
+  const scopedHistoryView = resolveDiscussionHistoryViewState(data, historyOverlay, scope);
+  const globalHistoryView = resolveDiscussionHistoryViewState(data, historyOverlay);
+  const inheritedContextCounts = discussionInheritedContextCounts(
+    timeline,
+    audience,
+    data?.discussionHistory,
+  );
+  const requestLoadEarlier = (options?: DiscussionLoadEarlierOptions) => {
+    if (activeRunId === null) return;
+    void loadEarlierHistory({
+      environmentId,
+      input: {
+        runId: activeRunId,
+        ...(options !== undefined ? { options } : {}),
+      },
+    });
+  };
+  const handleLoadEarlier = () => {
+    requestLoadEarlier({ scope });
+  };
+  const handleRetryLoadEarlier = () => {
+    requestLoadEarlier({ retry: true });
+  };
+  const handleCollapseEarlier = () => {
+    if (activeRunId === null) return;
+    serverEnvironment.collapseEarlierDiscussionHistory(appAtomRegistry, {
+      environmentId,
+      runId: activeRunId,
+    });
+  };
+  const handleLoadAllHistory = () => {
+    requestLoadEarlier({ loadAll: true });
+  };
+  const handleLoadEarlierContext = () => {
+    const includeIndependentForMembers =
+      audience !== null && audience.length === 1 ? [audience[0]!] : undefined;
+    requestLoadEarlier({
+      scope: "public",
+      ...(includeIndependentForMembers !== undefined ? { includeIndependentForMembers } : {}),
+    });
+  };
+  const autoLoadedScopeKeyRef = useRef<string | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- auto-fetches the latest page when switching into a private or group scope whose historical turns lie outside the bounded tail
+  useEffect(() => {
+    if (activeRunId === null || audience === null) {
+      autoLoadedScopeKeyRef.current = null;
+      return;
+    }
+    const scopeKey = `${activeRunId}:${scope}`;
+    if (
+      scopedTimeline.length > 0 ||
+      !scopedHistoryView.hasMoreEarlier ||
+      historyOverlay.loadingEarlier ||
+      historyOverlay.earlierError !== null
+    ) {
+      return;
+    }
+    if (autoLoadedScopeKeyRef.current === scopeKey) return;
+    autoLoadedScopeKeyRef.current = scopeKey;
+    void loadEarlierHistory({
+      environmentId,
+      input: { runId: activeRunId, options: { scope } },
+    });
+  }, [
+    activeRunId,
+    audience,
+    environmentId,
+    historyOverlay.earlierError,
+    historyOverlay.loadingEarlier,
+    loadEarlierHistory,
+    scope,
+    scopedHistoryView.hasMoreEarlier,
+    scopedTimeline.length,
+  ]);
+  const loadedJumpRequestKeyRef = useRef<string | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches earlier history through an unloaded target turn when jumping from the outline or a cross-route review banner
+  useEffect(() => {
+    if (activeRunId === null || jumpRequest === null) return;
+    const history = data?.discussionHistory;
+    if (!history) return;
+    if (history.loadedTurns.includes(jumpRequest.target.turn)) return;
+    const requestKey = `${activeRunId}:${jumpRequest.id}`;
+    if (loadedJumpRequestKeyRef.current === requestKey) return;
+    loadedJumpRequestKeyRef.current = requestKey;
+    const targetScope =
+      jumpRequest.target.audience === null
+        ? "public"
+        : [...jumpRequest.target.audience].sort((a, b) => a - b).join(",");
+    void loadEarlierHistory({
+      environmentId,
+      input: {
+        runId: activeRunId,
+        options: { throughTurn: jumpRequest.target.turn, scope: targetScope },
+      },
+    });
+  }, [activeRunId, data?.discussionHistory, environmentId, jumpRequest, loadEarlierHistory]);
+  const priorDiscussionCount = discussionIndependentPriorRoundCount(
+    timeline,
+    data?.discussionHistory,
+  );
   const effectiveIncludeHistory = includeHistory && priorDiscussionCount > 0;
   const privateCompactTarget =
     run && !ended && run.status !== "paused" && mode === "single" && audience?.length === 1
@@ -783,6 +1256,8 @@ export function DiscussionComposer({
           discussionEnvironmentId: environmentId,
           runActive: !ended,
           memberIndex: audience[0]!,
+          audience,
+          discussionHistory: data?.discussionHistory,
         })
       : null;
   const privateCompactScopedRef = privateCompactTarget?.threadRef
@@ -1009,7 +1484,7 @@ export function DiscussionComposer({
     setDraftSelections(next);
     setActive(Math.max(0, next.length - 1));
     setAddressed([]);
-    setSharesByScope(new Map());
+    clearAllShares();
   };
   const choose = (instanceId: ProviderInstanceId, model: string) => {
     if (!editingMember) {
@@ -1062,7 +1537,7 @@ export function DiscussionComposer({
       setDraftSelections(next);
       setActive(next.length - 1);
       setAddressed([]);
-      setSharesByScope(new Map());
+      clearAllShares();
       return;
     }
     if (!run || !canManageMembers) return;
@@ -1118,7 +1593,7 @@ export function DiscussionComposer({
           nextAudience.length === 0 || nextAudience.length === next.length ? null : nextAudience,
         );
       }
-      setSharesByScope(new Map());
+      clearAllShares();
       return;
     }
     if (!run || !canManageMembers || activeMemberIndices.length < 2) return;
@@ -1218,11 +1693,10 @@ export function DiscussionComposer({
     }
     if (jumpTarget.kind === "reply" || jumpTarget.kind === "turn") {
       const targetTurnItem = timeline.find((item) => item.turn === jumpTarget.turn);
-      if (
-        targetTurnItem &&
-        targetTurnItem.message.visibility !== "independent" &&
-        targetTurnItem.replies.length >= 2
-      ) {
+      const shouldOpenProcess =
+        targetTurnItem === undefined ||
+        (targetTurnItem.message.visibility !== "independent" && targetTurnItem.replies.length >= 2);
+      if (shouldOpenProcess) {
         const turnToOpen = jumpTarget.turn;
         updateProcessOpenOverrides((previous) =>
           previous.get(turnToOpen) === true ? previous : new Map(previous).set(turnToOpen, true),
@@ -1335,43 +1809,47 @@ export function DiscussionComposer({
     );
   const blocked = recipients.some((i) => !activeEligible.includes(i))
     ? gt`Choose speakers within the audience.`
-    : hasUnsupportedConversationRef
-      ? gt`Share selected text instead of linking another thread.`
-      : distinctConversationRefCount > 5
-        ? gt`Attach at most 5 referenced threads or discussions per message.`
-        : distinctConversationRefCount > 0 &&
-            totalDraftAttachmentCount >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
-          ? gt`Remove an attachment before referencing another thread or discussion.`
-          : discussionUnsupportedSlashCommand({
-                question,
-                allowUsageLimits: discussionUsageLimitsCommand !== undefined,
-                allowSideChat: sideChatCommandAvailable,
-                allowCompact: privateCompactEnabled && !discussionHasNonPromptContent,
-              })
-            ? gt`Open the member thread to run this command.`
-            : !(run ? canUpdate : canStart)
-              ? run
-                ? gt`You don’t have permission to update this discussion.`
-                : gt`You don’t have permission to start a discussion.`
-              : available === false
-                ? gt`This server doesn’t support discussions.`
-                : !input && !baseRef
-                  ? gt`Open a Git project with at least one commit.`
-                  : !entries.length || unavailable
-                    ? gt`Choose available models.`
-                    : runtimeModeCeilingDenial
-                      ? runtimeModeCeilingDenial
-                      : invalidMentionError !== null
-                        ? invalidMentionError
-                        : selections.length < 2
-                          ? null
-                          : mode === "single" && recipients.length !== 1
-                            ? gt`Choose one person`
-                            : mode === "independent" && recipients.length < 2
-                              ? gt`Choose at least two models`
-                              : !recipients.length
-                                ? gt`Who should respond?`
-                                : null;
+    : hasUnresolvedShares
+      ? hasLoadingShares
+        ? gt`Wait for shared messages to finish loading.`
+        : gt`Remove unavailable shared messages before sending.`
+      : hasUnsupportedConversationRef
+        ? gt`Share selected text instead of linking another thread.`
+        : distinctConversationRefCount > 5
+          ? gt`Attach at most 5 referenced threads or discussions per message.`
+          : distinctConversationRefCount > 0 &&
+              totalDraftAttachmentCount >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
+            ? gt`Remove an attachment before referencing another thread or discussion.`
+            : discussionUnsupportedSlashCommand({
+                  question,
+                  allowUsageLimits: discussionUsageLimitsCommand !== undefined,
+                  allowSideChat: sideChatCommandAvailable,
+                  allowCompact: privateCompactEnabled && !discussionHasNonPromptContent,
+                })
+              ? gt`Open the member thread to run this command.`
+              : !(run ? canUpdate : canStart)
+                ? run
+                  ? gt`You don’t have permission to update this discussion.`
+                  : gt`You don’t have permission to start a discussion.`
+                : available === false
+                  ? gt`This server doesn’t support discussions.`
+                  : !input && !baseRef
+                    ? gt`Open a Git project with at least one commit.`
+                    : !entries.length || unavailable
+                      ? gt`Choose available models.`
+                      : runtimeModeCeilingDenial
+                        ? runtimeModeCeilingDenial
+                        : invalidMentionError !== null
+                          ? invalidMentionError
+                          : selections.length < 2
+                            ? null
+                            : mode === "single" && recipients.length !== 1
+                              ? gt`Choose one person`
+                              : mode === "independent" && recipients.length < 2
+                                ? gt`Choose at least two models`
+                                : !recipients.length
+                                  ? gt`Who should respond?`
+                                  : null;
   const clearSent = (sent: typeof currentDraft) => {
     const store = useComposerDraftStore.getState();
     if (
@@ -1559,11 +2037,17 @@ export function DiscussionComposer({
         runTitle: run.title,
         publicTurns,
         fallbackTitle: gt`Multi-agent discussion`,
+        discussionHistory: data?.discussionHistory,
       })
     : gt`Multi-agent discussion`;
   const fallbackImplementTarget =
     run && input && data
-      ? selectDiscussionImplementationTargetTurn(timeline, data.steps, members.length)
+      ? selectDiscussionImplementationTargetTurn(
+          timeline,
+          data.steps,
+          members.length,
+          data.discussionHistory,
+        )
       : null;
   const canDispatchImplementation =
     !!run &&
@@ -1585,21 +2069,57 @@ export function DiscussionComposer({
           decisions: gt`Needs your decision`,
         })
       : null;
-  const openImplementDialogForTurn = (targetTurn: number, summaryMarkdown?: string | null) => {
-    if (!canDispatchImplementation) return;
-    setImplementDialogRequest({
-      turn: targetTurn,
-      preferredMember: null,
-      summaryMarkdown: summaryMarkdown ?? null,
+  const openImplementDialogWithSummaryCheck = async (
+    targetTurn: number,
+    preferredMember: number | null,
+    knownSummaryMarkdown?: string | null,
+  ) => {
+    if (!canDispatchImplementation || !run || !data || loadingImplementTurn) return;
+    await runWithBusyFlag(setLoadingImplementTurn, async () => {
+      const resolved = await resolveDiscussionImplementSummary({
+        environmentId,
+        runId: run.runId,
+        data,
+        targetTurn,
+        knownSummaryMarkdown,
+        formatSummaryMarkdown,
+        ensureTurnLoaded,
+      });
+      if (!resolved.ok) {
+        if (!isAtomCommandInterrupted(resolved.result)) {
+          toastManager.add({
+            type: "error",
+            title: gt`Could not load round summary`,
+            description:
+              thrownErrorMessage(squashAtomCommandFailure(resolved.result), m) ??
+              gt`Try again before starting implementation.`,
+            actionProps: {
+              children: gt`Retry`,
+              onClick: () => {
+                void openImplementDialogWithSummaryCheck(targetTurn, preferredMember, null);
+              },
+            },
+          });
+        }
+        return;
+      }
+      setImplementDialogRequest({
+        turn: targetTurn,
+        preferredMember,
+        summaryMarkdown: resolved.summaryMarkdown,
+      });
     });
+  };
+  const openImplementDialogForTurn = (targetTurn: number, summaryMarkdown?: string | null) => {
+    void openImplementDialogWithSummaryCheck(targetTurn, null, summaryMarkdown ?? null);
   };
   const openImplementDialogFromMenu = (preferredMember: number | null) => {
     if (!canDispatchImplementation || !fallbackImplementTarget) return;
-    setImplementDialogRequest({
-      turn: fallbackImplementTarget.turn,
+    void openImplementDialogWithSummaryCheck(
+      fallbackImplementTarget.turn,
       preferredMember,
-      summaryMarkdown: formatSummaryMarkdown(fallbackImplementTarget.summary),
-    });
+      formatSummaryMarkdown(fallbackImplementTarget.summary),
+    );
   };
   const openImplementFromTitleMenuStable = useStableCallback(() =>
     openImplementDialogFromMenu(null),
@@ -2094,6 +2614,7 @@ export function DiscussionComposer({
       removedInAudience.length > 0 ||
       !(ready || canStop) ||
       blocked ||
+      hasUnresolvedShares ||
       !available ||
       selections.length < 2 ||
       (ready && submitted === turn)
@@ -2933,7 +3454,7 @@ export function DiscussionComposer({
   const handleRearmStageReview = async (plan: DiscussionStageReviewRearmPlan) => {
     if (!run || mutatingStageReviewId !== null) return;
     const targetTurn =
-      publicTurns.at(-1)?.turn ??
+      fallbackImplementTarget?.turn ??
       linkableImplementations.implementations.find(
         (item) => item.link.threadId === plan.record.threadId,
       )?.link.turn ??
@@ -3188,6 +3709,7 @@ export function DiscussionComposer({
           discussionTitle={publicDiscussionTitle}
           request={implementDialogRequest}
           steps={data.steps}
+          discussionHistory={data.discussionHistory}
           threadsById={implementationThreadsById}
           members={members}
           activeMemberIndices={activeMemberIndices}
@@ -3210,6 +3732,7 @@ export function DiscussionComposer({
           runId={run ? run.runId : null}
           discussionInput={input ?? null}
           steps={data?.steps ?? []}
+          discussionHistory={data?.discussionHistory}
           threadsById={run ? implementationThreadsById : undefined}
           members={members}
           activeMemberIndices={activeMemberIndices}
@@ -3373,8 +3896,18 @@ export function DiscussionComposer({
                 otherViews={findResult.otherViews}
                 members={members}
                 onSelectAudience={(branch) => changeAudience(branch)}
+                hasUnloadedHistory={globalHistoryView.hasMoreEarlier}
+                loadingHistory={globalHistoryView.loadingEarlier}
+                onLoadAllHistory={handleLoadAllHistory}
               />
             ) : null
+          }
+          historyView={scopedHistoryView}
+          onLoadEarlier={handleLoadEarlier}
+          onRetryLoadEarlier={handleRetryLoadEarlier}
+          onCollapseEarlier={handleCollapseEarlier}
+          onLoadEarlierContext={
+            inheritedContextCounts.unloadedTotal > 0 ? handleLoadEarlierContext : undefined
           }
           showScrollToBottom={showScrollToBottom}
           onShowScrollToBottomChange={setShowScrollToBottom}
@@ -3700,16 +4233,50 @@ export function DiscussionComposer({
                         </Button>
                       </div>
                     </div>
-                    {sharePreview.map((source) => {
+                    {pendingShares.map(({ id, source, status }) => {
+                      if (source === null) {
+                        return (
+                          <div
+                            key={id}
+                            data-discussion-unresolved-share={status}
+                            className="mt-1 flex items-center justify-between gap-2 border-l-2 pl-2 text-xs text-muted-foreground"
+                          >
+                            <span className="min-w-0 truncate">
+                              {status === "loading"
+                                ? gt`Loading shared item…`
+                                : gt`Unavailable shared item`}
+                            </span>
+                            <Button
+                              size="xs"
+                              variant="ghost-muted"
+                              disabled={busy}
+                              onClick={() => removeShareIdForScope(scope, id)}
+                            >
+                              {gt`Remove`}
+                            </Button>
+                          </div>
+                        );
+                      }
                       const summary = discussionPlainSummary(source.text);
                       return (
-                        <details key={source.id} className="border-l-2 pl-2">
-                          <summary className="cursor-pointer truncate text-xs">
-                            {source.author ?? gt`You`} · {summary.slice(0, 60)}
-                            {summary.length > 60 ? "…" : null}
-                          </summary>
-                          <SourcePreview source={source} />
-                        </details>
+                        <div key={id} className="mt-1 flex items-start justify-between gap-2">
+                          <details className="min-w-0 flex-1 border-l-2 pl-2">
+                            <summary className="cursor-pointer truncate text-xs">
+                              {source.author ?? gt`You`} · {summary.slice(0, 60)}
+                              {summary.length > 60 ? "…" : null}
+                            </summary>
+                            <SourcePreview source={source} />
+                          </details>
+                          <Button
+                            size="icon-xs"
+                            variant="ghost-muted"
+                            disabled={busy}
+                            aria-label={gt`Remove`}
+                            onClick={() => removeShareIdForScope(scope, id)}
+                          >
+                            <XIcon />
+                          </Button>
+                        </div>
                       );
                     })}
                   </div>
@@ -3899,6 +4466,7 @@ export function DiscussionComposer({
               effortDisplay={settings.effortDisplay}
               timeline={timeline}
               steps={data?.steps}
+              discussionHistory={data?.discussionHistory}
               runStartedAt={data?.run.startedAt}
               activeTurn={activeTurn}
               onJumpToTarget={handleJumpToTarget}

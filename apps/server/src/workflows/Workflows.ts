@@ -4,6 +4,7 @@ import {
   type DiscussionAction,
   type DiscussionAutopilotResumePreflightInput,
   type DiscussionAutopilotResumePreflightResult,
+  type DiscussionHistoryWindow,
   type DiscussionImplementationStartPointInput,
   type DiscussionImplementationStartPointResult,
   type ThreadId,
@@ -172,6 +173,7 @@ export class Workflows extends Context.Service<
     ) => Effect.Effect<"withdrawn" | "not_open", WorkflowError>;
     readonly get: (
       runId: string,
+      options?: { readonly discussionWindow?: DiscussionHistoryWindow | undefined },
     ) => Effect.Effect<
       WorkflowRunDetail & { readonly questions: ReadonlyArray<WorkflowQuestion> },
       WorkflowRunNotFoundError | WorkflowInputError

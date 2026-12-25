@@ -168,17 +168,31 @@ export function estimateFinalProviderInputChars(input: {
   readonly materials?: DiscussionMaterials | undefined;
   readonly attachmentsDir: string | null;
 }): number {
-  const rawExpandedLen = expandAssistantCitationsForProvider(input.brief).length;
-  const contextRecords = input.materials?.context?.records ?? [];
-  const projectedText = projectComposerContextForProvider({
-    text: input.brief,
-    records: contextRecords,
-  });
   const attachmentOverhead = estimateProviderAttachmentPromptOverhead(
     input.materials?.attachments ?? [],
     input.attachmentsDir,
   );
-  return Math.max(input.brief.length, rawExpandedLen, projectedText.length) + attachmentOverhead;
+  const rawWithAttachments = input.brief.length + attachmentOverhead;
+  // Final length is bounded below by raw brief + attachments; skip Markdown/citation expansion on
+  // already-oversized catch-up inputs so 1 MB+ JSON transcripts cannot stall the event loop.
+  if (rawWithAttachments > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) {
+    return rawWithAttachments;
+  }
+  const hasCitations = input.brief.includes("t3-citation:");
+  const hasContextRefs = input.brief.includes("](t3-context:");
+  if (!hasCitations && !hasContextRefs) {
+    return rawWithAttachments;
+  }
+  const rawExpandedLen = hasCitations
+    ? expandAssistantCitationsForProvider(input.brief).length
+    : input.brief.length;
+  const projectedLen = hasContextRefs
+    ? projectComposerContextForProvider({
+        text: input.brief,
+        records: input.materials?.context?.records ?? [],
+      }).length
+    : rawExpandedLen;
+  return Math.max(input.brief.length, rawExpandedLen, projectedLen) + attachmentOverhead;
 }
 
 function turnLabelForRecords(

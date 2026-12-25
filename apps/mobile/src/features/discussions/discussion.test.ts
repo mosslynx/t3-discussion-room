@@ -2,6 +2,7 @@ import {
   appendMissingStageVerdictBlockers,
   deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
+  discussionInheritedContextCounts,
   discussionMemberAccent,
   discussionMembers,
   formatDiscussionPreSendFailureReason,
@@ -41,6 +42,7 @@ import {
   discussionMessageStep,
   discussionReplyStep,
   discussionReviewStep,
+  discussionSummaryStep,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -50,6 +52,7 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  type DiscussionHistoryMeta,
   type DiscussionImplementationLink,
   type DiscussionImplementationStartPointResult,
   type DiscussionInput,
@@ -155,6 +158,8 @@ import {
   MAX_TRACKED_IMPLEMENTATION_STATUS_SUCCESS_RESULTS,
   matchesLeadingMentionQuery,
   mergeDiscussionImplementationStatusCache,
+  needsDiscussionTurnLoadForImplement,
+  needsHistoricalDiscussionMemberMemory,
   nextCustomFollowUpsDraft,
   providerDisplayNamesMap,
   queuedDiscussionFingerprint,
@@ -3485,6 +3490,7 @@ describe("discussion member memory inheritance UI & dispatch", () => {
       eligible: true,
       effectiveInheritMemberMemory: true,
       disabled: false,
+      blocksSubmit: false,
       reason: "eligible",
     });
 
@@ -3501,6 +3507,7 @@ describe("discussion member memory inheritance UI & dispatch", () => {
       eligible: true,
       effectiveInheritMemberMemory: false,
       disabled: false,
+      blocksSubmit: false,
       reason: "eligible",
     });
 
@@ -3517,6 +3524,7 @@ describe("discussion member memory inheritance UI & dispatch", () => {
       eligible: false,
       effectiveInheritMemberMemory: false,
       disabled: true,
+      blocksSubmit: false,
       reason: "ineligible-member",
     });
 
@@ -3533,6 +3541,7 @@ describe("discussion member memory inheritance UI & dispatch", () => {
       eligible: false,
       effectiveInheritMemberMemory: false,
       disabled: true,
+      blocksSubmit: false,
       reason: "custom-model",
     });
 
@@ -6250,5 +6259,674 @@ describe("discussion member memory inheritance UI & dispatch", () => {
     expect(legacyInputs).toHaveLength(1);
     expect(legacyInputs[0]?.bootstrap?.prepareWorktree?.baseBranch).toBe(previewCommitA);
     expect(legacyInputs[0]?.bootstrap?.createThread?.branch).toBe(previewCommitA);
+  });
+
+  it("keeps discussionDestructiveStateSnapshot stable across loaded-window changes while catching real totalTurns changes", () => {
+    const run = {
+      status: "running",
+      detail: "agent reply-24-0-0",
+      updatedAt: "2026-06-01T10:25:00.000Z",
+      endedAt: null,
+      tags: [],
+    } as unknown as WorkflowRunDetail["run"];
+    const tailOnlySnap = discussionDestructiveStateSnapshot({
+      run,
+      steps: [
+        { name: "message-23", status: "completed" },
+        { name: "message-24", status: "completed" },
+        { name: "reply-24-0-0", status: "running" },
+      ],
+      discussionHistory: { totalTurns: 25 },
+      queuedDiscussion: null,
+    });
+
+    // Loading earlier rounds adds many steps and message-* entries without changing totalTurns or run state.
+    expect(
+      isDestructiveSnapshotUnchanged(tailOnlySnap, {
+        run,
+        steps: [
+          { name: "message-10", status: "completed" },
+          { name: "reply-10-0-0", status: "completed" },
+          { name: "message-11", status: "completed" },
+          { name: "reply-11-0-0", status: "completed" },
+          { name: "message-23", status: "completed" },
+          { name: "message-24", status: "completed" },
+          { name: "reply-24-0-0", status: "running" },
+        ],
+        discussionHistory: { totalTurns: 25 },
+        queuedDiscussion: null,
+      }),
+    ).toBe(true);
+
+    // Collapsing back to a narrower tail still matches the expanded snapshot.
+    const expandedSnap = discussionDestructiveStateSnapshot({
+      run,
+      steps: [
+        { name: "message-1", status: "completed" },
+        { name: "message-2", status: "completed" },
+        { name: "message-24", status: "completed" },
+      ],
+      discussionHistory: { totalTurns: 25 },
+      queuedDiscussion: null,
+    });
+    expect(
+      isDestructiveSnapshotUnchanged(expandedSnap, {
+        run,
+        steps: [{ name: "message-24", status: "completed" }],
+        discussionHistory: { totalTurns: 25 },
+        queuedDiscussion: null,
+      }),
+    ).toBe(true);
+
+    // A genuine remote turn advancing totalTurns MUST fail the guard.
+    expect(
+      isDestructiveSnapshotUnchanged(tailOnlySnap, {
+        run,
+        steps: [{ name: "message-25", status: "completed" }],
+        discussionHistory: { totalTurns: 26 },
+        queuedDiscussion: null,
+      }),
+    ).toBe(false);
+  });
+
+  it("uses discussionHistory.turnIndex for implementation target turn, reviewed check, and source verification", () => {
+    const turnIndex: DiscussionHistoryMeta["turnIndex"] = [
+      {
+        turn: 0,
+        visibility: "single",
+        audience: [0],
+        scope: "0",
+        automatic: false,
+        questionPreview: "Private kickoff",
+        startedAt: "2026-06-01T10:00:00.000Z",
+        endedAt: "2026-06-01T10:00:10.000Z",
+        replyCount: 1,
+        hasSummary: false,
+        isRunning: false,
+      },
+      {
+        turn: 1,
+        visibility: "public",
+        scope: "public",
+        automatic: false,
+        questionPreview: "Design bounded discussion pagination",
+        startedAt: "2026-06-01T10:01:00.000Z",
+        endedAt: "2026-06-01T10:01:20.000Z",
+        replyCount: 2,
+        hasSummary: true,
+        summaryStatus: "completed",
+        isRunning: false,
+      },
+      {
+        turn: 2,
+        visibility: "public",
+        scope: "public",
+        automatic: false,
+        questionPreview: "Review implementation diff",
+        startedAt: "2026-06-01T10:02:00.000Z",
+        endedAt: "2026-06-01T10:02:20.000Z",
+        replyCount: 2,
+        hasSummary: false,
+        isRunning: false,
+        hasEffectiveReview: true,
+      },
+      {
+        turn: 15,
+        visibility: "single",
+        audience: [0],
+        scope: "0",
+        automatic: false,
+        questionPreview: "Follow-up private note",
+        startedAt: "2026-06-01T10:15:00.000Z",
+        endedAt: "2026-06-01T10:15:10.000Z",
+        replyCount: 1,
+        hasSummary: false,
+        isRunning: false,
+      },
+    ];
+    const discussionHistory: DiscussionHistoryMeta = {
+      totalTurns: 16,
+      loadedTurns: [15],
+      oldestLoadedTurn: 15,
+      hasMoreEarlier: true,
+      turnIndex,
+      memberLatestThreads: [],
+    };
+
+    // Even when all loaded turns are private (publicTurns = []), turnIndex resolves the latest public turn.
+    expect(
+      selectDiscussionImplementationTargetTurn({
+        publicTurns: [],
+        discussionHistory,
+      }),
+    ).toBe(2);
+    expect(
+      selectDiscussionImplementationTargetTurn({
+        publicTurns: [],
+        requestedTurn: 1,
+        discussionHistory,
+      }),
+    ).toBe(1);
+    expect(
+      selectDiscussionImplementationTargetTurn({
+        publicTurns: [],
+        requestedTurn: 15,
+        discussionHistory,
+      }),
+    ).toBeNull();
+
+    const implThreadId = ThreadId.make("thread:discussion-impl:bounded-1");
+    const implLink: DiscussionImplementationLink = {
+      threadId: implThreadId,
+      turn: 1,
+      linkedAt: "2026-06-01T10:01:30.000Z",
+      member: 0,
+      label: "Codex",
+    };
+    const reviewStep: WorkflowStep = {
+      name: discussionReviewStep(2),
+      kind: "step",
+      status: "completed",
+      attempts: 1,
+      environmentId: null,
+      threadId: null,
+      said: null,
+      detail: null,
+      startedAt: "2026-06-01T10:02:00.000Z",
+      endedAt: "2026-06-01T10:02:01.000Z",
+      result: {
+        threadId: implThreadId,
+        reviewed: true,
+        createdAt: "2026-06-01T10:02:00.000Z",
+        targetOid: "1234567890abcdef",
+        compareBase: null,
+        snapshotRef: null,
+        branch: "feat/bounded",
+        dirty: false,
+        memberSync: {},
+      } satisfies DiscussionReviewSnapshot,
+    };
+
+    // Without reply-2-* steps loaded, discussionHistory.turnIndex[2].hasEffectiveReview marks it reviewed.
+    expect(isDiscussionImplementationReviewed({ link: implLink }, [reviewStep])).toBe(false);
+    expect(
+      isDiscussionImplementationReviewed({ link: implLink }, [reviewStep], discussionHistory),
+    ).toBe(true);
+
+    // verifyDiscussionImplementationSource resolves the public title and stageReviewTurn from turnIndex.
+    const envId = EnvironmentId.make("env-bounded");
+    const projId = ProjectId.make("proj-bounded");
+    const verified = verifyDiscussionImplementationSource({
+      candidate: {
+        environmentId: envId,
+        runId: "run-bounded",
+        title: "Private kickoff",
+        projectId: projId,
+        isRemembered: false,
+      },
+      threadId: implThreadId,
+      threadEnvironmentId: envId,
+      threadProjectId: projId,
+      detail: {
+        run: {
+          runId: "run-bounded",
+          workflow: DISCUSSION_WORKFLOW,
+          version: 1,
+          title: "Private kickoff",
+          status: "waiting",
+          detail: discussionMessageStep(16),
+          result: null,
+          pauses: 0,
+          retired: false,
+          resumesAt: null,
+          parentRunId: null,
+          parentStep: null,
+          tags: [],
+          startedAt: "2026-06-01T10:00:00.000Z",
+          updatedAt: "2026-06-01T10:15:10.000Z",
+          endedAt: null,
+        },
+        discussion: {
+          mode: "chat",
+          project: String(projId),
+          question: "Private kickoff",
+          participants: [
+            {
+              name: "Codex",
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5.4",
+            },
+          ],
+          chat: {
+            visibility: "single",
+            audience: [0],
+            recipients: [0],
+            automatic: false,
+            quotes: [],
+          },
+        },
+        steps: [
+          {
+            name: discussionImplStep(1),
+            kind: "activity",
+            status: "completed",
+            attempts: 1,
+            environmentId: null,
+            threadId: null,
+            said: null,
+            detail: null,
+            startedAt: "2026-06-01T10:01:30.000Z",
+            endedAt: "2026-06-01T10:01:30.000Z",
+            result: implLink,
+          },
+          reviewStep,
+        ],
+        references: [],
+        discussionHistory,
+      } as unknown as WorkflowRunDetail,
+      detailPending: false,
+      fallbackTitle: "Multi-agent discussion",
+    });
+
+    expect(verified).not.toBeNull();
+    expect(verified?.title).toBe("Design bounded discussion pagination");
+    expect(verified?.stageReviewTurn).toBe(2);
+  });
+
+  it("gates historical member memory lookup, out-of-window implement summary loading, and independent inherited context counts (P2-4, P2-5, P2-7)", () => {
+    const history: DiscussionHistoryMeta = {
+      totalTurns: 21,
+      loadedTurns: [12, 18, 20],
+      oldestLoadedTurn: 12,
+      hasMoreEarlier: true,
+      turnIndex: [
+        {
+          turn: 0,
+          visibility: "single",
+          audience: [0],
+          scope: "0",
+          automatic: false,
+          questionPreview: "Private kickoff",
+          startedAt: "2026-06-01T10:00:00.000Z",
+          endedAt: "2026-06-01T10:00:10.000Z",
+          replyCount: 1,
+          hasSummary: false,
+          isRunning: false,
+        },
+        {
+          turn: 2,
+          visibility: "public",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Early architecture round",
+          startedAt: "2026-06-01T10:02:00.000Z",
+          endedAt: "2026-06-01T10:02:20.000Z",
+          replyCount: 2,
+          hasSummary: true,
+          summaryStatus: "completed",
+          isRunning: false,
+        },
+        {
+          turn: 4,
+          visibility: "independent",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Independent brainstorm",
+          startedAt: "2026-06-01T10:04:00.000Z",
+          endedAt: "2026-06-01T10:04:20.000Z",
+          replyCount: 1,
+          hasSummary: false,
+          isRunning: false,
+          independentReplyMembers: [0],
+        },
+        {
+          turn: 12,
+          visibility: "public",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Midpoint plan",
+          startedAt: "2026-06-01T10:12:00.000Z",
+          endedAt: "2026-06-01T10:12:20.000Z",
+          replyCount: 2,
+          hasSummary: false,
+          isRunning: false,
+        },
+        {
+          turn: 18,
+          visibility: "public",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Latest public round",
+          startedAt: "2026-06-01T10:18:00.000Z",
+          endedAt: "2026-06-01T10:18:20.000Z",
+          replyCount: 2,
+          hasSummary: true,
+          summaryStatus: "completed",
+          isRunning: false,
+        },
+      ],
+      memberLatestThreads: [],
+    };
+
+    // P2-4: unloaded public Turn 2 <= throughTurn 12 requires historical memory fetch; throughTurn 0 (only private) does not.
+    expect(
+      needsHistoricalDiscussionMemberMemory({ discussionHistory: history, throughTurn: 12 }),
+    ).toBe(true);
+    expect(
+      needsHistoricalDiscussionMemberMemory({ discussionHistory: history, throughTurn: 0 }),
+    ).toBe(false);
+    // Loading state preserves user's inheritMemberMemory preference and blocks submit until checked.
+    const loadingToggle = resolveDiscussionMemberMemoryToggleState({
+      selectedMemberIndex: 0,
+      customModelSelection: null,
+      inheritMemberMemory: true,
+      eligibility: new Map(),
+      loading: true,
+    });
+    expect(loadingToggle).toMatchObject({
+      reason: "loading",
+      disabled: false,
+      blocksSubmit: true,
+      effectiveInheritMemberMemory: true,
+    });
+
+    // Query failed with newer public reply after cutoff (Turn 18 > throughTurn 12):
+    // must surface "error" + block submit instead of falling back to ineligible-member/false.
+    const cutoffDiscussion: DiscussionInput = {
+      mode: "chat",
+      project: "proj-p24",
+      baseRef: "main",
+      question: "Private kickoff",
+      participants: [
+        {
+          name: "Codex",
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+      ],
+      chat: {
+        visibility: "single",
+        audience: [0],
+        recipients: [0],
+        automatic: false,
+        quotes: [],
+      },
+    };
+    const cutoffHistoryWithNewerReply: DiscussionHistoryMeta = {
+      ...history,
+      memberLatestThreads: [
+        {
+          member: 0,
+          scope: "public",
+          threadId: ThreadId.make("t-18-0"),
+          environmentId: null,
+          turn: 18,
+          pass: 0,
+          status: "completed",
+          completedPublic: true,
+        },
+      ],
+    };
+    const eligibilityBeforeRetry = resolveDiscussionMemberMemoryEligibility(cutoffDiscussion, [], {
+      throughTurn: 12,
+      discussionHistory: cutoffHistoryWithNewerReply,
+    });
+    expect(eligibilityBeforeRetry.get(0)?.eligible).toBe(false);
+    expect(
+      resolveDiscussionMemberMemoryToggleState({
+        selectedMemberIndex: 0,
+        customModelSelection: null,
+        inheritMemberMemory: true,
+        eligibility: eligibilityBeforeRetry,
+        error: "Network timeout",
+      }),
+    ).toMatchObject({
+      reason: "error",
+      disabled: false,
+      blocksSubmit: true,
+      effectiveInheritMemberMemory: true,
+    });
+
+    // User explicit opt-out and custom model remain unblocked even while the memory query errored.
+    expect(
+      resolveDiscussionMemberMemoryToggleState({
+        selectedMemberIndex: 0,
+        customModelSelection: null,
+        inheritMemberMemory: false,
+        eligibility: eligibilityBeforeRetry,
+        error: "Network timeout",
+      }),
+    ).toMatchObject({
+      reason: "error",
+      disabled: false,
+      blocksSubmit: false,
+      effectiveInheritMemberMemory: false,
+    });
+    expect(
+      resolveDiscussionMemberMemoryToggleState({
+        selectedMemberIndex: null,
+        customModelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+        inheritMemberMemory: true,
+        eligibility: eligibilityBeforeRetry,
+        error: "Network timeout",
+      }),
+    ).toMatchObject({
+      reason: "custom-model",
+      disabled: true,
+      blocksSubmit: false,
+      effectiveInheritMemberMemory: false,
+    });
+
+    // Retry succeeds with historical Turn 2 memory thread -> eligible & unblocked.
+    const eligibilityAfterRetry = resolveDiscussionMemberMemoryEligibility(cutoffDiscussion, [], {
+      throughTurn: 12,
+      discussionHistory: cutoffHistoryWithNewerReply,
+      memberMemoryThreads: [
+        {
+          member: 0,
+          scope: "public",
+          threadId: ThreadId.make("t-2-0"),
+          environmentId: null,
+          turn: 2,
+          pass: 0,
+          status: "completed",
+          completedPublic: true,
+        },
+      ],
+    });
+    expect(eligibilityAfterRetry.get(0)).toMatchObject({
+      eligible: true,
+      latestPublicTurn: 2,
+      threadId: ThreadId.make("t-2-0"),
+    });
+    expect(
+      resolveDiscussionMemberMemoryToggleState({
+        selectedMemberIndex: 0,
+        customModelSelection: null,
+        inheritMemberMemory: true,
+        eligibility: eligibilityAfterRetry,
+      }),
+    ).toMatchObject({
+      reason: "eligible",
+      disabled: false,
+      blocksSubmit: false,
+      effectiveInheritMemberMemory: true,
+    });
+
+    // Explicit empty memberMemoryThreads: [] resolves cleanly to ineligible-member without blocking fresh submit.
+    const eligibilityEmpty = resolveDiscussionMemberMemoryEligibility(cutoffDiscussion, [], {
+      throughTurn: 12,
+      discussionHistory: cutoffHistoryWithNewerReply,
+      memberMemoryThreads: [],
+    });
+    expect(
+      resolveDiscussionMemberMemoryToggleState({
+        selectedMemberIndex: 0,
+        customModelSelection: null,
+        inheritMemberMemory: true,
+        eligibility: eligibilityEmpty,
+      }),
+    ).toMatchObject({
+      reason: "ineligible-member",
+      disabled: true,
+      blocksSubmit: false,
+      effectiveInheritMemberMemory: false,
+    });
+
+    // P2-5: both undefined (menu / member-reply entry) and explicit null (turn-card chip entry)
+    // must trigger a turn load when turnIndex hasSummary: true and summary-<turn> is missing.
+    expect(
+      needsDiscussionTurnLoadForImplement({
+        targetTurn: 2,
+        summaryMarkdownOption: undefined,
+        steps: [],
+        discussionHistory: history,
+      }),
+    ).toBe(true);
+    expect(
+      needsDiscussionTurnLoadForImplement({
+        targetTurn: 2,
+        summaryMarkdownOption: null,
+        steps: [],
+        discussionHistory: history,
+      }),
+    ).toBe(true);
+    expect(
+      needsDiscussionTurnLoadForImplement({
+        targetTurn: 2,
+        summaryMarkdownOption: "Preloaded summary",
+        steps: [{ name: discussionSummaryStep(2), status: "completed", result: null }],
+        discussionHistory: history,
+      }),
+    ).toBe(false);
+    expect(
+      needsDiscussionTurnLoadForImplement({
+        targetTurn: 2,
+        summaryMarkdownOption: null,
+        steps: [{ name: discussionSummaryStep(2), status: "completed", result: null }],
+        discussionHistory: history,
+      }),
+    ).toBe(false);
+    // Stale cached v1 summary when turnIndex moved to v2 (or failed / deleted) MUST trigger reload
+    // even when caller passed non-empty v1 summaryMarkdownOption!
+    const historyWithV2Summary: DiscussionHistoryMeta = {
+      ...history,
+      turnIndex: history.turnIndex.map((entry) =>
+        entry.turn === 2
+          ? {
+              ...entry,
+              summaryUpdatedAt: "2026-06-01T10:10:00.000Z",
+            }
+          : entry,
+      ),
+    };
+    expect(
+      needsDiscussionTurnLoadForImplement({
+        targetTurn: 2,
+        summaryMarkdownOption: "Cached v1 summary",
+        steps: [
+          {
+            name: discussionSummaryStep(2),
+            status: "completed",
+            result: null,
+            startedAt: "2026-06-01T10:02:15.000Z",
+            endedAt: "2026-06-01T10:02:20.000Z",
+          },
+        ],
+        discussionHistory: historyWithV2Summary,
+      }),
+    ).toBe(true);
+    expect(
+      needsDiscussionTurnLoadForImplement({
+        targetTurn: 2,
+        summaryMarkdownOption: "Fresh v2 summary",
+        steps: [
+          {
+            name: discussionSummaryStep(2),
+            status: "completed",
+            result: null,
+            startedAt: "2026-06-01T10:09:55.000Z",
+            endedAt: "2026-06-01T10:10:00.000Z",
+          },
+        ],
+        discussionHistory: historyWithV2Summary,
+      }),
+    ).toBe(false);
+    // Deleted summary in turnIndex while cached step still exists -> must reconcile.
+    expect(
+      needsDiscussionTurnLoadForImplement({
+        targetTurn: 12,
+        summaryMarkdownOption: "Deleted cached summary",
+        steps: [{ name: discussionSummaryStep(12), status: "completed", result: null }],
+        discussionHistory: history,
+      }),
+    ).toBe(true);
+    // Truly no summary (Turn 12 hasSummary: false): neither null nor undefined triggers a fetch.
+    expect(
+      needsDiscussionTurnLoadForImplement({
+        targetTurn: 12,
+        summaryMarkdownOption: undefined,
+        steps: [],
+        discussionHistory: history,
+      }),
+    ).toBe(false);
+    expect(
+      needsDiscussionTurnLoadForImplement({
+        targetTurn: 12,
+        summaryMarkdownOption: null,
+        steps: [],
+        discussionHistory: history,
+      }),
+    ).toBe(false);
+
+    // P2-7: independent-only historical context counts for member 0, excludes member 1 and group channels.
+    const independentOnlyHistory: DiscussionHistoryMeta = {
+      totalTurns: 5,
+      loadedTurns: [4],
+      oldestLoadedTurn: 4,
+      hasMoreEarlier: true,
+      turnIndex: [
+        {
+          turn: 1,
+          visibility: "independent",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Independent only",
+          startedAt: "2026-06-01T10:01:00.000Z",
+          endedAt: "2026-06-01T10:01:20.000Z",
+          replyCount: 1,
+          hasSummary: false,
+          isRunning: false,
+          independentReplyMembers: [0],
+        },
+        {
+          turn: 4,
+          visibility: "single",
+          audience: [0],
+          scope: "0",
+          automatic: false,
+          questionPreview: "Private follow-up",
+          startedAt: "2026-06-01T10:04:00.000Z",
+          endedAt: "2026-06-01T10:04:20.000Z",
+          replyCount: 1,
+          hasSummary: false,
+          isRunning: false,
+        },
+      ],
+      memberLatestThreads: [],
+    };
+    expect(discussionInheritedContextCounts([], [0], independentOnlyHistory)).toEqual({
+      total: 1,
+      publicCount: 0,
+      independentCount: 1,
+      unloadedTotal: 1,
+      unloadedPublicCount: 0,
+      unloadedIndependentCount: 1,
+    });
+    expect(discussionInheritedContextCounts([], [1], independentOnlyHistory).total).toBe(0);
+    expect(discussionInheritedContextCounts([], [0, 1], independentOnlyHistory).total).toBe(0);
   });
 });

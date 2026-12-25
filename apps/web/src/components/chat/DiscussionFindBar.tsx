@@ -28,6 +28,9 @@ export function DiscussionFindBar({
   otherViews,
   members,
   onSelectAudience,
+  hasUnloadedHistory = false,
+  loadingHistory = false,
+  onLoadAllHistory,
 }: {
   readonly open: boolean;
   readonly query: string;
@@ -42,6 +45,9 @@ export function DiscussionFindBar({
   readonly otherViews: readonly DiscussionOtherViewMatchSummary[];
   readonly members: DiscussionInput["participants"];
   readonly onSelectAudience: (audience: Audience) => void;
+  readonly hasUnloadedHistory?: boolean | undefined;
+  readonly loadingHistory?: boolean | undefined;
+  readonly onLoadAllHistory?: (() => void) | undefined;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const gt = useGT();
@@ -151,6 +157,21 @@ export function DiscussionFindBar({
           </InputGroupAddon>
         </InputGroup>
       </div>
+      {hasQuery && hasUnloadedHistory && onLoadAllHistory ? (
+        <div className="dropdown-glass pointer-events-auto flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-border/70 px-2.5 py-1.5 text-xs text-muted-foreground shadow-sm">
+          <span>
+            <T>Searching loaded rounds only</T>
+          </span>
+          <Button
+            size="xs"
+            variant="ghost-muted"
+            disabled={loadingHistory}
+            onClick={onLoadAllHistory}
+          >
+            {loadingHistory ? gt`Loading earlier rounds…` : gt`Load all rounds`}
+          </Button>
+        </div>
+      ) : null}
       {otherViews.length > 0 ? (
         <div className="dropdown-glass pointer-events-auto flex flex-wrap items-center gap-1 rounded-xl border border-border/70 px-2.5 py-1.5 text-xs text-muted-foreground shadow-sm">
           <span className="shrink-0">

@@ -111,6 +111,37 @@ export interface StepRow {
   /** For a step queued for a place, how many asked for one in its pool before it. */
   readonly ahead: number | bigint | null;
 }
+
+export interface DiscussionStepMetadataRow {
+  readonly name: string;
+  readonly kind: WorkflowStep["kind"];
+  readonly status: WorkflowStep["status"];
+  readonly thread_id: string | null;
+  readonly turn_id: string | null;
+  readonly environment_id: string | null;
+  readonly started_at: string;
+  readonly ended_at: string | null;
+  readonly has_valid_reply: number | bigint;
+  readonly has_valid_summary: number | bigint;
+  readonly has_valid_autopilot: number | bigint;
+  readonly visibility: string | null;
+  readonly audience_json: string | null;
+  readonly recipients_json: string | null;
+  readonly removed_members_json: string | null;
+  readonly members_count: number | bigint | null;
+  readonly models_count: number | bigint | null;
+  readonly automatic: number | bigint | boolean | null;
+  readonly share_only: number | bigint | boolean | null;
+  readonly question_prefix: string | null;
+  readonly shares_json: string | null;
+  readonly quotes_json: string | null;
+  readonly review_thread_id: string | null;
+  readonly stage_review_id: string | null;
+  readonly stage_review_stage: string | null;
+  readonly stage_review_status: string | null;
+  readonly stage_review_thread_id: string | null;
+  readonly stage_review_turn: number | bigint | null;
+}
 type ManualSummaryRow = Pick<StepRow, "name" | "thread_id" | "turn_id"> & {
   readonly run_id: string;
 };
@@ -626,6 +657,15 @@ export class WorkflowStore extends Context.Service<
     readonly stepsByPrefix?: (
       runId: string,
       prefix: string,
+    ) => Effect.Effect<ReadonlyArray<StepRow>>;
+    /** Lightweight indexed scan for discussion history indexing without fetching large reply/summary blobs. */
+    readonly discussionStepMetadata?: (
+      runId: string,
+    ) => Effect.Effect<ReadonlyArray<DiscussionStepMetadataRow>>;
+    /** Fetches full step rows for only the named steps, skipping pool subqueries for non-queue steps. */
+    readonly stepsByNames?: (
+      runId: string,
+      names: ReadonlyArray<string>,
     ) => Effect.Effect<ReadonlyArray<StepRow>>;
     /** Atomically upserts a turn's delivery metadata without clearing prior passes mid-write. */
     readonly upsertDiscussionDelivery?: (
@@ -2740,6 +2780,209 @@ export const make = Effect.gen(function* () {
         ORDER BY started_at, rowid
       `.pipe(Effect.orDie);
     }),
+    discussionStepMetadata: Effect.fn("WorkflowStore.discussionStepMetadata")(function* (runId) {
+      return yield* sql<DiscussionStepMetadataRow>`
+        SELECT
+          name,
+          kind,
+          status,
+          thread_id,
+          turn_id,
+          environment_id,
+          started_at,
+          ended_at,
+          CASE
+            WHEN name GLOB 'reply-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '"'
+            THEN CASE
+              WHEN LENGTH(result_json) > 128 THEN 1
+              WHEN LENGTH(TRIM(json_extract(result_json, '$'), CHAR(9, 10, 13, 32))) > 0
+                AND TRIM(json_extract(result_json, '$'), CHAR(9, 10, 13, 32)) != '[[PASS]]'
+              THEN 1
+              ELSE 0
+            END
+            ELSE 0
+          END AS has_valid_reply,
+          CASE
+            WHEN name GLOB 'summary-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+              AND json_extract(result_json, '$.model') IS NOT NULL
+              AND json_extract(result_json, '$.headline') IS NOT NULL
+            THEN 1 ELSE 0
+          END AS has_valid_summary,
+          CASE
+            WHEN name GLOB 'autopilot-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+              AND json_extract(result_json, '$.autopilotId') IS NOT NULL
+            THEN 1 ELSE 0
+          END AS has_valid_autopilot,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.visibility')
+          END AS visibility,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.audience')
+          END AS audience_json,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.recipients')
+          END AS recipients_json,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.removedMembers')
+          END AS removed_members_json,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_array_length(result_json, '$.members')
+          END AS members_count,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_array_length(result_json, '$.models')
+          END AS models_count,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.automatic')
+          END AS automatic,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.shareOnly')
+          END AS share_only,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN SUBSTR(json_extract(result_json, '$.question'), 1, 512)
+          END AS question_prefix,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.shares')
+          END AS shares_json,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.quotes')
+          END AS quotes_json,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.reviewTarget.threadId')
+            WHEN name GLOB 'review-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.threadId')
+          END AS review_thread_id,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.reviewTarget.stageReviewId')
+            WHEN name GLOB 'stage-review-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.reviewId')
+          END AS stage_review_id,
+          CASE
+            WHEN name GLOB 'message-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.reviewTarget.stage')
+            WHEN name GLOB 'stage-review-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.stage')
+          END AS stage_review_stage,
+          CASE
+            WHEN name GLOB 'stage-review-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.status')
+          END AS stage_review_status,
+          CASE
+            WHEN name GLOB 'stage-review-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.threadId')
+          END AS stage_review_thread_id,
+          CASE
+            WHEN name GLOB 'stage-review-[0-9]*' AND status = 'completed' AND result_json IS NOT NULL
+              AND SUBSTR(result_json, 1, 1) = '{'
+            THEN json_extract(result_json, '$.reviewTurn')
+          END AS stage_review_turn
+        FROM workflow_steps
+        WHERE run_id = ${runId}
+        ORDER BY started_at, rowid
+      `.pipe(Effect.orDie);
+    }),
+    stepsByNames: Effect.fn("WorkflowStore.stepsByNames")(function* (runId, names) {
+      const uniqueNames = [...new Set(names)];
+      if (uniqueNames.length === 0) return [];
+      const STEP_NAMES_CHUNK_SIZE = 400;
+      type OrderedStepRow = StepRow & { readonly _rowid: number | bigint };
+      const collected: Array<OrderedStepRow> = [];
+      for (let offset = 0; offset < uniqueNames.length; offset += STEP_NAMES_CHUNK_SIZE) {
+        const chunk = uniqueNames.slice(offset, offset + STEP_NAMES_CHUNK_SIZE);
+        const chunkRows = yield* sql<OrderedStepRow>`
+          SELECT rowid AS _rowid, name, kind, status, attempts, detail, thread_id, turn_id,
+                 environment_id, result_json, said, started_at, ended_at, NULL AS ahead
+          FROM workflow_steps
+          WHERE run_id = ${runId} AND ${sql.in("name", chunk)}
+          ORDER BY started_at, rowid
+        `;
+        collected.push(...chunkRows);
+      }
+      if (uniqueNames.length > STEP_NAMES_CHUNK_SIZE && collected.length > 1) {
+        collected.sort((left, right) =>
+          left.started_at < right.started_at
+            ? -1
+            : left.started_at > right.started_at
+              ? 1
+              : left._rowid < right._rowid
+                ? -1
+                : left._rowid > right._rowid
+                  ? 1
+                  : 0,
+        );
+      }
+      const queueNames = collected.filter((row) => row.kind === "queue").map((row) => row.name);
+      if (queueNames.length === 0) {
+        return collected.map(({ _rowid: _, ...row }) => row);
+      }
+      const queueByName = new Map<string, StepRow>();
+      for (let offset = 0; offset < queueNames.length; offset += STEP_NAMES_CHUNK_SIZE) {
+        const chunk = queueNames.slice(offset, offset + STEP_NAMES_CHUNK_SIZE);
+        const queueRows = yield* sql<StepRow>`
+          SELECT s.name, s.kind,
+                 CASE WHEN back.seq IS NULL THEN s.status ELSE 'running' END AS status,
+                 s.attempts, s.detail, s.thread_id, s.turn_id, s.environment_id, s.result_json, s.said,
+                 s.started_at, CASE WHEN back.seq IS NULL THEN s.ended_at END AS ended_at,
+                 CASE WHEN s.kind = 'queue' AND (s.status = 'running' OR back.seq IS NOT NULL) THEN (
+                   SELECT COUNT(*) FROM workflow_pool_places me
+                   JOIN workflow_pool_places other
+                     ON other.pool = me.pool
+                     AND ((other.state = 'returning' AND (me.state = 'queued'
+                       OR (me.state = 'returning' AND other.run_id != me.run_id
+                         AND (SELECT MIN(seq) FROM workflow_pool_places
+                              WHERE run_id = other.run_id AND state = 'returning')
+                           < (SELECT MIN(seq) FROM workflow_pool_places
+                              WHERE run_id = me.run_id AND state = 'returning'))))
+                       OR (other.state = 'queued' AND me.state = 'queued' AND other.seq < me.seq))
+                   JOIN workflow_runs r ON r.run_id = other.run_id AND r.status != 'paused'
+                   WHERE me.run_id = s.run_id AND me.name = s.name
+                 ) END AS ahead
+          FROM workflow_steps s
+          LEFT JOIN workflow_pool_places back
+            ON s.kind = 'queue' AND back.run_id = s.run_id AND back.name = s.name
+            AND back.state IN ('returning', 'back')
+          WHERE s.run_id = ${runId} AND ${sql.in("s.name", chunk)}
+        `;
+        for (const row of queueRows) {
+          queueByName.set(row.name, row);
+        }
+      }
+      return collected.map(({ _rowid: _, ...row }) => queueByName.get(row.name) ?? row);
+    }, Effect.orDie),
     referenceNoted: Effect.fn("WorkflowStore.referenceNoted")(function* (runId, step, reference) {
       const at = yield* now;
       const addressJson = jsonText(reference.address);

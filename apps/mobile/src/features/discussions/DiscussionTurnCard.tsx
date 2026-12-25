@@ -2,6 +2,8 @@ import {
   annotateDiscussionMemberMentionsMarkdown,
   discussionPlainSummary,
   discussionReplyTo,
+  discussionResolveReferencedQuote,
+  discussionResolveReferencedSource,
   discussionStepEnvironmentId,
   discussionStepTimestamp,
   discussionSummaryMarkdown,
@@ -16,6 +18,7 @@ import {
   resolveDiscussionMissingReplyReason,
   type DiscussionDeliveryMemberRecord,
   type DiscussionLinkableImplementation,
+  type DiscussionSource,
 } from "@t3tools/client-runtime/discussion";
 import {
   resolveDiscussionAccountDisplay,
@@ -26,6 +29,7 @@ import {
   resolveDiscussionReviewSnapshot,
   type ChatAttachment,
   type DiscussionContextRecord,
+  type DiscussionHistoryMeta,
   type DiscussionInput,
   type DiscussionMessage,
   type EnvironmentId,
@@ -89,6 +93,12 @@ import {
 } from "./discussionMemberColors";
 import { DiscussionMemberRequests } from "./DiscussionMemberRequests";
 import { DiscussionSummaryCard } from "./DiscussionSummaryCard";
+
+const EMPTY_SOURCE_BY_ID: ReadonlyMap<string, DiscussionSource> = new Map();
+const EMPTY_QUOTE_BY_ID: ReadonlyMap<
+  string,
+  { readonly member: number; readonly step?: WorkflowStep | undefined }
+> = new Map();
 
 function RoundMemberStatusGlyph(props: {
   readonly status: DiscussionRoundMemberStatus;
@@ -243,7 +253,13 @@ export interface DiscussionTurnPromptRowProps {
   readonly activeIndependentMember: DiscussionIndependentTabSelection;
   readonly processCollapsed?: boolean;
   readonly members: DiscussionInput["participants"];
+  readonly discussionInput?: DiscussionInput | null | undefined;
   readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly sourceById?: ReadonlyMap<string, DiscussionSource>;
+  readonly quoteById?: ReadonlyMap<
+    string,
+    { readonly member: number; readonly step?: WorkflowStep | undefined }
+  >;
   readonly runStartedAt?: string | null;
   readonly formatMessageTime?: (input: string) => string;
   readonly pendingMemberIndices?: ReadonlySet<number>;
@@ -552,6 +568,76 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
               {visibilityBadge}
             </Text>
           ) : null}
+          {message.shares && message.shares.length > 0 ? (
+            <View className="gap-1.5">
+              {message.shares.map((id) => {
+                const source = discussionResolveReferencedSource(
+                  id,
+                  props.sourceById ?? EMPTY_SOURCE_BY_ID,
+                  stepByName,
+                  props.members,
+                  props.discussionInput,
+                );
+                if (!source) {
+                  return (
+                    <View
+                      key={`share:${id}`}
+                      className="border-l-2 border-border-subtle py-0.5 pl-2"
+                    >
+                      <Text className="text-xs text-user-bubble-foreground-muted">
+                        {gt`Quoted from an earlier round`}
+                      </Text>
+                    </View>
+                  );
+                }
+                const authorLabel =
+                  source.author ?? gt({ context: "discussion author label for the user" })`You`;
+                const preview = discussionPlainSummary(source.text);
+                return (
+                  <View key={`share:${id}`} className="border-l-2 border-border-subtle py-0.5 pl-2">
+                    <Text numberOfLines={2} className="text-xs text-user-bubble-foreground-muted">
+                      {[authorLabel, preview].filter(Boolean).join(" · ")}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+          {message.quotes.length > 0 ? (
+            <View className="gap-1.5">
+              {message.quotes.map((id) => {
+                const quoted = discussionResolveReferencedQuote(
+                  id,
+                  props.quoteById ?? EMPTY_QUOTE_BY_ID,
+                  stepByName,
+                );
+                const text =
+                  typeof quoted?.step?.result === "string" ? quoted.step.result.trim() : "";
+                if (!quoted || !text) {
+                  return (
+                    <View
+                      key={`quote:${id}`}
+                      className="border-l-2 border-border-subtle py-0.5 pl-2"
+                    >
+                      <Text className="text-xs text-user-bubble-foreground-muted">
+                        {gt`Quoted from an earlier round`}
+                      </Text>
+                    </View>
+                  );
+                }
+                const memberName =
+                  props.members[quoted.member]?.name ?? gt`Member ${{ index: quoted.member + 1 }}`;
+                const preview = discussionPlainSummary(text);
+                return (
+                  <View key={`quote:${id}`} className="border-l-2 border-border-subtle py-0.5 pl-2">
+                    <Text numberOfLines={2} className="text-xs text-user-bubble-foreground-muted">
+                      {[memberName, preview].filter(Boolean).join(" · ")}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
           {conversationRefs.length > 0 ? (
             <View className="flex-row flex-wrap gap-1.5">
               {conversationRefs.map((ref) => (
@@ -592,13 +678,15 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
               ))}
             </View>
           ) : null}
-          <SelectableMarkdownText
-            markdown={annotatedQuestion}
-            userMessage
-            textStyle={markdownStyles.nativeTextStyle}
-            linkCustomization={mentionLinkCustomization}
-            onLinkPress={handlePromptLinkPress}
-          />
+          {!(message.shareOnly && !annotatedQuestion.trim()) ? (
+            <SelectableMarkdownText
+              markdown={annotatedQuestion}
+              userMessage
+              textStyle={markdownStyles.nativeTextStyle}
+              linkCustomization={mentionLinkCustomization}
+              onLinkPress={handlePromptLinkPress}
+            />
+          ) : null}
         </View>
       )}
 
@@ -1470,6 +1558,7 @@ export interface DiscussionTurnSummaryRowProps {
   readonly latestAllTurn: number;
   readonly turnItem: DiscussionTurn;
   readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly discussionHistory?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined;
   readonly members: DiscussionInput["participants"];
   readonly removedMembers: ReadonlySet<number>;
   readonly serverConfig: ServerConfig | null;
@@ -1632,7 +1721,8 @@ export function DiscussionTurnSummaryRow(props: DiscussionTurnSummaryRowProps) {
           fallbackImplLabel,
         );
         const reviewed =
-          impl.status === "ready" && isDiscussionImplementationReviewed(impl, props.steps);
+          impl.status === "ready" &&
+          isDiscussionImplementationReviewed(impl, props.steps, props.discussionHistory);
         const isNeedsApproval = impl.status === "needs_approval";
         const isImplementing = impl.status === "implementing";
         const isFailed = impl.status === "failed";

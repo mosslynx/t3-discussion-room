@@ -12314,6 +12314,18 @@
   "e8ca66826fa1869f": "Mostrar arquivos alterados",
   "2801b4df3a4d8ab8": "Selecionar diff",
   "7a5d1c9379d91c1d": "Último turno",
+  "3c7bc43755f39b53": "Check your connection and try again.",
+  "a8eb51a0fe0818af": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " earlier round"],
+        "other": [["count"], " earlier rounds"]
+      }
+    ]
+  ],
+  "c7c4488711e3a4f5": ["Earlier rounds in ", ["channel"], " have not been loaded yet."],
   "7e1351b99dc87a64": "Turno",
   "5278f972c1aa05e9": "Repositório",
   "fc09b2c29743bc12": "Limpar seleção de linhas",
@@ -13015,6 +13027,77 @@
   "89e4c5c259270e26": "Editar regra",
   "06848260e7004d3d": "Parada de emergência",
   "2c4d96756d96da14": "Parar",
+  "0b31fcf82aab7adc": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Inherited context (",
+          ["count"],
+          " round · ",
+          ["publicCount"],
+          " public, ",
+          ["independentCount"],
+          " independent)"
+        ],
+        "other": [
+          "Inherited context (",
+          ["count"],
+          " rounds · ",
+          ["publicCount"],
+          " public, ",
+          ["independentCount"],
+          " independent)"
+        ]
+      }
+    ]
+  ],
+  "da34c2703584a965": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Inherited context (", ["count"], " public round)"],
+        "other": ["Inherited context (", ["count"], " public rounds)"]
+      }
+    ]
+  ],
+  "8c6f2db81a23a2a9": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Inherited context (", ["count"], " independent round)"],
+        "other": ["Inherited context (", ["count"], " independent rounds)"]
+      }
+    ]
+  ],
+  "b2790d4da89cd0eb": "Loading earlier rounds…",
+  "3779feebdf55a530": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Show earlier (", ["count"], " round)"],
+        "other": ["Show earlier (", ["count"], " rounds)"]
+      }
+    ]
+  ],
+  "4e38d31106fb8211": "Could not load earlier rounds.",
+  "838d1a87c8f96e7b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Load earlier (", ["count"], " round)"],
+        "other": ["Load earlier (", ["count"], " rounds)"]
+      }
+    ]
+  ],
+  "8bc941b3e56d3281": "Load earlier rounds",
+  "2255594e5099edcd": "Show recent rounds",
+  "242705d5b1f76a37": ["Show more (+", ["count"], ")"],
   "6f4ab67d40bdec34": ["Revisão de etapa em andamento · ", ["stage"]],
   "6aa2a37137048097": ["Reavaliando revisão automática ", ["current"], "/", ["max"], "."],
   "700e0b4ac6c31133": ["Revisão automática ativada (até ", ["max"], ")."],
@@ -13274,6 +13357,7 @@
   "c48cae4e636b16c9": "Only chat discussions can be reopened.",
   "de38e4afae7c1145": "Could not delete discussion",
   "72ee914c9f4daed0": "Multi-agent discussion",
+  "8372fbf4525c1fd9": "Could not load round summary",
   "2119f928eae9347f": "Delete discussion?",
   "95ae6688ac7eb485": [
     "Delete \"",
@@ -13299,6 +13383,8 @@
   "1d1c6d9202c5c0d5": "Não foi possível parar o piloto automático",
   "2f7a2baa2beaa012": "Não foi possível cancelar a revisão de etapa",
   "9dc8c5c0be73bed9": "Não foi possível atualizar a revisão de etapa",
+  "3624c8bf78c2d136": "Could not verify discussion memory. Retry or turn off memory inheritance to start fresh.",
+  "bc626920eeecfea8": "Wait for discussion memory eligibility to finish checking.",
   "f3bf2071895dc911": "Choose a model before starting implementation.",
   "83943d6efb697f4a": [["source"], " mesclada em ", ["target"]],
   "1377768610876c76": "Abortar merge?",
@@ -13514,6 +13600,8 @@
   "af6335c65b840811": "Revisão de etapa",
   "6bb4556a2755b4d3": "Auditoria final",
   "aacb369c54982516": ["Foco da revisão: ", ["focus"]],
+  "94485f624130d65e": "Quoted from an earlier round",
+  "e8a3b91e61c4ac87": "You",
   "f65edcbdf432c929": "Open floor",
   "bc8ccbc339c3b31e": [
     [
@@ -13582,6 +13670,8 @@
   "d57a586e553990b7": "Switch model…",
   "263a68303cccdf1c": ["Actions for ", ["name"]],
   "e9ca4d19ec22787d": ["Member ", ["index"]],
+  "42ff8dd6a64cf594": "Checking discussion memory…",
+  "bac9a4fe0bfb9e6f": "Could not verify discussion memory. Retry or turn this off to start fresh.",
   "970457ec940d74f6": ["Inherit ", ["member"], "'s discussion memory"],
   "a38172c254996e38": "Inherit member's discussion memory",
   "f75aa363756b6616": "Only available when implementing with a discussion member.",

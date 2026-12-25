@@ -499,7 +499,7 @@ export default function DiscussionChat(props: DiscussionProps) {
   const [mutatingLifecycle, setMutatingLifecycle] = useState(false);
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
   const detail = useEnvironmentQuery(
-    runId === null ? null : serverEnvironment.workflowRun({ environmentId, input: { runId } }),
+    runId === null ? null : serverEnvironment.discussionRun({ environmentId, runId }),
   );
   const available = live.data?.workflows.some(
     (item) => item.name === DISCUSSION_WORKFLOW && item.version === 1,
@@ -559,6 +559,7 @@ export default function DiscussionChat(props: DiscussionProps) {
             visibleProviders={props.providers}
             options={new Map()}
             timeline={[]}
+            discussionHistory={data?.discussionHistory}
             runStartedAt={data?.run.startedAt}
             runActive={data ? data.run.endedAt === null : false}
             isStarted={Boolean(data?.discussion)}

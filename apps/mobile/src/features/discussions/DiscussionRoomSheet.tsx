@@ -23,6 +23,7 @@ import {
 import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
 import type {
   DiscussionAutopilotRecord,
+  DiscussionHistoryMeta,
   DiscussionInput,
   EnvironmentId,
   ModelSelection,
@@ -104,6 +105,7 @@ function DiscussionRoomSheetImplementationRow(props: {
   readonly isLast: boolean;
   readonly members: DiscussionInput["participants"];
   readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly discussionHistory?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined;
   readonly fallbackImplLabel: string;
   readonly runActive: boolean;
   readonly canStageReview: boolean | undefined;
@@ -148,7 +150,9 @@ function DiscussionRoomSheetImplementationRow(props: {
     props.fallbackImplLabel,
   );
   const rowTitle = impl.thread?.title?.trim() || implLabel;
-  const reviewed = impl.status === "ready" && isDiscussionImplementationReviewed(impl, props.steps);
+  const reviewed =
+    impl.status === "ready" &&
+    isDiscussionImplementationReviewed(impl, props.steps, props.discussionHistory);
   const statusLabel =
     impl.status === "needs_approval"
       ? gt`Needs approval`
@@ -447,6 +451,7 @@ export interface DiscussionRoomSheetProps {
   readonly timeline: DiscussionTimeline;
   readonly scopedTimeline: DiscussionTimeline;
   readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly discussionHistory?: DiscussionHistoryMeta | null | undefined;
   readonly runStartedAt?: string | null;
   readonly formatMessageTime?: (input: string) => string;
   readonly members: DiscussionInput["participants"];
@@ -527,9 +532,21 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
     props.timeline,
     props.members.length,
     props.runActive,
+    props.discussionHistory,
   );
-  const branches = discussionBranchSummaries(props.timeline, props.members.length);
-  const outlineTurns = discussionOutlineTurns(props.scopedTimeline, props.steps, props.members);
+  const branches = discussionBranchSummaries(
+    props.timeline,
+    props.members.length,
+    props.discussionHistory,
+  );
+  const activeScope = audienceScopeKey(props.audience);
+  const outlineTurns = discussionOutlineTurns(
+    props.timeline,
+    props.steps,
+    props.members,
+    props.discussionHistory,
+  ).filter((item) => item.scope === activeScope);
+  const scopedTurnByTurn = new Map(props.scopedTimeline.map((item) => [item.turn, item] as const));
   const stepByName = new Map(props.steps.map((step) => [step.name, step]));
   const memberSummaries = discussionMemberSummaries(
     props.timeline,
@@ -537,6 +554,9 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
     props.selections,
     props.environmentId,
     props.runActive,
+    props.discussionHistory?.memberLatestThreads
+      ? { memberLatestThreads: props.discussionHistory.memberLatestThreads }
+      : undefined,
   );
   const removedSet = new Set(props.removedMembers);
   const accountProviders = serverProvidersToDiscussionAccountEntries(
@@ -811,6 +831,7 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
                     }
                     members={props.members}
                     steps={props.steps}
+                    discussionHistory={props.discussionHistory}
                     fallbackImplLabel={fallbackImplLabel}
                     runActive={props.runActive}
                     canStageReview={props.canStageReview}
@@ -1100,7 +1121,7 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
                 }
               >
                 {outlineTurns.map((outlineTurn, index) => {
-                  const scopedTurn = props.scopedTimeline[index];
+                  const scopedTurn = scopedTurnByTurn.get(outlineTurn.turn);
                   const isLast = index === outlineTurns.length - 1;
                   const isRunning =
                     outlineTurn.isRunning || props.runningTurnNumbers.has(outlineTurn.turn);
@@ -1131,7 +1152,7 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
                           : outlineTurn.automatic
                             ? gt`Open floor`
                             : null;
-                  const replyCount = outlineTurn.replies.length;
+                  const replyCount = outlineTurn.replyCount ?? outlineTurn.replies.length;
                   const replyCountLabel =
                     replyCount > 0
                       ? gt`${plural(
@@ -1149,11 +1170,9 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
                       : hasFailed
                         ? gt`Failed`
                         : null;
-                  const rawTurnTimestamp = discussionTurnTimestamp(
-                    outlineTurn.turn,
-                    stepByName,
-                    props.runStartedAt,
-                  );
+                  const rawTurnTimestamp =
+                    outlineTurn.timestamp ??
+                    discussionTurnTimestamp(outlineTurn.turn, stepByName, props.runStartedAt);
                   const timeLabel =
                     rawTurnTimestamp && props.formatMessageTime
                       ? props.formatMessageTime(rawTurnTimestamp) || null

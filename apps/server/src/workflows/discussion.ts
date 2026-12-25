@@ -620,6 +620,15 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
     let stopped = false;
     let preparedReview: PreparedDiscussionReviewPayload | null = null;
     let reviewSnapshot: DiscussionReviewSnapshot | null = null;
+    let cachedPass0Steps:
+      | ReadonlyArray<{
+          readonly name: string;
+          readonly status: string;
+          readonly detail: string | null;
+          readonly thread_id: string | null;
+          readonly result_json: string | null;
+        }>
+      | undefined;
     if (turn < replayUntil) {
       const savedStep = recorded.get(discussionReviewStep(turn));
       const savedSnapshot = savedStep
@@ -750,21 +759,35 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         });
         if (preparedReview !== null) {
           // Re-verify live worktree sync outside Activity.make so post-Activity crash replays
-          // report current cwd truth instead of a stale journal-cached "synced" status.
+          // report current cwd truth instead of a stale journal-cached "synced" status. Skip on
+          // historical replay once every pass-0 speaker has already settled.
           if (preparedReview.snapshot.targetOid !== null) {
-            const liveMemberSync = yield* verifyDiscussionReviewMemberSync({
-              runId: run.runId,
-              discussionProject: project,
-              snapshot: preparedReview.snapshot,
-              recipients: reviewRecipients,
-            }).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-            preparedReview = {
-              ...preparedReview,
-              snapshot: {
-                ...preparedReview.snapshot,
-                memberSync: liveMemberSync,
-              },
-            };
+            const pass0Steps = run.store.discussionPassSteps
+              ? yield* run.store.discussionPassSteps(run.runId, turn, 0)
+              : yield* run.store.steps(run.runId);
+            cachedPass0Steps = pass0Steps;
+            const pass0ByName = new Map(pass0Steps.map((step) => [step.name, step] as const));
+            const hasPendingPass0Speaker = speakers.some((member) => {
+              const step = pass0ByName.get(discussionReplyStep(turn, 0, member));
+              return (
+                step === undefined || (step.status !== "completed" && step.status !== "failed")
+              );
+            });
+            if (hasPendingPass0Speaker) {
+              const liveMemberSync = yield* verifyDiscussionReviewMemberSync({
+                runId: run.runId,
+                discussionProject: project,
+                snapshot: preparedReview.snapshot,
+                recipients: reviewRecipients,
+              }).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+              preparedReview = {
+                ...preparedReview,
+                snapshot: {
+                  ...preparedReview.snapshot,
+                  memberSync: liveMemberSync,
+                },
+              };
+            }
           }
           reviewSnapshot = preparedReview.snapshot;
           if (!isolated && reviewSnapshot.targetOid !== null)
@@ -1043,9 +1066,12 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           : null;
         // Lightweight indexed read of only this turn/pass reply statuses and delivery step so
         // restart replay preserves existing pass metadata and never scans full historical blobs.
-        const passSteps = run.store.discussionPassSteps
-          ? yield* run.store.discussionPassSteps(run.runId, turn, pass)
-          : yield* run.store.steps(run.runId);
+        const passSteps =
+          pass === 0 && cachedPass0Steps !== undefined
+            ? cachedPass0Steps
+            : run.store.discussionPassSteps
+              ? yield* run.store.discussionPassSteps(run.runId, turn, pass)
+              : yield* run.store.steps(run.runId);
         const existingStepsByName = new Map(passSteps.map((step) => [step.name, step] as const));
         const existingDeliveryStep = existingStepsByName.get(discussionDeliveryStep(turn));
         const existingDelivery =
@@ -1077,43 +1103,51 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           }
         };
         for (const plan of plans) {
-          const raw = plan.buildDetailed(!!plan.forkFrom);
           const existingStep = existingStepsByName.get(plan.name);
           const hasStartedThread = existingStep !== undefined && existingStep.thread_id !== null;
           if (existingStep !== undefined) {
             if (existingStep.status === "completed") {
               preparedPlans.push({
                 kind: "passthrough_replay",
-                brief: raw.brief,
-                ...(raw.materials ? { materials: raw.materials } : {}),
+                brief: "",
               });
               continue;
             }
-            if (existingStep.status === "failed" && !hasStartedThread) {
-              const recordedPassDelivery = resolveDiscussionMemberDelivery(
-                existingDelivery,
-                pass,
-                plan.member,
-              );
-              const preSendMarked = yield* run.store.marked(
-                run.runId,
-                `discussion-pre-send-fail:${plan.name}`,
-              );
-              if (preSendMarked || recordedPassDelivery?.mode === "failed_pre_send") {
-                preparedPlans.push({
-                  kind: "already_failed_pre_send",
-                  reason:
-                    existingStep.detail ??
-                    recordedPassDelivery?.reason ??
-                    "Input exceeds the discussion limit.",
-                });
-                continue;
+            if (existingStep.status === "failed") {
+              if (!hasStartedThread) {
+                const recordedPassDelivery = resolveDiscussionMemberDelivery(
+                  existingDelivery,
+                  pass,
+                  plan.member,
+                );
+                const preSendMarked = yield* run.store.marked(
+                  run.runId,
+                  `discussion-pre-send-fail:${plan.name}`,
+                );
+                if (preSendMarked || recordedPassDelivery?.mode === "failed_pre_send") {
+                  preparedPlans.push({
+                    kind: "already_failed_pre_send",
+                    reason:
+                      existingStep.detail ??
+                      recordedPassDelivery?.reason ??
+                      "Input exceeds the discussion limit.",
+                  });
+                  continue;
+                }
               }
+              // Non-pre-send failed steps already exhausted retries and committed terminal failure
+              // to the journal (`workflowAgent.ts`); skip rebuilding catch-up prompts on replay.
+              preparedPlans.push({
+                kind: "passthrough_replay",
+                brief: "",
+              });
+              continue;
             }
-            // In-flight running steps (whether thread_id is bound or not) and non-pre-send failed
-            // steps ALWAYS compute budgeted catch-up so both unstarted recoveries and retry rounds
-            // after restart never send an unbudgeted >120k prompt.
+            // In-flight running steps (whether thread_id is bound or not) ALWAYS compute budgeted
+            // catch-up so both unstarted recoveries and retry rounds after restart never send an
+            // unbudgeted >120k prompt.
           }
+          const raw = plan.buildDetailed(!!plan.forkFrom);
 
           const rawTotalChars = estimateFinalProviderInputChars({
             brief: raw.brief,

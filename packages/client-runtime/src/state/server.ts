@@ -67,6 +67,7 @@ import {
   type WorkflowRunNode,
   workflowRunRefreshKey,
 } from "../workflows.ts";
+import { createDiscussionHistoryAtoms } from "./discussionHistory.ts";
 import {
   currentSession,
   isRpcClientError,
@@ -1509,6 +1510,9 @@ export function createServerEnvironmentAtoms<R, E>(
         }),
       ).pipe(Atom.withLabel("environment-data:server:workflows:about-everywhere")),
   );
+  const discussionHistory = createDiscussionHistoryAtoms(runtime, {
+    liveWorkflowSnapshot,
+  });
 
   return {
     configValueAtom,
@@ -1733,6 +1737,13 @@ export function createServerEnvironmentAtoms<R, E>(
         return Atom.make((get) => workflowRunRefreshKey(snapshot(get), input.runId));
       },
     }),
+    discussionRun: discussionHistory.discussionRun,
+    discussionHistoryOverlay: discussionHistory.discussionHistoryOverlay,
+    discussionMemberMemory: discussionHistory.discussionMemberMemory,
+    loadEarlierDiscussionHistory: discussionHistory.loadEarlierDiscussionHistory,
+    ensureDiscussionTurnLoaded: discussionHistory.ensureDiscussionTurnLoaded,
+    collapseEarlierDiscussionHistory: discussionHistory.collapseEarlierDiscussionHistory,
+    refreshDiscussionRun: discussionHistory.refreshDiscussionRun,
     discussionAutopilotResumePreflight: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:workflows:autopilot-resume-preflight",
       tag: WS_METHODS.workflowsPreflightDiscussionAutopilotResume,

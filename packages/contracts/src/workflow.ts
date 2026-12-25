@@ -2,12 +2,15 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
+  EnvironmentId,
   IsoDateTime,
   NonNegativeInt,
+  PositiveInt,
   RunId,
   ThreadId,
   TrimmedNonEmptyString,
   TrimmedString,
+  TurnId,
 } from "./baseSchemas.ts";
 import { ChatAttachment, PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "./chatAttachment.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
@@ -133,6 +136,9 @@ export function resolveDiscussionRoster(
 export const MIN_DISCUSSION_FOLLOW_UPS = 1;
 export const MAX_DISCUSSION_FOLLOW_UPS = 50;
 
+export const DiscussionVisibility = Schema.Literals(["single", "independent", "public", "group"]);
+export type DiscussionVisibility = typeof DiscussionVisibility.Type;
+
 export const DiscussionMaterials = Schema.Struct({
   attachments: Schema.Array(ChatAttachment).check(Schema.isMaxLength(100)),
   context: Schema.optionalKey(OrchestrationMessageContext),
@@ -140,7 +146,7 @@ export const DiscussionMaterials = Schema.Struct({
 export type DiscussionMaterials = typeof DiscussionMaterials.Type;
 const discussionAudience = Schema.Struct({
   materials: Schema.optionalKey(DiscussionMaterials),
-  visibility: Schema.Literals(["single", "independent", "public", "group"]),
+  visibility: DiscussionVisibility,
   audience: Schema.optionalKey(Schema.Array(NonNegativeInt).check(Schema.isMinLength(1))),
   shares: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   shareOnly: Schema.optionalKey(Schema.Boolean),
@@ -1413,11 +1419,14 @@ export const WorkflowRun = Schema.Struct({
 });
 export type WorkflowRun = typeof WorkflowRun.Type;
 
+export const WorkflowStepStatus = Schema.Literals(["running", "completed", "failed"]);
+export type WorkflowStepStatus = typeof WorkflowStepStatus.Type;
+
 export const WorkflowStep = Schema.Struct({
   name: Schema.String,
   // A sleep's `detail` is when it wakes, as an ISO time. A `queue` step waits for a place in a pool.
   kind: Schema.Literals(["step", "wait", "agent", "ask", "sleep", "queue"]),
-  status: Schema.Literals(["running", "completed", "failed"]),
+  status: WorkflowStepStatus,
   attempts: Schema.Number,
   detail: Schema.NullOr(Schema.String),
   /** The thread an agent step ran in. */
@@ -1642,7 +1651,72 @@ export const WorkflowRunsSubscribeInput = Schema.Struct({
   changes: Schema.optionalKey(Schema.Boolean),
 });
 
-export const WorkflowRunGetInput = Schema.Struct({ runId: Schema.String });
+export const DiscussionHistoryWindow = Schema.Struct({
+  tailTurns: Schema.optionalKey(PositiveInt),
+  beforeTurn: Schema.optionalKey(NonNegativeInt),
+  throughTurn: Schema.optionalKey(NonNegativeInt),
+  limitTurns: Schema.optionalKey(PositiveInt),
+  scope: Schema.optionalKey(TrimmedNonEmptyString),
+  memberMemoryThroughTurn: Schema.optionalKey(NonNegativeInt),
+  includeIndependentForMembers: Schema.optionalKey(Schema.Array(NonNegativeInt)),
+});
+export type DiscussionHistoryWindow = typeof DiscussionHistoryWindow.Type;
+
+export const WorkflowRunGetInput = Schema.Struct({
+  runId: Schema.String,
+  discussionWindow: Schema.optionalKey(DiscussionHistoryWindow),
+});
+export type WorkflowRunGetInput = typeof WorkflowRunGetInput.Type;
+
+export const DiscussionTurnIndexEntry = Schema.Struct({
+  turn: NonNegativeInt,
+  visibility: DiscussionVisibility,
+  audience: Schema.optionalKey(Schema.Array(NonNegativeInt)),
+  scope: Schema.String,
+  automatic: Schema.Boolean,
+  shareOnly: Schema.optionalKey(Schema.Boolean),
+  questionPreview: Schema.String,
+  startedAt: IsoDateTime,
+  endedAt: Schema.NullOr(IsoDateTime),
+  replyCount: NonNegativeInt,
+  hasSummary: Schema.Boolean,
+  summaryStatus: Schema.optionalKey(WorkflowStepStatus),
+  summaryUpdatedAt: Schema.optionalKey(IsoDateTime),
+  isRunning: Schema.Boolean,
+  reviewThreadId: Schema.optionalKey(ThreadId),
+  stageReviewId: Schema.optionalKey(TrimmedNonEmptyString),
+  stageReviewStage: Schema.optionalKey(Schema.String),
+  hasEffectiveReview: Schema.optionalKey(Schema.Boolean),
+  independentReplyMembers: Schema.optionalKey(Schema.Array(NonNegativeInt)),
+});
+export type DiscussionTurnIndexEntry = typeof DiscussionTurnIndexEntry.Type;
+
+export const DiscussionMemberLatestThread = Schema.Struct({
+  member: NonNegativeInt,
+  scope: Schema.String,
+  threadId: Schema.NullOr(ThreadId),
+  turnId: Schema.optionalKey(TurnId),
+  environmentId: Schema.NullOr(EnvironmentId),
+  turn: NonNegativeInt,
+  pass: Schema.optionalKey(NonNegativeInt),
+  status: WorkflowStepStatus,
+  latestStatus: Schema.optionalKey(WorkflowStepStatus),
+  latestStatusTurn: Schema.optionalKey(NonNegativeInt),
+  latestStatusPass: Schema.optionalKey(NonNegativeInt),
+  completedPublic: Schema.optionalKey(Schema.Boolean),
+});
+export type DiscussionMemberLatestThread = typeof DiscussionMemberLatestThread.Type;
+
+export const DiscussionHistoryMeta = Schema.Struct({
+  totalTurns: NonNegativeInt,
+  loadedTurns: Schema.Array(NonNegativeInt),
+  oldestLoadedTurn: Schema.NullOr(NonNegativeInt),
+  hasMoreEarlier: Schema.Boolean,
+  turnIndex: Schema.Array(DiscussionTurnIndexEntry),
+  memberLatestThreads: Schema.Array(DiscussionMemberLatestThread),
+  memberMemoryThreads: Schema.optionalKey(Schema.Array(DiscussionMemberLatestThread)),
+});
+export type DiscussionHistoryMeta = typeof DiscussionHistoryMeta.Type;
 
 /**
  * Runs whose subject is at the web address `subject`, or is the `issue` or `pullRequest` given:
@@ -1703,6 +1777,8 @@ export const WorkflowRunDetail = Schema.Struct({
   questions: Schema.optional(Schema.Array(WorkflowQuestion)),
   /** Summaries of the runs it directly invoked, including runs the list leaves out. */
   children: Schema.optional(Schema.Array(WorkflowRun)),
+  /** Present when a discussion chat run is fetched with `discussionWindow`. */
+  discussionHistory: Schema.optionalKey(DiscussionHistoryMeta),
 });
 export type WorkflowRunDetail = typeof WorkflowRunDetail.Type;
 

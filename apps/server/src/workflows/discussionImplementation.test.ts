@@ -31,6 +31,7 @@ import {
   ProviderThreadId,
   RunId,
   ThreadId,
+  TurnId,
   discussionAutopilotStep,
   discussionDeliveryStep,
   discussionImplStep,
@@ -33567,4 +33568,1131 @@ it.live(
         }).pipe(Effect.provide(fullLayer));
       }),
     ).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.effect(
+  "bounds discussion history reads by window/scope, deduplicates stage-reviews, includes cross-turn references and active turns, and avoids redundant stage-review reads on sweep",
+  () =>
+    Effect.gen(function* () {
+      const database = NodeSqliteClient.layer({ filename: ":memory:" });
+      const baseSha = "a".repeat(40);
+      const implThreadA = ThreadId.make("impl-thread-a");
+      const implThreadB = ThreadId.make("impl-thread-b");
+
+      let fullStepsCalls = 0;
+      let metadataCalls = 0;
+      let stepsByNamesCalls = 0;
+      let stageReviewPrefixCalls = 0;
+
+      const spyStoreLayer = Layer.effect(
+        WorkflowStore.WorkflowStore,
+        Effect.gen(function* () {
+          const base = yield* WorkflowStore.WorkflowStore;
+          return WorkflowStore.WorkflowStore.of({
+            ...base,
+            steps: (runId) => {
+              fullStepsCalls += 1;
+              return base.steps(runId);
+            },
+            stepsByPrefix: (runId, prefix) => {
+              if (prefix === "stage-review-") stageReviewPrefixCalls += 1;
+              return base.stepsByPrefix!(runId, prefix);
+            },
+            discussionStepMetadata: (runId) => {
+              metadataCalls += 1;
+              return base.discussionStepMetadata!(runId);
+            },
+            stepsByNames: (runId, names) => {
+              stepsByNamesCalls += 1;
+              return base.stepsByNames!(runId, names);
+            },
+          });
+        }),
+      ).pipe(Layer.provide(WorkflowStore.layer));
+
+      const threads = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [implThreadA, makeThreadShell({ id: implThreadA, projectId: PROJ_A, title: "Impl A" })],
+        [implThreadB, makeThreadShell({ id: implThreadB, projectId: PROJ_A, title: "Impl B" })],
+      ]);
+      const mockServices = makeMockServices({
+        projects: [makeProject(PROJ_A, "/repo-a")],
+        threads,
+      });
+
+      const agentsLayer = Layer.succeed(
+        WorkflowAgents,
+        WorkflowAgents.of({
+          start: ({ key, origin, thread }) =>
+            Effect.succeed({ threadId: thread ?? origin.step, turnId: key }),
+          result: () => Effect.succeed({ ending: "completed" as const, detail: "", reply: "" }),
+          interrupt: () => Effect.succeed("stopped" as const),
+        }),
+      );
+      const migratedDatabase = Layer.effectDiscard(
+        WorkflowsMigration.pipe(
+          Effect.andThen(WorkflowSkippedRunsMigration),
+          Effect.andThen(WorkflowRunTagsMigration),
+          Effect.andThen(WorkflowMailSenderMigration),
+          Effect.andThen(WorkflowPoolsMigration),
+          Effect.andThen(WorkflowRunSubjectMigration),
+          Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+          Effect.andThen(WorkflowRunTagIndexMigration),
+          Effect.andThen(WorkflowRunResultPreviewsMigration),
+        ),
+      ).pipe(Layer.provideMerge(database));
+
+      const appLayer = Layer.mergeAll(
+        WorkflowEngine.layer([], spyStoreLayer).pipe(
+          Layer.provide(Layer.mergeAll(agentsLayer, mockServices, layerNode)),
+        ),
+        WorkflowStore.layer,
+      ).pipe(Layer.provide(migratedDatabase));
+
+      yield* Effect.gen(function* () {
+        const store = yield* WorkflowStore.WorkflowStore;
+        const workflows = yield* Workflows.Workflows;
+        const runId = "disc-bounded-history-1";
+        const participants = [
+          { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+          { name: "Neon", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+          { name: "Claude", instanceId: PROVIDER_A, model: "claude-sonnet" },
+        ];
+        const models = participants.map(({ model }) => ({ model }));
+
+        yield* store.runStarted({
+          runId,
+          workflow: DISCUSSION_WORKFLOW,
+          version: 1,
+          engineTag: "test",
+          idempotencyKey: "disc-bounded-history-key",
+          input: {
+            project: PROJ_A,
+            baseRef: baseSha,
+            question: "[spec.md](t3-context:file:1) Initial public architecture question",
+            mode: "chat",
+            chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            participants,
+          },
+        });
+        yield* store.runStatus(runId, "waiting", "message-6");
+
+        const seedMessage = (turn: number, message: DiscussionMessage) =>
+          Effect.gen(function* () {
+            const name = discussionMessageStep(turn);
+            yield* store.stepStarted(runId, name, "wait");
+            yield* store.stepResult(
+              runId,
+              name,
+              message as unknown as Schema.Json,
+              undefined,
+              true,
+            );
+            yield* store.stepEnded(runId, name, "completed", null);
+          });
+        const seedReply = (params: {
+          readonly turn: number;
+          readonly pass: number;
+          readonly member: number;
+          readonly threadId: string;
+          readonly turnId?: string;
+          readonly environmentId?: string | null;
+          readonly status?: "running" | "completed" | "failed";
+          readonly text?: string;
+        }) =>
+          Effect.gen(function* () {
+            const name = discussionReplyStep(params.turn, params.pass, params.member);
+            yield* store.stepStarted(runId, name, "agent");
+            yield* store.stepThread(
+              runId,
+              name,
+              params.threadId,
+              params.environmentId ?? null,
+              params.turnId ?? `turn-${params.turn}-${params.pass}-${params.member}`,
+            );
+            if (params.text !== undefined) {
+              yield* store.stepResult(runId, name, params.text, undefined, true);
+            }
+            if ((params.status ?? "completed") !== "running") {
+              yield* store.stepEnded(
+                runId,
+                name,
+                params.status === "failed" ? "failed" : "completed",
+                params.status === "failed" ? "boom" : null,
+              );
+            }
+          });
+
+        // Turn 0 (public): member 0 & 1 complete, summary-0 & refs-0 present.
+        yield* seedReply({
+          turn: 0,
+          pass: 0,
+          member: 0,
+          threadId: "t-m0-pub",
+          turnId: "turn-0-m0",
+          text: "Turn 0 reply from Codex (quoted later)",
+        });
+        yield* seedReply({
+          turn: 0,
+          pass: 0,
+          member: 1,
+          threadId: "t-m1-pub",
+          turnId: "turn-0-m1",
+          text: DISCUSSION_PASS,
+        });
+        yield* store.stepStarted(runId, discussionSummaryStep(0), "agent");
+        yield* store.stepResult(
+          runId,
+          discussionSummaryStep(0),
+          {
+            model: "gpt-5.4",
+            headline: "Turn 0 summary",
+            conclusions: [],
+            disagreements: [],
+            decisions: [],
+            markdown: "Summary 0 body",
+          },
+          undefined,
+          true,
+        );
+        yield* store.stepEnded(runId, discussionSummaryStep(0), "completed", null);
+        yield* store.recordDiscussionChange(runId, discussionReferencesStep(0), { refs: ["big"] });
+
+        // Turn 1 (private single to member 0 -> canonical scope "0").
+        yield* seedMessage(1, {
+          visibility: "single",
+          recipients: [0],
+          automatic: false,
+          quotes: [],
+          question: "Private follow-up to Codex",
+          models,
+        });
+        yield* seedReply({
+          turn: 1,
+          pass: 0,
+          member: 0,
+          threadId: "t-m0-priv",
+          turnId: "turn-1-m0",
+          text: "Private reply from Codex",
+        });
+
+        // Turn 2 (group [0, 2] -> canonical scope "0,2", plus active stage review at turn 2!).
+        // Member 2 intentionally has no reply step (e.g. pre-stopped) — because message-3 already
+        // exists, Turn 2 must NOT report isRunning: true!
+        yield* seedMessage(2, {
+          visibility: "group",
+          audience: [2, 0],
+          recipients: [0, 2],
+          automatic: false,
+          quotes: [],
+          question: "Group review of Phase 1",
+          models,
+          reviewTarget: {
+            threadId: implThreadA,
+            stageReviewId: "stage-review:active-1",
+            stage: "Phase 1",
+          },
+        });
+        yield* seedReply({
+          turn: 2,
+          pass: 0,
+          member: 0,
+          threadId: "t-m0-grp",
+          text: "Group review reply",
+        });
+        yield* store.recordDiscussionChange(runId, discussionReviewStep(2), {
+          threadId: implThreadA,
+          targetOid: baseSha,
+          compareBase: baseSha,
+          snapshotRef: null,
+          branch: "feat/a",
+          dirty: false,
+          memberSync: { "0": "synced" },
+          createdAt: NOW_ISO,
+        });
+
+        // Turn 3 (public): member 0 fails (so completedPublic must stay turn 0), member 1 completes.
+        // Also manually reviews implThreadC (superseding failed stage-review:failed-c from earlier).
+        const implThreadC = ThreadId.make("impl-thread-c");
+        yield* store.recordDiscussionChange(runId, discussionStageReviewStep(6), {
+          followUps: 2,
+          createdAt: "1970-01-01T00:00:00.000Z",
+          updatedAt: "1970-01-01T00:00:00.000Z",
+          reviewId: "stage-review:failed-c",
+          threadId: implThreadC,
+          stage: "Phase C",
+          status: "failed",
+        });
+        yield* TestClock.adjust("1 minute");
+        yield* seedMessage(3, {
+          visibility: "public",
+          recipients: [0, 1],
+          automatic: false,
+          quotes: [],
+          question: "Turn 3 public check",
+          models,
+          reviewTarget: { threadId: implThreadC },
+        });
+        yield* seedReply({
+          turn: 3,
+          pass: 0,
+          member: 0,
+          threadId: "t-m0-pub",
+          turnId: "turn-3-m0-failed",
+          status: "failed",
+        });
+        yield* seedReply({
+          turn: 3,
+          pass: 0,
+          member: 1,
+          threadId: "t-m1-pub",
+          turnId: "turn-3-m1",
+          text: "Turn 3 Neon reply",
+        });
+
+        // Turn 4 (independent without audience -> canonical scope "public", NOT strict public).
+        yield* seedMessage(4, {
+          visibility: "independent",
+          recipients: [0, 1],
+          automatic: false,
+          quotes: [],
+          question: "Turn 4 independent brainstorm",
+          models,
+        });
+        yield* seedReply({
+          turn: 4,
+          pass: 0,
+          member: 0,
+          threadId: "t-m0-ind",
+          turnId: "turn-4-m0",
+          text: "Independent answer from Codex",
+        });
+
+        // Turn 5 (public, quotes Turn 0's reply-0-0-0 and shares Turn 1's message-1).
+        yield* seedMessage(5, {
+          visibility: "public",
+          recipients: [1],
+          automatic: false,
+          shares: [discussionMessageStep(1)],
+          quotes: [discussionReplyStep(0, 0, 0)],
+          question: "Turn 5 final synthesis referencing earlier turns",
+          models,
+        });
+        yield* seedReply({
+          turn: 5,
+          pass: 0,
+          member: 1,
+          threadId: "t-m1-pub",
+          turnId: "turn-5-m1",
+          text: "Turn 5 synthesis reply",
+        });
+        // Open wait for Turn 6 + buffered queued message for Turn 6.
+        yield* store.stepStarted(runId, discussionMessageStep(6), "wait");
+        yield* store.mailPut({
+          signalId: "queued-turn-6",
+          address: { runId, wait: discussionMessageStep(6) },
+          valueJson: JSON.stringify({
+            visibility: "public",
+            recipients: [0, 1],
+            automatic: false,
+            quotes: [],
+            question: "Queued turn 6 message",
+            models,
+          }),
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          sender: { answeredAt: NOW_ISO },
+        });
+
+        // Global control steps: member-0, summary-model-0, impl-0, autopilot-0/1, stage-review-0..5.
+        yield* store.recordDiscussionChange(runId, "member-0", {
+          _tag: "add",
+          participant: { name: "Extra", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+        });
+        yield* store.recordDiscussionChange(runId, "summary-model-0", {
+          summaryModel: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+        });
+        yield* store.recordDiscussionChange(runId, discussionImplStep(0), {
+          threadId: implThreadA,
+          turn: 0,
+          linkedAt: NOW_ISO,
+        });
+        const baseAutopilot = {
+          autopilotId: "ap-1",
+          status: "paused",
+          phase: "discussing",
+          implementer: {
+            workspace: "worktree",
+            runtimeMode: "full-access",
+            inheritMemberMemory: false,
+            followUps: 2,
+          },
+          stageCount: 0,
+          revisionCount: 0,
+          discussionRoundCount: 1,
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+        };
+        yield* store.recordDiscussionChange(runId, discussionAutopilotStep(0), {
+          ...baseAutopilot,
+          discussionRoundCount: 1,
+        });
+        yield* store.recordDiscussionChange(runId, discussionAutopilotStep(1), {
+          ...baseAutopilot,
+          discussionRoundCount: 2,
+        });
+
+        // Stage reviews:
+        // - sr-old-1 on implThreadA (seq 0 -> seq 1 completed): superseded by active-1 on implThreadA
+        // - active-1 on implThreadA (seq 2 armed -> seq 3 awaiting_confirmation, reviewTurn: 2)
+        // - sr-b-1 on implThreadB (seq 4 armed -> seq 5 awaiting_confirmation, reviewTurn: 2)
+        const baseSr = {
+          followUps: 2,
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+        };
+        yield* store.recordDiscussionChange(runId, discussionStageReviewStep(0), {
+          ...baseSr,
+          reviewId: "stage-review:old-1",
+          threadId: implThreadA,
+          stage: "Phase 0",
+          status: "armed",
+        });
+        yield* store.recordDiscussionChange(runId, discussionStageReviewStep(1), {
+          ...baseSr,
+          reviewId: "stage-review:old-1",
+          threadId: implThreadA,
+          stage: "Phase 0",
+          status: "completed",
+          reviewTurn: 0,
+        });
+        yield* store.recordDiscussionChange(runId, discussionStageReviewStep(2), {
+          ...baseSr,
+          reviewId: "stage-review:active-1",
+          threadId: implThreadA,
+          stage: "Phase 1",
+          status: "armed",
+        });
+        yield* store.recordDiscussionChange(runId, discussionStageReviewStep(3), {
+          ...baseSr,
+          reviewId: "stage-review:active-1",
+          threadId: implThreadA,
+          stage: "Phase 1",
+          status: "awaiting_confirmation",
+          reviewTurn: 2,
+        });
+        yield* store.recordDiscussionChange(runId, discussionStageReviewStep(4), {
+          ...baseSr,
+          reviewId: "stage-review:active-b",
+          threadId: implThreadB,
+          stage: "Phase B",
+          status: "armed",
+        });
+        yield* store.recordDiscussionChange(runId, discussionStageReviewStep(5), {
+          ...baseSr,
+          reviewId: "stage-review:active-b",
+          threadId: implThreadB,
+          stage: "Phase B",
+          status: "awaiting_confirmation",
+          reviewTurn: 2,
+        });
+
+        // 1. Default unbounded get(runId): backward-compatible, omits discussionHistory, returns all steps.
+        fullStepsCalls = 0;
+        const fullDetail = yield* workflows.get(runId);
+        expect(fullDetail.discussionHistory).toBeUndefined();
+        expect(fullStepsCalls).toBe(1);
+        expect(fullDetail.steps.some((step) => step.name === discussionReferencesStep(0))).toBe(
+          true,
+        );
+        expect(fullDetail.steps.some((step) => step.name === discussionStageReviewStep(0))).toBe(
+          true,
+        );
+        expect(fullDetail.queuedDiscussion?.turn).toBe(6);
+
+        // 2. Bounded tail fetch (tailTurns: 2 -> loadedTurns: [4, 5]):
+        fullStepsCalls = 0;
+        metadataCalls = 0;
+        stepsByNamesCalls = 0;
+        const tailDetail = yield* workflows.get(runId, { discussionWindow: { tailTurns: 2 } });
+        expect(fullStepsCalls).toBe(0);
+        expect(metadataCalls).toBe(1);
+        expect(stepsByNamesCalls).toBe(1);
+        expect(tailDetail.queuedDiscussion?.turn).toBe(6);
+
+        const history = tailDetail.discussionHistory!;
+        expect(history.totalTurns).toBe(6);
+        expect(history.loadedTurns).toEqual([4, 5]);
+        expect(history.oldestLoadedTurn).toBe(4);
+        expect(history.hasMoreEarlier).toBe(true);
+        expect(
+          history.turnIndex.map((entry) => ({ turn: entry.turn, scope: entry.scope })),
+        ).toEqual([
+          { turn: 0, scope: "public" },
+          { turn: 1, scope: "0" },
+          { turn: 2, scope: "0,2" },
+          { turn: 3, scope: "public" },
+          { turn: 4, scope: "public" },
+          { turn: 5, scope: "public" },
+        ]);
+        expect(history.turnIndex[0]?.questionPreview).toBe(
+          "spec.md Initial public architecture question",
+        );
+        expect(history.turnIndex[0]?.hasSummary).toBe(true);
+        expect(history.turnIndex[0]?.summaryStatus).toBe("completed");
+        // Turn 0 had 1 valid reply + 1 [[PASS]] -> replyCount = 1.
+        expect(history.turnIndex[0]?.replyCount).toBe(1);
+        expect(history.turnIndex[2]?.audience).toEqual([0, 2]);
+        expect(history.turnIndex[2]?.isRunning).toBe(false);
+        expect(history.turnIndex[2]?.reviewThreadId).toBe(implThreadA);
+        expect(history.turnIndex[2]?.stageReviewId).toBe("stage-review:active-1");
+        expect(history.turnIndex[2]?.stageReviewStage).toBe("Phase 1");
+        expect(history.turnIndex[2]?.hasEffectiveReview).toBe(true);
+
+        // Kept terminal failed stage review on implThreadC must still be detected as superseded
+        // by historical manual review message-3 even when Turn 3 is outside loadedTurns ([4, 5]).
+        const failedCReview = resolveDiscussionStageReviews(tailDetail.steps).find(
+          (review) => review.reviewId === "stage-review:failed-c",
+        );
+        expect(failedCReview).toBeDefined();
+        expect(isDiscussionStageReviewSuperseded(tailDetail.steps, failedCReview!)).toBe(true);
+
+        // memberLatestThreads:
+        // - Member 0 has private scope "0" (turn 1), group scope "0,2" (turn 2), public view scope
+        //   "public" (turn 4 independent), AND completedPublic: true from strict public turn 0!
+        // - Member 1 has public scope turn 5 with completedPublic: true.
+        expect(
+          history.memberLatestThreads.find((item) => item.member === 0 && item.scope === "0"),
+        ).toMatchObject({ threadId: ThreadId.make("t-m0-priv"), turn: 1 });
+        expect(
+          history.memberLatestThreads.find((item) => item.member === 0 && item.scope === "0,2"),
+        ).toMatchObject({ threadId: ThreadId.make("t-m0-grp"), turn: 2 });
+        expect(
+          history.memberLatestThreads.find(
+            (item) => item.member === 0 && item.scope === "public" && !item.completedPublic,
+          ),
+        ).toMatchObject({ threadId: ThreadId.make("t-m0-ind"), turn: 4 });
+        expect(
+          history.memberLatestThreads.find(
+            (item) => item.member === 0 && item.completedPublic === true,
+          ),
+        ).toMatchObject({
+          scope: "public",
+          threadId: ThreadId.make("t-m0-pub"),
+          turnId: TurnId.make("turn-0-m0"),
+          turn: 0,
+          status: "completed",
+        });
+        expect(
+          history.memberLatestThreads.find(
+            (item) => item.member === 1 && item.completedPublic === true,
+          ),
+        ).toMatchObject({
+          scope: "public",
+          threadId: ThreadId.make("t-m1-pub"),
+          turnId: TurnId.make("turn-5-m1"),
+          turn: 5,
+        });
+
+        const tailStepNames = new Set(tailDetail.steps.map((step) => step.name));
+        // Control steps kept; autopilot & stage-review deduplicated to latest seq per id.
+        expect(tailStepNames.has("member-0")).toBe(true);
+        expect(tailStepNames.has("summary-model-0")).toBe(true);
+        expect(tailStepNames.has(discussionImplStep(0))).toBe(true);
+        expect(tailStepNames.has(discussionReviewStep(2))).toBe(true);
+        expect(tailStepNames.has(discussionMessageStep(6))).toBe(true);
+        expect(tailStepNames.has(discussionAutopilotStep(0))).toBe(false);
+        expect(tailStepNames.has(discussionAutopilotStep(1))).toBe(true);
+        expect(tailStepNames.has(discussionStageReviewStep(0))).toBe(false);
+        expect(tailStepNames.has(discussionStageReviewStep(1))).toBe(false);
+        expect(tailStepNames.has(discussionStageReviewStep(2))).toBe(false);
+        expect(tailStepNames.has(discussionStageReviewStep(3))).toBe(true);
+        expect(tailStepNames.has(discussionStageReviewStep(4))).toBe(false);
+        expect(tailStepNames.has(discussionStageReviewStep(5))).toBe(true);
+        // Active stageReview (stage-review:active-b, reviewTurn: 2) has its full turn steps included.
+        expect(tailStepNames.has(discussionMessageStep(2))).toBe(true);
+        expect(tailStepNames.has(discussionReplyStep(2, 0, 0))).toBe(true);
+        // Out-of-window Turn 3 only includes message-3 (superseding implThreadC's failed stage review),
+        // NOT Turn 3's replies and WITHOUT adding 3 to loadedTurns.
+        expect(tailStepNames.has(discussionMessageStep(3))).toBe(true);
+        expect(tailStepNames.has(discussionReplyStep(3, 0, 1))).toBe(false);
+        // Cross-turn shares/quotes from Turn 5 included WITHOUT adding Turn 0/1 to loadedTurns.
+        expect(tailStepNames.has(discussionReplyStep(0, 0, 0))).toBe(true);
+        expect(tailStepNames.has(discussionMessageStep(1))).toBe(true);
+        // Old non-referenced Turn 0/1/2 artifacts omitted.
+        expect(tailStepNames.has(discussionSummaryStep(0))).toBe(false);
+        expect(tailStepNames.has(discussionReferencesStep(0))).toBe(false);
+        expect(tailStepNames.has(discussionReplyStep(1, 0, 0))).toBe(false);
+
+        // 3. beforeTurn + limitTurns pagination.
+        const pageDetail = yield* workflows.get(runId, {
+          discussionWindow: { beforeTurn: 4, limitTurns: 2 },
+        });
+        expect(pageDetail.discussionHistory?.loadedTurns).toEqual([2, 3]);
+        expect(pageDetail.discussionHistory?.oldestLoadedTurn).toBe(2);
+        expect(pageDetail.discussionHistory?.hasMoreEarlier).toBe(true);
+
+        // 4. throughTurn jump (contiguous from throughTurn up to beforeTurn - 1).
+        const jumpDetail = yield* workflows.get(runId, {
+          discussionWindow: { throughTurn: 0, beforeTurn: 4 },
+        });
+        expect(jumpDetail.discussionHistory?.loadedTurns).toEqual([0, 1, 2, 3]);
+        expect(jumpDetail.discussionHistory?.oldestLoadedTurn).toBe(0);
+        expect(jumpDetail.discussionHistory?.hasMoreEarlier).toBe(false);
+        expect(jumpDetail.steps.some((step) => step.name === discussionSummaryStep(0))).toBe(true);
+        expect(jumpDetail.steps.some((step) => step.name === discussionStageReviewStep(1))).toBe(
+          true,
+        );
+
+        // 5. Scope filtering (canonical scopes "public", "0", "0,2").
+        const publicScoped = yield* workflows.get(runId, {
+          discussionWindow: { scope: "public", tailTurns: 2 },
+        });
+        expect(publicScoped.discussionHistory?.loadedTurns).toEqual([4, 5]);
+        expect(publicScoped.discussionHistory?.hasMoreEarlier).toBe(true);
+        const publicEarlier = yield* workflows.get(runId, {
+          discussionWindow: { scope: "public", beforeTurn: 4, limitTurns: 2 },
+        });
+        expect(publicEarlier.discussionHistory?.loadedTurns).toEqual([0, 3]);
+        expect(publicEarlier.discussionHistory?.hasMoreEarlier).toBe(false);
+
+        const groupScoped = yield* workflows.get(runId, {
+          discussionWindow: { scope: "0,2", tailTurns: 2 },
+        });
+        expect(groupScoped.discussionHistory?.loadedTurns).toEqual([2]);
+        expect(groupScoped.discussionHistory?.oldestLoadedTurn).toBe(2);
+        expect(groupScoped.discussionHistory?.hasMoreEarlier).toBe(false);
+
+        // 6. Running turn steps are included on tail fetch even if an earlier turn is actively running.
+        yield* store.stepStarted(runId, discussionSummaryStep(1), "agent");
+        const withRunningTurn = yield* workflows.get(runId, {
+          discussionWindow: { tailTurns: 1 },
+        });
+        expect(withRunningTurn.discussionHistory?.loadedTurns).toEqual([5]);
+        expect(withRunningTurn.discussionHistory?.turnIndex[1]?.isRunning).toBe(true);
+        expect(withRunningTurn.steps.some((step) => step.name === discussionSummaryStep(1))).toBe(
+          true,
+        );
+
+        // 7. recoverStageReviews sweep reads stage-review-* only ONCE per run even with 2 awaiting_confirmation reviews.
+        stageReviewPrefixCalls = 0;
+        yield* workflows.sweep;
+        expect(stageReviewPrefixCalls).toBe(1);
+      }).pipe(Effect.provide(appLayer));
+    }),
+);
+
+it.effect(
+  "bounded discussion history v2: summaryUpdatedAt lifecycle, threadless latestStatus & multi-pass memberLatestThreads, memberMemoryThroughTurn, and independentReplyMembers paging",
+  () =>
+    Effect.gen(function* () {
+      const database = NodeSqliteClient.layer({ filename: ":memory:" });
+      const baseSha = "b".repeat(40);
+      const agentsLayer = Layer.succeed(
+        WorkflowAgents,
+        WorkflowAgents.of({
+          start: ({ key, origin, thread }) =>
+            Effect.succeed({ threadId: thread ?? origin.step, turnId: key }),
+          result: () => Effect.succeed({ ending: "completed" as const, detail: "", reply: "" }),
+          interrupt: () => Effect.succeed("stopped" as const),
+        }),
+      );
+      const mockServices = makeMockServices({
+        projects: [makeProject(PROJ_A, "/repo-a")],
+        threads: new Map(),
+      });
+      const migratedDatabase = Layer.effectDiscard(
+        WorkflowsMigration.pipe(
+          Effect.andThen(WorkflowSkippedRunsMigration),
+          Effect.andThen(WorkflowRunTagsMigration),
+          Effect.andThen(WorkflowMailSenderMigration),
+          Effect.andThen(WorkflowPoolsMigration),
+          Effect.andThen(WorkflowRunSubjectMigration),
+          Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+          Effect.andThen(WorkflowRunTagIndexMigration),
+          Effect.andThen(WorkflowRunResultPreviewsMigration),
+        ),
+      ).pipe(Layer.provideMerge(database));
+
+      const appLayer = Layer.mergeAll(
+        WorkflowEngine.layer([]).pipe(
+          Layer.provide(Layer.mergeAll(agentsLayer, mockServices, layerNode)),
+        ),
+        WorkflowStore.layer,
+      ).pipe(Layer.provideMerge(migratedDatabase));
+
+      yield* Effect.gen(function* () {
+        const store = yield* WorkflowStore.WorkflowStore;
+        const workflows = yield* Workflows.Workflows;
+        const sql = yield* SqlClient.SqlClient;
+        const runId = "disc-bounded-history-v2";
+        const participants = [
+          { name: "Alice", instanceId: PROVIDER_A, model: "gpt-5.4" },
+          { name: "Bob", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+          { name: "Cara", instanceId: PROVIDER_A, model: "claude-sonnet" },
+          { name: "Dan", instanceId: PROVIDER_B, model: "gpt-5.4" },
+        ];
+        const models = participants.map(({ model }) => ({ model }));
+
+        // Turn 0 is private (so memberMemoryThroughTurn: 0 has 0 eligible public members).
+        yield* store.runStarted({
+          runId,
+          workflow: DISCUSSION_WORKFLOW,
+          version: 1,
+          engineTag: "test",
+          idempotencyKey: "disc-bounded-history-v2-key",
+          input: {
+            project: PROJ_A,
+            baseRef: baseSha,
+            question: "Turn 0 private kickoff",
+            mode: "chat",
+            chat: { visibility: "single", recipients: [1], automatic: false, quotes: [] },
+            participants,
+          },
+        });
+        yield* store.runStatus(runId, "waiting", "message-21");
+
+        const seedMessage = (turn: number, message: DiscussionMessage) =>
+          Effect.gen(function* () {
+            const name = discussionMessageStep(turn);
+            yield* store.stepStarted(runId, name, "wait");
+            yield* store.stepResult(
+              runId,
+              name,
+              message as unknown as Schema.Json,
+              undefined,
+              true,
+            );
+            yield* store.stepEnded(runId, name, "completed", null);
+          });
+        const seedReply = (params: {
+          readonly turn: number;
+          readonly pass: number;
+          readonly member: number;
+          readonly threadId: string | null;
+          readonly turnId?: string;
+          readonly status?: "running" | "completed" | "failed";
+          readonly text?: string;
+        }) =>
+          Effect.gen(function* () {
+            const name = discussionReplyStep(params.turn, params.pass, params.member);
+            yield* store.stepStarted(runId, name, "agent");
+            if (params.threadId !== null) {
+              yield* store.stepThread(
+                runId,
+                name,
+                params.threadId,
+                null,
+                params.turnId ?? `turn-${params.turn}-${params.pass}-${params.member}`,
+              );
+            }
+            if (params.text !== undefined) {
+              yield* store.stepResult(runId, name, params.text, undefined, true);
+            }
+            if ((params.status ?? "completed") !== "running") {
+              yield* store.stepEnded(
+                runId,
+                name,
+                params.status === "failed" ? "failed" : "completed",
+                params.status === "failed" ? "pre-send failure" : null,
+              );
+            }
+          });
+
+        // Turn 0: Bob private only.
+        yield* seedReply({
+          turn: 0,
+          pass: 0,
+          member: 1,
+          threadId: "t-bob-priv",
+          text: "Bob private reply",
+        });
+
+        // Seed turns 1..20 with subset independent turn 6 (Alice valid, Bob [[PASS]], Cara failed),
+        // public replies at turns 2/4/18, and threadless pre-send failures at turn 19.
+        for (let turn = 1; turn <= 20; turn += 1) {
+          if (turn === 6) {
+            yield* seedMessage(6, {
+              visibility: "independent",
+              audience: [0, 1, 2],
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+              question: "Turn 6 subset independent brainstorm",
+              models,
+            });
+            yield* seedReply({
+              turn: 6,
+              pass: 0,
+              member: 0,
+              threadId: "t-alice-ind",
+              text: "Alice independent analysis",
+            });
+            yield* seedReply({
+              turn: 6,
+              pass: 0,
+              member: 1,
+              threadId: "t-bob-ind",
+              text: DISCUSSION_PASS,
+            });
+            yield* seedReply({
+              turn: 6,
+              pass: 0,
+              member: 2,
+              threadId: "t-cara-ind",
+              status: "failed",
+            });
+            continue;
+          }
+          yield* seedMessage(turn, {
+            visibility: "public",
+            recipients: [0, 1],
+            automatic: false,
+            quotes: [],
+            question: `Public turn ${turn}`,
+            models,
+          });
+        }
+        yield* seedReply({
+          turn: 2,
+          pass: 0,
+          member: 0,
+          threadId: "t-alice-pub",
+          turnId: "turn-2-p0-alice",
+          text: "Alice turn 2 pass 0",
+        });
+        yield* seedReply({
+          turn: 2,
+          pass: 1,
+          member: 0,
+          threadId: "t-alice-pub",
+          turnId: "turn-2-p1-alice",
+          text: DISCUSSION_PASS,
+        });
+        yield* seedReply({
+          turn: 4,
+          pass: 0,
+          member: 3,
+          threadId: "t-dan-pub",
+          turnId: "turn-4-p0-dan",
+          text: "Dan turn 4 before removal",
+        });
+        yield* store.recordDiscussionChange(runId, "member-0", {
+          _tag: "remove",
+          member: 3,
+        });
+        yield* seedReply({
+          turn: 18,
+          pass: 0,
+          member: 0,
+          threadId: "t-alice-pub",
+          turnId: "turn-18-p0-alice",
+          text: "Alice turn 18 public",
+        });
+        yield* seedReply({
+          turn: 19,
+          pass: 0,
+          member: 0,
+          threadId: null,
+          status: "failed",
+        });
+        yield* seedReply({
+          turn: 19,
+          pass: 0,
+          member: 2,
+          threadId: null,
+          status: "failed",
+        });
+
+        // P1-1: summaryUpdatedAt transitions (running -> completed -> re-summarize -> deleted).
+        const summaryName = discussionSummaryStep(2);
+        yield* store.stepStarted(runId, summaryName, "agent");
+        const runningSummaryRes = yield* workflows.get(runId, {
+          discussionWindow: { tailTurns: 1 },
+        });
+        const runningSummaryEntry = runningSummaryRes.discussionHistory!.turnIndex[2]!;
+        expect(runningSummaryEntry.summaryStatus).toBe("running");
+        expect(runningSummaryEntry.hasSummary).toBe(false);
+        expect(runningSummaryEntry.summaryUpdatedAt).toBeDefined();
+        const tRunning = runningSummaryEntry.summaryUpdatedAt!;
+
+        yield* TestClock.adjust("5 seconds");
+        yield* store.stepResult(
+          runId,
+          summaryName,
+          {
+            model: "gpt-5.4",
+            headline: "Turn 2 v1",
+            conclusions: [],
+            disagreements: [],
+            decisions: [],
+            markdown: "Summary v1",
+          },
+          undefined,
+          true,
+        );
+        yield* store.stepEnded(runId, summaryName, "completed", null);
+        const completedSummaryRes = yield* workflows.get(runId, {
+          discussionWindow: { tailTurns: 1 },
+        });
+        const completedSummaryEntry = completedSummaryRes.discussionHistory!.turnIndex[2]!;
+        expect(completedSummaryEntry.summaryStatus).toBe("completed");
+        expect(completedSummaryEntry.hasSummary).toBe(true);
+        expect(completedSummaryEntry.summaryUpdatedAt).toBeDefined();
+        expect(completedSummaryEntry.summaryUpdatedAt! > tRunning).toBe(true);
+        const tCompleted1 = completedSummaryEntry.summaryUpdatedAt!;
+
+        yield* TestClock.adjust("5 seconds");
+        yield* store.stepStarted(runId, summaryName, "agent", "replace");
+        yield* store.stepResult(
+          runId,
+          summaryName,
+          {
+            model: "gpt-5.4",
+            headline: "Turn 2 v2",
+            conclusions: [],
+            disagreements: [],
+            decisions: [],
+            markdown: "Summary v2",
+          },
+          undefined,
+          true,
+        );
+        yield* store.stepEnded(runId, summaryName, "completed", null);
+        const resummarizedRes = yield* workflows.get(runId, {
+          discussionWindow: { tailTurns: 1 },
+        });
+        const resummarizedEntry = resummarizedRes.discussionHistory!.turnIndex[2]!;
+        expect(resummarizedEntry.summaryUpdatedAt! > tCompleted1).toBe(true);
+
+        yield* sql`DELETE FROM workflow_steps WHERE run_id = ${runId} AND name = ${summaryName}`;
+        const deletedSummaryRes = yield* workflows.get(runId, {
+          discussionWindow: { tailTurns: 1 },
+        });
+        const deletedSummaryEntry = deletedSummaryRes.discussionHistory!.turnIndex[2]!;
+        expect(deletedSummaryEntry.hasSummary).toBe(false);
+        expect(deletedSummaryEntry.summaryStatus).toBeUndefined();
+        expect(deletedSummaryEntry.summaryUpdatedAt).toBeUndefined();
+
+        // P2-3: memberLatestThreads carries pass + newer threadless failure status while retaining threadId.
+        const latestThreads = deletedSummaryRes.discussionHistory!.memberLatestThreads;
+        const alicePublic = latestThreads.find(
+          (item) => item.member === 0 && item.scope === "public",
+        );
+        expect(alicePublic).toEqual({
+          member: 0,
+          scope: "public",
+          threadId: ThreadId.make("t-alice-pub"),
+          turnId: TurnId.make("turn-18-p0-alice"),
+          environmentId: null,
+          turn: 18,
+          pass: 0,
+          status: "completed",
+          latestStatus: "failed",
+          latestStatusTurn: 19,
+          latestStatusPass: 0,
+          completedPublic: true,
+        });
+        const caraPublic = latestThreads.find(
+          (item) => item.member === 2 && item.scope === "public",
+        );
+        expect(caraPublic).toEqual({
+          member: 2,
+          scope: "public",
+          threadId: null,
+          environmentId: null,
+          turn: 19,
+          pass: 0,
+          status: "failed",
+          latestStatus: "failed",
+          latestStatusTurn: 19,
+          latestStatusPass: 0,
+        });
+
+        // P2-4: memberMemoryThroughTurn: 12 on 21-turn room with lightweight tailTurns: 1.
+        const mem12Res = yield* workflows.get(runId, {
+          discussionWindow: { tailTurns: 1, memberMemoryThroughTurn: 12 },
+        });
+        expect(mem12Res.discussionHistory!.loadedTurns).toEqual([20]);
+        expect(mem12Res.discussionHistory!.memberMemoryThreads).toEqual([
+          {
+            member: 0,
+            scope: "public",
+            threadId: ThreadId.make("t-alice-pub"),
+            turnId: TurnId.make("turn-2-p1-alice"),
+            environmentId: null,
+            turn: 2,
+            pass: 1,
+            status: "completed",
+            completedPublic: true,
+          },
+          {
+            member: 3,
+            scope: "public",
+            threadId: ThreadId.make("t-dan-pub"),
+            turnId: TurnId.make("turn-4-p0-dan"),
+            environmentId: null,
+            turn: 4,
+            pass: 0,
+            status: "completed",
+            completedPublic: true,
+          },
+        ]);
+        // Turn 0 is private-only -> memberMemoryThroughTurn: 0 returns an explicit empty array.
+        const mem0Res = yield* workflows.get(runId, {
+          discussionWindow: { tailTurns: 1, memberMemoryThroughTurn: 0 },
+        });
+        expect(mem0Res.discussionHistory!.memberMemoryThreads).toEqual([]);
+        // Omitting memberMemoryThroughTurn omits memberMemoryThreads.
+        expect(deletedSummaryRes.discussionHistory!.memberMemoryThreads).toBeUndefined();
+
+        // P2-7: independentReplyMembers excludes [[PASS]] & failed replies, and
+        // includeIndependentForMembers includes matching subset independent turns in scope: "public".
+        expect(mem12Res.discussionHistory!.turnIndex[6]?.scope).toBe("0,1,2");
+        expect(mem12Res.discussionHistory!.turnIndex[6]?.independentReplyMembers).toEqual([0]);
+
+        const forAlice = yield* workflows.get(runId, {
+          discussionWindow: {
+            scope: "public",
+            includeIndependentForMembers: [0],
+            beforeTurn: 8,
+            limitTurns: 4,
+          },
+        });
+        expect(forAlice.discussionHistory!.loadedTurns).toEqual([4, 5, 6, 7]);
+
+        const forBob = yield* workflows.get(runId, {
+          discussionWindow: {
+            scope: "public",
+            includeIndependentForMembers: [1],
+            beforeTurn: 8,
+            limitTurns: 4,
+          },
+        });
+        expect(forBob.discussionHistory!.loadedTurns).toEqual([3, 4, 5, 7]);
+        // Non-independent turns omit independentReplyMembers.
+        expect(mem12Res.discussionHistory!.turnIndex[1]?.independentReplyMembers).toBeUndefined();
+
+        // P2-7 round-2 regression: 17 public turns (0..16) + 1 all-failed subset independent turn
+        // (17) + 12 private turns (18..29) -> independent turn emits explicit `[]` and repeated
+        // includeIndependentForMembers paging advances cleanly to Turn 0 without repeating a page.
+        const pagingRunId = "disc-bounded-history-p27-empty-ind";
+        yield* store.runStarted({
+          runId: pagingRunId,
+          workflow: DISCUSSION_WORKFLOW,
+          version: 1,
+          engineTag: "test",
+          idempotencyKey: "disc-bounded-history-p27-empty-ind-key",
+          input: {
+            project: PROJ_A,
+            baseRef: baseSha,
+            question: "Public turn 0",
+            mode: "chat",
+            chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            participants,
+          },
+        });
+        yield* store.runStatus(pagingRunId, "waiting", "message-30");
+        for (let turn = 1; turn <= 16; turn += 1) {
+          yield* store.stepStarted(pagingRunId, discussionMessageStep(turn), "wait");
+          yield* store.stepResult(
+            pagingRunId,
+            discussionMessageStep(turn),
+            {
+              visibility: "public",
+              recipients: [0, 1],
+              automatic: false,
+              quotes: [],
+              question: `Public turn ${turn}`,
+              models,
+            },
+            undefined,
+            true,
+          );
+          yield* store.stepEnded(pagingRunId, discussionMessageStep(turn), "completed", null);
+        }
+        yield* store.stepStarted(pagingRunId, discussionMessageStep(17), "wait");
+        yield* store.stepResult(
+          pagingRunId,
+          discussionMessageStep(17),
+          {
+            visibility: "independent",
+            audience: [0, 1],
+            recipients: [0, 1],
+            automatic: false,
+            quotes: [],
+            question: "All-failed subset independent turn 17",
+            models,
+          },
+          undefined,
+          true,
+        );
+        yield* store.stepEnded(pagingRunId, discussionMessageStep(17), "completed", null);
+        yield* store.stepStarted(pagingRunId, discussionReplyStep(17, 0, 0), "agent");
+        yield* store.stepEnded(pagingRunId, discussionReplyStep(17, 0, 0), "failed", "failed");
+        yield* store.stepStarted(pagingRunId, discussionReplyStep(17, 0, 1), "agent");
+        yield* store.stepResult(
+          pagingRunId,
+          discussionReplyStep(17, 0, 1),
+          DISCUSSION_PASS,
+          undefined,
+          true,
+        );
+        yield* store.stepEnded(pagingRunId, discussionReplyStep(17, 0, 1), "completed", null);
+        for (let turn = 18; turn <= 29; turn += 1) {
+          yield* store.stepStarted(pagingRunId, discussionMessageStep(turn), "wait");
+          yield* store.stepResult(
+            pagingRunId,
+            discussionMessageStep(turn),
+            {
+              visibility: "single",
+              recipients: [0],
+              automatic: false,
+              quotes: [],
+              question: `Private turn ${turn}`,
+              models,
+            },
+            undefined,
+            true,
+          );
+          yield* store.stepEnded(pagingRunId, discussionMessageStep(turn), "completed", null);
+        }
+
+        const initialTail = yield* workflows.get(pagingRunId, {
+          discussionWindow: { tailTurns: 12 },
+        });
+        expect(initialTail.discussionHistory!.loadedTurns).toEqual([
+          18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        ]);
+        expect(initialTail.discussionHistory!.turnIndex[17]?.scope).toBe("0,1");
+        expect(initialTail.discussionHistory!.turnIndex[17]?.independentReplyMembers).toEqual([]);
+        expect(
+          initialTail.discussionHistory!.turnIndex[0]?.independentReplyMembers,
+        ).toBeUndefined();
+
+        const seenLoaded = new Set<number>(initialTail.discussionHistory!.loadedTurns);
+        const pages: Array<ReadonlyArray<number>> = [];
+        let cursor: number | null = 18;
+        for (let step = 0; step < 4 && cursor !== null && cursor > 0; step += 1) {
+          const beforeTurn: number = cursor;
+          const page = yield* workflows.get(pagingRunId, {
+            discussionWindow: {
+              scope: "public",
+              includeIndependentForMembers: [0],
+              beforeTurn,
+              limitTurns: 16,
+            },
+          });
+          const loaded = page.discussionHistory!.loadedTurns;
+          expect(loaded.length).toBeGreaterThan(0);
+          for (const turn of loaded) {
+            expect(seenLoaded.has(turn)).toBe(false);
+            seenLoaded.add(turn);
+          }
+          pages.push(loaded);
+          cursor = page.discussionHistory!.hasMoreEarlier
+            ? page.discussionHistory!.oldestLoadedTurn
+            : null;
+        }
+        expect(pages).toEqual([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], [0]]);
+      }).pipe(Effect.provide(appLayer));
+    }),
 );

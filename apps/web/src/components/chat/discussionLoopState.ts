@@ -145,6 +145,16 @@ function discussionScopeKey(environmentId: EnvironmentId, runId: string): string
   return `${environmentId}\0${runId}`;
 }
 
+function refreshDiscussionDetail(environmentId: EnvironmentId, runId: string): void {
+  serverEnvironment.refreshDiscussionRun(appAtomRegistry, { environmentId, runId });
+  appAtomRegistry.refresh(
+    serverEnvironment.workflowRun({
+      environmentId,
+      input: { runId },
+    }),
+  );
+}
+
 export function discussionMainRoomDraftKey(runId: string): string {
   return `meeting-${runId}-public-chat`;
 }
@@ -362,12 +372,7 @@ export async function stageDiscussionReviewAndOpen(input: {
       }
       return { ok: false, prefilled: false, prompt: "" };
     }
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onReopened?.();
   }
 
@@ -375,16 +380,27 @@ export async function stageDiscussionReviewAndOpen(input: {
   const resolvedBranch = input.branch !== undefined ? input.branch : (shell?.branch ?? null);
   let resolvedLabel = input.implementerLabel?.trim() || null;
   if (resolvedLabel === null) {
-    const cachedDetail = Option.getOrUndefined(
-      AsyncResult.value(
-        appAtomRegistry.get(
-          serverEnvironment.workflowRun({
-            environmentId: input.environmentId,
-            input: { runId: input.runId },
-          }),
+    const cachedDetail =
+      Option.getOrUndefined(
+        AsyncResult.value(
+          appAtomRegistry.get(
+            serverEnvironment.discussionRun({
+              environmentId: input.environmentId,
+              runId: input.runId,
+            }),
+          ),
         ),
-      ),
-    );
+      ) ??
+      Option.getOrUndefined(
+        AsyncResult.value(
+          appAtomRegistry.get(
+            serverEnvironment.workflowRun({
+              environmentId: input.environmentId,
+              input: { runId: input.runId },
+            }),
+          ),
+        ),
+      );
     if (cachedDetail) {
       resolvedLabel =
         resolveDiscussionImplementationThreads(cachedDetail.steps)
@@ -676,9 +692,9 @@ const discussionWorkflowRunDetailsAtomFamily = Atom.family((key: string) => {
     const nextMap = new Map<string, AsyncResult.AsyncResult<WorkflowRunDetail, unknown>>();
     for (const runId of runIds) {
       const result = get(
-        serverEnvironment.workflowRun({
+        serverEnvironment.discussionRun({
           environmentId,
-          input: { runId },
+          runId,
         }),
       );
       nextMap.set(runId, result);
@@ -754,12 +770,7 @@ async function linkImplementationNonUnmounting(input: {
       { reportFailure: false },
     );
     if (result._tag === "Success") {
-      appAtomRegistry.refresh(
-        serverEnvironment.workflowRun({
-          environmentId: input.environmentId,
-          input: { runId: input.runId },
-        }),
-      );
+      refreshDiscussionDetail(input.environmentId, input.runId);
       input.onLinked?.();
       return true;
     }
@@ -805,12 +816,7 @@ export async function unlinkDiscussionImplementation(input: {
   );
   if (result._tag === "Success") {
     forgetRememberedDiscussionImplementationSource(input.environmentId, input.threadId);
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onUnlinked?.();
     return true;
   }
@@ -849,12 +855,7 @@ export async function cancelDiscussionStageReview(input: {
     { reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onUpdated?.();
     return true;
   }
@@ -941,12 +942,7 @@ export async function rearmDiscussionStageReview(input: {
     { reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onUpdated?.();
     return true;
   }
@@ -1000,12 +996,7 @@ export async function rerunDiscussionStageReview(input: {
     { reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onUpdated?.();
     return true;
   }
@@ -1048,12 +1039,7 @@ export async function resolveDiscussionStageReview(input: {
     { reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onUpdated?.();
     return true;
   }
@@ -1184,12 +1170,7 @@ export async function dispatchStartDiscussionImplementation(input: {
 
   const value = result.value;
   const trimmedLinkError = value.linkError?.trim() || undefined;
-  appAtomRegistry.refresh(
-    serverEnvironment.workflowRun({
-      environmentId: input.environmentId,
-      input: { runId: input.runId },
-    }),
-  );
+  refreshDiscussionDetail(input.environmentId, input.runId);
 
   if (
     input.continueThreadId === undefined &&
@@ -1520,12 +1501,7 @@ export async function startDiscussionAutopilot(input: {
     { reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onUpdated?.();
     return { ok: true };
   }
@@ -1575,12 +1551,7 @@ export async function pauseDiscussionAutopilot(input: {
     { reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onUpdated?.();
     return true;
   }
@@ -1704,12 +1675,7 @@ export async function resumeDiscussionAutopilot(input: {
     }),
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onUpdated?.();
     return { ok: true };
   }
@@ -1765,12 +1731,7 @@ export async function stopDiscussionAutopilot(input: {
     { reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onUpdated?.();
     return true;
   }
@@ -1818,12 +1779,7 @@ export async function updateDiscussionAutopilotRule(input: {
     { reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    refreshDiscussionDetail(input.environmentId, input.runId);
     input.onUpdated?.();
     return { ok: true };
   }

@@ -85,6 +85,9 @@ export interface DiscussionImplementSheetProps {
   readonly supportsStageAutoRevise?: boolean;
   readonly hasBlockingStageReview?: boolean;
   readonly memberMemoryEligibility: ReadonlyMap<number, DiscussionMemberMemoryEligibility>;
+  readonly memberMemoryLoading?: boolean | undefined;
+  readonly memberMemoryError?: string | null | undefined;
+  readonly onRetryMemberMemory?: (() => void) | undefined;
   readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
   readonly startBranchOptions?: ReadonlyArray<DiscussionStartBranchOption> | undefined;
   readonly defaultStartBranchLabel?: string | null | undefined;
@@ -146,6 +149,8 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
     customModelSelection: draft.customModelSelection,
     inheritMemberMemory: draft.inheritMemberMemory,
     eligibility: props.memberMemoryEligibility,
+    loading: props.memberMemoryLoading,
+    error: props.memberMemoryError,
   });
   const selectedMemberName =
     memoryToggle.selectedMemberIndex !== null
@@ -159,11 +164,17 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
   const memoryToggleSubtitle =
     memoryToggle.reason === "custom-model" || memoryToggle.reason === "no-member"
       ? gt`Only available when implementing with a discussion member.`
-      : memoryToggle.reason === "ineligible-member" && selectedMemberName !== null
-        ? gt`${{ member: selectedMemberName }} hasn't completed a public reply yet. It will start fresh.`
-        : memoryToggle.effectiveInheritMemberMemory && selectedMemberName !== null
-          ? gt`Carries ${{ member: selectedMemberName }}'s public discussion context into a writable thread (private chats excluded).`
-          : gt`Starts a fresh thread. Public rounds remain readable via t3_discussion_read.`;
+      : memoryToggle.reason === "loading"
+        ? gt`Checking discussion memory…`
+        : memoryToggle.reason === "error"
+          ? memoryToggle.effectiveInheritMemberMemory
+            ? gt`Could not verify discussion memory. Retry or turn this off to start fresh.`
+            : gt`Starts a fresh thread. Public rounds remain readable via t3_discussion_read.`
+          : memoryToggle.reason === "ineligible-member" && selectedMemberName !== null
+            ? gt`${{ member: selectedMemberName }} hasn't completed a public reply yet. It will start fresh.`
+            : memoryToggle.effectiveInheritMemberMemory && selectedMemberName !== null
+              ? gt`Carries ${{ member: selectedMemberName }}'s public discussion context into a writable thread (private chats excluded).`
+              : gt`Starts a fresh thread. Public rounds remain readable via t3_discussion_read.`;
 
   const showSwarmToggle = canUseDiscussionSwarmToggle(activeDriverKind, effectiveMode);
   const effectiveUseSwarm = showSwarmToggle && draft.useSwarm;
@@ -249,9 +260,13 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
     previewError: props.startPointPreviewError,
   });
 
+  const memoryBlocksSubmit =
+    effectiveMode === "new" && props.supportsMemberMemoryFork && memoryToggle.blocksSubmit;
+
   const canSubmit =
     !disabled &&
     !startPointGate.blocked &&
+    !memoryBlocksSubmit &&
     draft.brief.trim().length > 0 &&
     (effectiveMode === "continue"
       ? selectedContinueTarget !== null
@@ -538,31 +553,57 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
         {effectiveMode === "new" && props.supportsMemberMemoryFork ? (
           <View
             className={cn(
-              "flex-row items-center gap-3 rounded-xl border border-border-subtle bg-grouped-card px-3 py-2.5",
+              "gap-2 rounded-xl border bg-grouped-card px-3 py-2.5",
+              memoryToggle.reason === "error" && memoryToggle.effectiveInheritMemberMemory
+                ? "border-warning-border"
+                : "border-border-subtle",
               memoryToggle.disabled && "opacity-70",
             )}
           >
-            <View className="min-w-0 flex-1 gap-0.5">
-              <Text numberOfLines={2} className="font-t3-medium text-xs text-foreground">
-                {memoryToggleTitle}
-              </Text>
-              <Text className="text-2xs leading-4 text-foreground-muted">
-                {memoryToggleSubtitle}
-              </Text>
+            <View className="flex-row items-center gap-3">
+              <View className="min-w-0 flex-1 gap-0.5">
+                <Text numberOfLines={2} className="font-t3-medium text-xs text-foreground">
+                  {memoryToggleTitle}
+                </Text>
+                <Text
+                  className={cn(
+                    "text-2xs leading-4",
+                    memoryToggle.reason === "error" && memoryToggle.effectiveInheritMemberMemory
+                      ? "text-warning-foreground"
+                      : "text-foreground-muted",
+                  )}
+                >
+                  {memoryToggleSubtitle}
+                </Text>
+              </View>
+              <ThemedSwitch
+                accessibilityLabel={memoryToggleTitle}
+                accessibilityHint={memoryToggleSubtitle}
+                disabled={disabled || memoryToggle.disabled}
+                value={memoryToggle.effectiveInheritMemberMemory}
+                onValueChange={(nextValue) => {
+                  void Haptics.selectionAsync();
+                  props.onChangeDraft((current) => ({
+                    ...current,
+                    inheritMemberMemory: nextValue,
+                  }));
+                }}
+              />
             </View>
-            <ThemedSwitch
-              accessibilityLabel={memoryToggleTitle}
-              accessibilityHint={memoryToggleSubtitle}
-              disabled={disabled || memoryToggle.disabled}
-              value={memoryToggle.effectiveInheritMemberMemory}
-              onValueChange={(nextValue) => {
-                void Haptics.selectionAsync();
-                props.onChangeDraft((current) => ({
-                  ...current,
-                  inheritMemberMemory: nextValue,
-                }));
-              }}
-            />
+            {memoryToggle.reason === "error" && props.onRetryMemberMemory ? (
+              <View className="flex-row items-center justify-end">
+                <Button
+                  tone="secondary"
+                  size="compact"
+                  label={gt`Retry`}
+                  disabled={disabled}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    props.onRetryMemberMemory?.();
+                  }}
+                />
+              </View>
+            ) : null}
           </View>
         ) : null}
 

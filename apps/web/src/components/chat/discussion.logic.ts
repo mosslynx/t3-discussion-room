@@ -1,23 +1,25 @@
 import {
   DISCUSSION_NEW_PARAM,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
+  discussionResolveReferencedSource,
   discussionRunProjectId,
   effectiveDiscussionReviewTurns,
-  discussionTurnSummary,
   isDiscussionPublicTurn,
   selectDiscussionSearchParam,
   type DiscussionImplementationMode,
+  type DiscussionSource,
   type DiscussionTimeline,
 } from "@t3tools/client-runtime/discussion";
+import { parseDiscussionPerTurnStepNumber } from "@t3tools/client-runtime/state/discussion-history";
 import {
   DISCUSSION_WORKFLOW,
   ProjectId,
   resolveDiscussionImplementationThreads,
   resolveDiscussionReviewSnapshot,
+  type DiscussionHistoryMeta,
   type DiscussionImplementationInheritedFrom,
   type DiscussionInput,
   type DiscussionReviewSnapshot,
-  type DiscussionRoundSummary,
   type ThreadId,
   type WorkflowRunDetail,
   type WorkflowStep,
@@ -76,9 +78,10 @@ export function formatDiscussionImplementationInitialBrief(input: {
 
 export function collectLatestReviewedTurnByThreadId(
   steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>,
+  history?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined,
 ): ReadonlyMap<ThreadId, number> {
   const latestByThreadId = new Map<ThreadId, number>();
-  const effective = effectiveDiscussionReviewTurns(steps);
+  const effective = effectiveDiscussionReviewTurns(steps, history);
   for (const step of steps) {
     const match = /^review-(\d+)$/.exec(step.name);
     if (!match || step.status !== "completed") continue;
@@ -179,6 +182,47 @@ export function selectDiscussionRoomSearchParam(location: {
   return trimmed.length > 0 && trimmed !== DISCUSSION_NEW_PARAM ? trimmed : null;
 }
 
+export interface ResolvedPendingDiscussionShare {
+  readonly id: string;
+  readonly source: DiscussionSource | null;
+  readonly status: "resolved" | "loading" | "failed";
+}
+
+export function resolvePendingDiscussionShares(input: {
+  readonly shareIds: readonly string[];
+  readonly sources: readonly DiscussionSource[];
+  readonly stepByName: ReadonlyMap<string, WorkflowStep>;
+  readonly snapshots?: ReadonlyMap<string, DiscussionSource> | undefined;
+  readonly members: DiscussionInput["participants"];
+  readonly discussionInput?: DiscussionInput | null | undefined;
+  readonly fetchStates?: ReadonlyMap<string, "loading" | "failed"> | undefined;
+  readonly canFetchMissing?: boolean | undefined;
+}): readonly ResolvedPendingDiscussionShare[] {
+  const sourceById = new Map(input.sources.map((source) => [source.id, source] as const));
+  return input.shareIds.map((id) => {
+    const resolved =
+      discussionResolveReferencedSource(
+        id,
+        sourceById,
+        input.stepByName,
+        input.members,
+        input.discussionInput,
+      ) ??
+      input.snapshots?.get(id) ??
+      null;
+    if (resolved !== null) {
+      return { id, source: resolved, status: "resolved" };
+    }
+    const fetchState = input.fetchStates?.get(id);
+    if (fetchState === "failed") {
+      return { id, source: null, status: "failed" };
+    }
+    const turn = parseDiscussionPerTurnStepNumber(id);
+    const canFetch = input.canFetchMissing === true && turn !== null;
+    return { id, source: null, status: canFetch ? "loading" : "failed" };
+  });
+}
+
 export function collectDiscussionPublicTurns(
   timeline: DiscussionTimeline,
   participantCount?: number,
@@ -191,30 +235,6 @@ export function collectDiscussionPublicTurns(
       ),
     )
     .map((item) => ({ turn: item.turn, question: item.message.question }));
-}
-
-export function selectDiscussionImplementationTargetTurn(
-  timeline: DiscussionTimeline,
-  steps: ReadonlyArray<WorkflowStep>,
-  participantCount?: number,
-): { readonly turn: number; readonly summary: DiscussionRoundSummary | null } | null {
-  for (let index = timeline.length - 1; index >= 0; index -= 1) {
-    const item = timeline[index]!;
-    if (
-      !isDiscussionPublicTurn(
-        item.message,
-        participantCount ?? item.message.members?.length ?? item.message.models.length,
-      )
-    ) {
-      continue;
-    }
-    const summaryInfo = discussionTurnSummary(steps, item.turn);
-    return {
-      turn: item.turn,
-      summary: summaryInfo.status === "completed" ? summaryInfo.summary : null,
-    };
-  }
-  return null;
 }
 
 export function resolveDiscussionCompareLayout(input: {

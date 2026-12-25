@@ -460,6 +460,10 @@
       "types": "./src/state/server.ts",
       "default": "./src/state/server.ts"
     },
+    "./state/discussion-history": {
+      "types": "./src/state/discussionHistory.ts",
+      "default": "./src/state/discussionHistory.ts"
+    },
     "./state/outdatedServerUpdate": {
       "types": "./src/state/outdatedServerUpdate.ts",
       "default": "./src/state/outdatedServerUpdate.ts"

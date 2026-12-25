@@ -3913,7 +3913,14 @@ const layerWsRpc = (
             input.changes === true ? workflows.watch : Workflows.wholeLists(workflows.watch),
           [WS_METHODS.workflowsCounts]: (_input) => workflows.counts,
           [WS_METHODS.workflowsGet]: (input) =>
-            workflows.get(input.runId).pipe(Effect.mapError(toWorkflowRequestError)),
+            workflows
+              .get(
+                input.runId,
+                input.discussionWindow === undefined
+                  ? undefined
+                  : { discussionWindow: input.discussionWindow },
+              )
+              .pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsAbout]: (input) =>
             workflows.about(input).pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsStartDiscussion]: ({ discussion, idempotencyKey }) =>

@@ -16,6 +16,7 @@ import {
   DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
   clampManagedRuntimeMode,
   resolveActiveDiscussionStageReview,
+  type DiscussionHistoryMeta,
   type DiscussionInput,
   type DiscussionStageReviewFollowUps,
   type DiscussionStageReviewMaxAutoRevisions,
@@ -134,6 +135,13 @@ export interface DiscussionImplementDialogProps {
   readonly discussionTitle: string;
   readonly request: DiscussionImplementDialogRequest;
   readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly discussionHistory?:
+    | Pick<
+        DiscussionHistoryMeta,
+        "hasMoreEarlier" | "memberLatestThreads" | "memberMemoryThreads" | "totalTurns"
+      >
+    | null
+    | undefined;
   readonly threadsById: ReadonlyMap<ThreadId, DiscussionImplementationThreadShell>;
   readonly members: DiscussionInput["participants"];
   readonly activeMemberIndices: ReadonlyArray<number>;
@@ -381,9 +389,39 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     !startPointPending &&
     (startPointQuery.error !== null || !startPointMatchesSelection);
   const startPointBlocksSubmit = startPointPending || startPointUnavailable;
+  const needsHistoricalMemberMemory =
+    supportsDiscussionMemberFork &&
+    props.discussionHistory !== undefined &&
+    props.discussionHistory !== null &&
+    props.discussionHistory.hasMoreEarlier &&
+    props.request.turn < props.discussionHistory.totalTurns - 1;
+  const memberMemoryQuery = useEnvironmentQuery(
+    needsHistoricalMemberMemory
+      ? serverEnvironment.discussionMemberMemory({
+          environmentId: props.environmentId,
+          runId: props.runId,
+          throughTurn: props.request.turn,
+        })
+      : null,
+  );
+  const memberMemoryPending =
+    needsHistoricalMemberMemory &&
+    memberMemoryQuery.error === null &&
+    (memberMemoryQuery.isPending || memberMemoryQuery.data === null);
+  const memberMemoryErrored = needsHistoricalMemberMemory && memberMemoryQuery.error !== null;
+  const resolvedMemberMemorySteps =
+    needsHistoricalMemberMemory &&
+    memberMemoryQuery.data !== null &&
+    memberMemoryQuery.data.discussionHistory === undefined
+      ? memberMemoryQuery.data.steps
+      : props.steps;
+  const resolvedMemberMemoryThreads =
+    memberMemoryQuery.data?.discussionHistory?.memberMemoryThreads;
   const memberMemoryEligibility = supportsDiscussionMemberFork
-    ? resolveDiscussionMemberMemoryEligibility(props.discussionInput, props.steps, {
+    ? resolveDiscussionMemberMemoryEligibility(props.discussionInput, resolvedMemberMemorySteps, {
         throughTurn: props.request.turn,
+        memberMemoryThreads: resolvedMemberMemoryThreads,
+        discussionHistory: props.discussionHistory,
       })
     : null;
   const selectedMember =
@@ -392,11 +430,34 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     selectedMemberIndex !== null
       ? (memberMemoryEligibility?.get(selectedMemberIndex) ?? null)
       : null;
+  const selectedMemberMemoryState: "eligible" | "ineligible" | "loading" | "error" =
+    !supportsDiscussionMemberFork || selectedMember === undefined
+      ? "ineligible"
+      : selectedMemberEligibility?.eligible === true
+        ? "eligible"
+        : memberMemoryPending
+          ? "loading"
+          : memberMemoryErrored
+            ? "error"
+            : "ineligible";
+  const wantsInheritMemberMemory = inheritMemberMemoryOverride !== false;
+  const memberMemoryBlocksSubmit =
+    mode === "new" &&
+    selectedMember !== undefined &&
+    wantsInheritMemberMemory &&
+    (selectedMemberMemoryState === "loading" || selectedMemberMemoryState === "error");
+  const canToggleInheritMemberMemory =
+    supportsDiscussionMemberFork &&
+    selectedMember !== undefined &&
+    (selectedMemberMemoryState === "eligible" || selectedMemberMemoryState === "error");
   const canInheritSelectedMemberMemory =
     supportsDiscussionMemberFork &&
     selectedMember !== undefined &&
-    selectedMemberEligibility?.eligible === true;
+    selectedMemberMemoryState === "eligible";
   const effectiveInheritMemberMemory = canInheritSelectedMemberMemory
+    ? (inheritMemberMemoryOverride ?? true)
+    : false;
+  const inheritMemoryCheckboxChecked = canToggleInheritMemberMemory
     ? (inheritMemberMemoryOverride ?? true)
     : false;
 
@@ -734,6 +795,9 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
       return;
     }
 
+    if (memberMemoryBlocksSubmit) {
+      return;
+    }
     if (!activeSelection || !activeProvider || !isProviderInstancePickerReady(activeProvider)) {
       setError(gt`Choose an available model to implement with.`);
       return;
@@ -1288,14 +1352,14 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                     <label
                       className={cn(
                         "flex items-center gap-2 text-xs font-medium text-foreground",
-                        submitting || !canInheritSelectedMemberMemory
+                        submitting || !canToggleInheritMemberMemory
                           ? "cursor-not-allowed text-muted-foreground"
                           : "cursor-pointer",
                       )}
                     >
                       <Checkbox
-                        checked={effectiveInheritMemberMemory}
-                        disabled={submitting || !canInheritSelectedMemberMemory}
+                        checked={inheritMemoryCheckboxChecked}
+                        disabled={submitting || !canToggleInheritMemberMemory}
                         onCheckedChange={(checked) => {
                           setInheritMemberMemoryOverride(checked === true);
                           markPendingLinkRetryDirty();
@@ -1310,7 +1374,23 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                     <p className="ps-6 text-2xs leading-relaxed text-muted-foreground">
                       {selectedMember === undefined ? (
                         <T>Only available when implementing with a discussion member.</T>
-                      ) : !canInheritSelectedMemberMemory ? (
+                      ) : selectedMemberMemoryState === "loading" ? (
+                        <T>Checking discussion memory…</T>
+                      ) : selectedMemberMemoryState === "error" && wantsInheritMemberMemory ? (
+                        <span className="inline-flex flex-wrap items-center gap-1.5 text-destructive">
+                          <span>
+                            <T>Could not verify discussion memory for this round.</T>
+                          </span>
+                          <Button
+                            size="xs"
+                            variant="ghost-muted"
+                            disabled={submitting}
+                            onClick={() => memberMemoryQuery.refresh()}
+                          >
+                            <T>Retry</T>
+                          </Button>
+                        </span>
+                      ) : selectedMemberMemoryState === "ineligible" ? (
                         <T>
                           <Var>{selectedMember.name}</Var> hasn't completed a public reply yet, so
                           this will start fresh.
@@ -1616,7 +1696,11 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
           ) : null}
           <Button
             disabled={
-              submitting || !brief.trim() || isContinueTargetStale || startPointBlocksSubmit
+              submitting ||
+              !brief.trim() ||
+              isContinueTargetStale ||
+              startPointBlocksSubmit ||
+              memberMemoryBlocksSubmit
             }
             onClick={() => void handleSubmit()}
           >

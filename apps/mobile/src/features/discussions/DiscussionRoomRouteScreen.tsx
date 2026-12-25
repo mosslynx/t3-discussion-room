@@ -17,15 +17,21 @@ import {
   resolveDiscussionAutopilotWithSeq,
   stageReviewNeedsOverride,
   stageReviewAcceptance,
+  discussionBranchContext,
   discussionBranchSummaries,
   discussionDisplayTitle,
   discussionIndependentPriorRoundCount,
+  discussionInheritedContextCounts,
   discussionInput,
   discussionMembers,
   discussionMentions,
+  discussionNextTurn,
+  discussionPlainSummary,
+  discussionPublicTurnCount,
   discussionQueuedCancelDraftRestore,
   discussionRunningScopes,
   discussionSendActionMode,
+  discussionSources,
   discussionStepEnvironmentId,
   discussionSummaryMarkdown,
   discussionTimeline,
@@ -54,6 +60,7 @@ import {
   type DiscussionStageReviewRerunPlan,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { resolveDiscussionHistoryViewState } from "@t3tools/client-runtime/state/discussion-history";
 import {
   threadRuntimeIsActive,
   type EnvironmentThreadStructure,
@@ -87,6 +94,7 @@ import {
   type RuntimeMode,
   type VcsImplementationStatusItem,
   type WorkflowRunDetail,
+  type WorkflowStep,
 } from "@t3tools/contracts";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import {
@@ -98,7 +106,7 @@ import {
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { part, plural, T, useGT, useMessages } from "gt-react-native";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   Pressable,
   ScrollView,
@@ -194,6 +202,7 @@ import {
   discussionProcessCollapsedRowKey,
   discussionPromptRowKey,
   discussionReplyRowKey,
+  discussionSummaryRowKey,
   expandDiscussionTurnWindowEarlier,
   expandDiscussionTurnWindowNewer,
   filterPendingRequestsForTurn,
@@ -210,6 +219,8 @@ import {
   isDiscussionRunActiveForArchive,
   latestReplyKeyByThread,
   modelDisplayLabel,
+  needsDiscussionTurnLoadForImplement,
+  needsHistoricalDiscussionMemberMemory,
   normalizeBaseRefSha,
   providerDisplayNamesMap,
   providerForInstance,
@@ -333,6 +344,7 @@ const COPY_TOAST_DURATION_MS = 1800;
 const NOTICE_TOAST_DURATION_MS = 4500;
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const EMPTY_PROCESS_OVERRIDES: ReadonlyMap<number, boolean> = new Map();
+const BRANCH_CONTEXT_RECENT_LIMIT = 3;
 const EMPTY_MEMBER_MEMORY_ELIGIBILITY: ReadonlyMap<number, DiscussionMemberMemoryEligibility> =
   new Map();
 
@@ -1190,11 +1202,23 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     label: "discussion resume",
     reportFailure: false,
   });
+  const loadEarlierHistory = useAtomCommand(serverEnvironment.loadEarlierDiscussionHistory, {
+    label: "discussion load earlier",
+    reportFailure: false,
+  });
+  const ensureDiscussionTurnLoaded = useAtomCommand(serverEnvironment.ensureDiscussionTurnLoaded, {
+    label: "discussion ensure turn loaded",
+    reportFailure: false,
+  });
   const lifecycleActions = useDiscussionActions();
 
-  const detail = useEnvironmentQuery(
-    serverEnvironment.workflowRun({ environmentId, input: { runId } }),
+  const detail = useEnvironmentQuery(serverEnvironment.discussionRun({ environmentId, runId }));
+  const historyOverlay = useAtomValue(
+    serverEnvironment.discussionHistoryOverlay({ environmentId, runId }),
   );
+  const refreshDiscussionDetail = () => {
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, { environmentId, runId });
+  };
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
   const data = detail.data;
   const run = data?.run ?? null;
@@ -1244,16 +1268,40 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const removedMemberSet = useMemo(() => new Set(removedMembers), [removedMembers]);
 
   const timeline = useMemo(
-    () => (input && data ? discussionTimeline(input, data.steps) : []),
+    () => (input && data ? discussionTimeline(input, data.steps, data.discussionHistory) : []),
     [input, data],
   );
   const publicTurns = useMemo(
     () => resolveDiscussionPublicTurns(timeline, members.length),
     [timeline, members.length],
   );
+  const publicTurnCount = useMemo(
+    () => discussionPublicTurnCount(timeline, data?.discussionHistory),
+    [timeline, data?.discussionHistory],
+  );
+  const sourceById = useMemo(
+    () =>
+      new Map(discussionSources(timeline, members).map((source) => [source.id, source] as const)),
+    [timeline, members],
+  );
+  const quoteById = useMemo(() => {
+    const map = new Map<
+      string,
+      { readonly member: number; readonly step?: WorkflowStep | undefined }
+    >();
+    for (const entry of timeline) {
+      for (const reply of entry.replies) {
+        map.set(reply.name, { member: reply.member, step: reply.step });
+      }
+    }
+    return map;
+  }, [timeline]);
   const latest = timeline.at(-1)?.message;
-  const turn = timeline.length;
-  const latestAllTurn = timeline.at(-1)?.turn ?? -1;
+  const turn = discussionNextTurn(data, timeline);
+  const latestAllTurn = Math.max(
+    timeline.at(-1)?.turn ?? -1,
+    (data?.discussionHistory?.totalTurns ?? 0) - 1,
+  );
   const ended = run !== null && run.endedAt !== null;
   const allowReopen = canReopenDiscussion(input, run);
   const archived = run !== null && !ended && isDiscussionArchived(run);
@@ -1336,6 +1384,14 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     readonly scopeKey: string;
     readonly window: DiscussionTurnWindow | null;
   }>(() => ({ scopeKey: "", window: null }));
+  const [openBranchContextScopes, setOpenBranchContextScopes] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [expandedAllBranchContextScopes, setExpandedAllBranchContextScopes] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const [scopeVisitSeq, setScopeVisitSeq] = useState(0);
+  const attemptedScopeAutoloadKeysRef = useRef<Set<string>>(new Set());
   const [statusSheetOpen, setStatusSheetOpen] = useState(false);
   const [copyToast, setCopyToast] = useState<{
     readonly id: number;
@@ -1370,6 +1426,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   );
   const [implementDraft, setImplementDraft] = useState<DiscussionImplementDraft | null>(null);
   const [implementSheetOpen, setImplementSheetOpen] = useState(false);
+  const [loadingImplementTurn, setLoadingImplementTurn] = useState(false);
   const [implementSubmitting, setImplementSubmitting] = useState(false);
   const [implementError, setImplementError] = useState<string | null>(null);
   const [startBranchSearchQuery, setStartBranchSearchQuery] = useState("");
@@ -1519,6 +1576,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setShowScrollToBottom(false);
     setActivityOpenState({ scopeKey: "", keys: EMPTY_STRING_SET });
     setProcessOpenOverridesState({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES });
+    setScopeVisitSeq((prev) => prev + 1);
     if (next !== null) {
       clearStagedDiscussionReview(environmentId, runId);
       cancelPendingDiscussionModelPicker(ownerKey);
@@ -1549,7 +1607,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setProcessOpenOverridesState({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES });
       setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, audience: null }));
     }
-    if (requestedPublicFocus.turn !== undefined) {
+    if (requestedPublicFocus.turn !== undefined && data?.discussionHistory === undefined) {
       const targetScopeKey = `${runKey}:public`;
       const currentWindow =
         turnWindowState.scopeKey === targetScopeKey ? turnWindowState.window : null;
@@ -1625,24 +1683,25 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       ? "normal"
       : responseMode;
 
-  const scopedTimeline = useMemo(
-    () => discussionViewItems(timeline, audience, members.length),
-    [timeline, audience, members.length],
-  );
+  const scopedTimeline = discussionViewItems(timeline, audience, members.length);
+  const historyViewState = resolveDiscussionHistoryViewState(data, historyOverlay, scope);
   // Compute fallback request ownership across the FULL timeline so reused independent threads
   // never render turnId-less requests in two channels at once.
   const latestReplyKeyMap = useMemo(
     () => latestReplyKeyByThread(timeline, environmentId),
     [timeline, environmentId],
   );
-  const priorRoundCount = useMemo(() => discussionIndependentPriorRoundCount(timeline), [timeline]);
+  const priorRoundCount = useMemo(
+    () => discussionIndependentPriorRoundCount(timeline, data?.discussionHistory),
+    [timeline, data?.discussionHistory],
+  );
   const runningScopes = useMemo(
-    () => discussionRunningScopes(timeline, members.length, !ended),
-    [timeline, members.length, ended],
+    () => discussionRunningScopes(timeline, members.length, !ended, data?.discussionHistory),
+    [timeline, members.length, ended, data?.discussionHistory],
   );
   const branches = useMemo(
-    () => discussionBranchSummaries(timeline, members.length),
-    [timeline, members.length],
+    () => discussionBranchSummaries(timeline, members.length, data?.discussionHistory),
+    [timeline, members.length, data?.discussionHistory],
   );
 
   const mentioned = discussionMentions(currentPrompt, members);
@@ -2063,7 +2122,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     !ended &&
     (supportsDiscussionMemberFork ? canStartDiscussionImplementation : canUpdate) &&
     project !== null &&
-    publicTurns.length > 0,
+    publicTurnCount > 0,
   );
   const implementVcsStatus = useEnvironmentQuery(
     implementSheetOpen && project?.workspaceRoot
@@ -2119,11 +2178,51 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       ? (searchedStartBranches.data?.totalCount ?? resolvedStartBranches.options.length)
       : (unfilteredStartBranches.data?.totalCount ??
         resolvedUnfilteredStartBranches.options.length);
-  const implementMemberMemoryEligibility =
-    implementDraft !== null && input && data
-      ? resolveDiscussionMemberMemoryEligibility(input, data.steps, {
+  const shouldFetchImplementMemberMemory = Boolean(
+    implementSheetOpen &&
+    implementDraft !== null &&
+    run !== null &&
+    supportsDiscussionMemberFork &&
+    needsHistoricalDiscussionMemberMemory({
+      discussionHistory: data?.discussionHistory,
+      throughTurn: implementDraft.turn,
+    }),
+  );
+  const implementMemberMemoryQuery = useEnvironmentQuery(
+    shouldFetchImplementMemberMemory && run && implementDraft !== null
+      ? serverEnvironment.discussionMemberMemory({
+          environmentId,
+          runId: run.runId,
           throughTurn: implementDraft.turn,
         })
+      : null,
+  );
+  const implementMemberMemoryLoading =
+    shouldFetchImplementMemberMemory &&
+    (implementMemberMemoryQuery.isPending ||
+      (!implementMemberMemoryQuery.isSuccess && implementMemberMemoryQuery.error === null));
+  const implementMemberMemoryError =
+    shouldFetchImplementMemberMemory && !implementMemberMemoryQuery.isPending
+      ? implementMemberMemoryQuery.error
+      : null;
+  const implementMemberMemoryEligibility =
+    implementDraft !== null && input && data
+      ? implementMemberMemoryQuery.data &&
+        implementMemberMemoryQuery.data.discussionHistory === undefined
+        ? resolveDiscussionMemberMemoryEligibility(input, implementMemberMemoryQuery.data.steps, {
+            throughTurn: implementDraft.turn,
+          })
+        : resolveDiscussionMemberMemoryEligibility(input, data.steps, {
+            throughTurn: implementDraft.turn,
+            discussionHistory: data.discussionHistory,
+            ...(implementMemberMemoryQuery.data?.discussionHistory?.memberMemoryThreads !==
+            undefined
+              ? {
+                  memberMemoryThreads:
+                    implementMemberMemoryQuery.data.discussionHistory.memberMemoryThreads,
+                }
+              : {}),
+          })
       : EMPTY_MEMBER_MEMORY_ELIGIBILITY;
   const canStageReview = Boolean(run && input?.mode === "chat" && !ended && canUpdate);
   const canReopenForReview = Boolean(run && ended && allowReopen && canUpdate);
@@ -2281,110 +2380,112 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     };
   }
 
-  const collapsibleProcessState = useMemo(
-    () =>
-      resolveDiscussionViewCollapsibleProcesses({
-        turns: scopedTimeline,
-        steps: data?.steps,
-        stepByName,
-        latestAllTurn,
-        runEnded: ended,
-        runStatus: run?.status ?? "waiting",
-        processOpenOverrides,
-      }),
-    [
-      scopedTimeline,
-      data?.steps,
-      stepByName,
-      latestAllTurn,
-      ended,
-      run?.status,
-      processOpenOverrides,
-    ],
-  );
+  const collapsibleProcessState = resolveDiscussionViewCollapsibleProcesses({
+    turns: scopedTimeline,
+    steps: data?.steps,
+    stepByName,
+    latestAllTurn,
+    runEnded: ended,
+    runStatus: run?.status ?? "waiting",
+    processOpenOverrides,
+  });
 
   const activeTurnWindow =
     turnWindowState.scopeKey === viewScopeKey ? turnWindowState.window : null;
-  const resolvedWindow = useMemo(
-    () => resolveDiscussionTurnWindow(scopedTimeline.length, activeTurnWindow),
-    [scopedTimeline.length, activeTurnWindow],
-  );
-  const windowedTurns = useMemo(
-    () => scopedTimeline.slice(resolvedWindow.startIndex, resolvedWindow.endIndex),
-    [scopedTimeline, resolvedWindow.startIndex, resolvedWindow.endIndex],
-  );
+  const resolvedWindow = resolveDiscussionTurnWindow(scopedTimeline.length, activeTurnWindow);
+  const windowedTurns = historyViewState.hasBoundedHistory
+    ? scopedTimeline
+    : scopedTimeline.slice(resolvedWindow.startIndex, resolvedWindow.endIndex);
+  const effectiveIsAtLatest = historyViewState.hasBoundedHistory ? true : resolvedWindow.isAtLatest;
+  const effectiveHasMoreEarlier = historyViewState.hasBoundedHistory
+    ? historyViewState.hasMoreEarlier
+    : resolvedWindow.hiddenEarlierCount > 0;
+  const effectiveHiddenEarlierCount = historyViewState.hasBoundedHistory
+    ? historyViewState.unloadedEarlierCount
+    : resolvedWindow.hiddenEarlierCount;
+  const effectiveHiddenNewerCount = historyViewState.hasBoundedHistory
+    ? 0
+    : resolvedWindow.hiddenNewerCount;
 
-  const feedRows = useMemo(
-    () =>
-      buildDiscussionFeedRows({
-        turns: windowedTurns,
-        members,
-        steps: data?.steps,
-        stepByName,
+  const branchContext = discussionBranchContext(timeline, audience);
+  const inheritedContextCounts = discussionInheritedContextCounts(
+    timeline,
+    audience,
+    data?.discussionHistory,
+  );
+  const totalPublicContextCount = inheritedContextCounts.publicCount;
+  const totalIndependentContextCount = inheritedContextCounts.independentCount;
+  const totalBranchContextCount = inheritedContextCounts.total;
+  const unloadedBranchContextCount = inheritedContextCounts.unloadedTotal;
+  const isBranchContextOpen =
+    audience !== null && totalBranchContextCount > 0 && openBranchContextScopes.has(viewScopeKey);
+  const isAllBranchContextExpanded = expandedAllBranchContextScopes.has(viewScopeKey);
+  const hiddenLocalBranchContextCount =
+    !isAllBranchContextExpanded && branchContext.length > BRANCH_CONTEXT_RECENT_LIMIT
+      ? branchContext.length - BRANCH_CONTEXT_RECENT_LIMIT
+      : 0;
+  const visibleBranchContext =
+    hiddenLocalBranchContextCount > 0
+      ? branchContext.slice(-BRANCH_CONTEXT_RECENT_LIMIT)
+      : branchContext;
+  const remainingEarlierBranchContextCount =
+    hiddenLocalBranchContextCount + unloadedBranchContextCount;
+
+  const feedRows = buildDiscussionFeedRows({
+    turns: windowedTurns,
+    members,
+    steps: data?.steps,
+    stepByName,
+    latestAllTurn,
+    runEnded: ended,
+    runStatus: run?.status ?? "waiting",
+    processOpenOverrides,
+    independentTabByTurn,
+    pendingMembersByTurn,
+    shouldIncludeSummary: (turnItem) => {
+      const summaryState = discussionTurnSummary(data?.steps ?? [], turnItem.turn, stepByName);
+      if (summaryState.status !== null) return true;
+      if ((resolvedImplementations.byTurn.get(turnItem.turn)?.length ?? 0) > 0) return true;
+      const turnRunning = isDiscussionTurnRunning({
+        turn: turnItem.turn,
+        message: turnItem.message,
+        replies: turnItem.replies,
+        stepNames: stepByName,
+        summaryStatus: null,
         latestAllTurn,
         runEnded: ended,
         runStatus: run?.status ?? "waiting",
-        processOpenOverrides,
-        independentTabByTurn,
-        pendingMembersByTurn,
-        shouldIncludeSummary: (turnItem) => {
-          const summaryState = discussionTurnSummary(data?.steps ?? [], turnItem.turn, stepByName);
-          if (summaryState.status !== null) return true;
-          if ((resolvedImplementations.byTurn.get(turnItem.turn)?.length ?? 0) > 0) return true;
-          const turnRunning = isDiscussionTurnRunning({
-            turn: turnItem.turn,
-            message: turnItem.message,
-            replies: turnItem.replies,
-            stepNames: stepByName,
-            summaryStatus: null,
-            latestAllTurn,
-            runEnded: ended,
-            runStatus: run?.status ?? "waiting",
-          });
-          if (turnRunning) return false;
-          const hasCompletedReply = turnItem.replies.some(
-            ({ step }) =>
-              step?.status === "completed" &&
-              typeof step.result === "string" &&
-              step.result.trim().length > 0 &&
-              step.result.trim() !== DISCUSSION_PASS,
-          );
-          if (!hasCompletedReply) return false;
-          if (canImplement && isDiscussionPublicTurn(turnItem.message, members.length)) return true;
-          if (!canSummarizeAnyTurn) return false;
-          return resolveTurnSummaryTarget({
-            turnItem,
-            members,
-            removedMembers: removedMemberSet,
-            summaryModel,
-          }).canSummarize;
-        },
-      }),
-    [
-      windowedTurns,
-      members,
-      data?.steps,
-      stepByName,
-      latestAllTurn,
-      ended,
-      run?.status,
-      processOpenOverrides,
-      independentTabByTurn,
-      pendingMembersByTurn,
-      resolvedImplementations.byTurn,
-      canImplement,
-      canSummarizeAnyTurn,
-      removedMemberSet,
-      summaryModel,
-    ],
-  );
+      });
+      if (turnRunning) return false;
+      const hasCompletedReply = turnItem.replies.some(
+        ({ step }) =>
+          step?.status === "completed" &&
+          typeof step.result === "string" &&
+          step.result.trim().length > 0 &&
+          step.result.trim() !== DISCUSSION_PASS,
+      );
+      if (!hasCompletedReply) return false;
+      if (canImplement && isDiscussionPublicTurn(turnItem.message, members.length)) return true;
+      if (!canSummarizeAnyTurn) return false;
+      return resolveTurnSummaryTarget({
+        turnItem,
+        members,
+        removedMembers: removedMemberSet,
+        summaryModel,
+      }).canSummarize;
+    },
+  });
 
-  const flushPendingScroll = useCallback(() => {
-    if (listReadyScopeRef.current !== viewScopeKey) return;
+  const flushPendingScroll = (snapshot: {
+    readonly viewScopeKey: string;
+    readonly effectiveIsAtLatest: boolean;
+    readonly feedRows: ReadonlyArray<DiscussionFeedRow>;
+  }) => {
+    if (listReadyScopeRef.current !== snapshot.viewScopeKey) return;
     if (
-      pendingScrollToEndScopeRef.current === viewScopeKey &&
-      resolvedWindow.isAtLatest &&
-      feedRows.length > 0
+      pendingScrollToEndScopeRef.current === snapshot.viewScopeKey &&
+      snapshot.effectiveIsAtLatest &&
+      snapshot.feedRows.length > 0
     ) {
       pendingScrollToEndScopeRef.current = null;
       void listRef.current?.scrollToEnd({ animated: false });
@@ -2392,22 +2493,64 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     }
     const pending = pendingJumpRef.current;
     if (pending === null) return;
-    if (pending.scopeKey !== viewScopeKey) {
+    if (pending.scopeKey !== snapshot.viewScopeKey) {
+      pendingJumpRef.current = null;
       return;
     }
     const resolvedKey =
       pending.turn !== undefined && pending.target !== undefined
         ? resolveDiscussionTurnJumpRowKey({
-            rows: feedRows,
+            rows: snapshot.feedRows,
             turn: pending.turn,
             target: pending.target,
           })
         : pending.rowKey;
-    const index = findFeedRowIndexByKey(feedRows, resolvedKey);
-    if (index < 0 || index >= feedRows.length) return;
+    const index = findFeedRowIndexByKey(snapshot.feedRows, resolvedKey);
+    if (index < 0 || index >= snapshot.feedRows.length) return;
     pendingJumpRef.current = null;
     void listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
-  }, [feedRows, resolvedWindow.isAtLatest, viewScopeKey]);
+  };
+  const flushPendingScrollEffect = useEffectEvent(
+    (snapshot: {
+      readonly viewScopeKey: string;
+      readonly effectiveIsAtLatest: boolean;
+      readonly feedRows: ReadonlyArray<DiscussionFeedRow>;
+    }) => {
+      flushPendingScroll(snapshot);
+    },
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Auto-load the first bounded history page when switching to a channel whose turns are all earlier than the loaded tail.
+  useEffect(() => {
+    if (!hasChatDetail || !historyViewState.hasBoundedHistory) return;
+    if (scopedTimeline.length > 0) return;
+    if (!historyViewState.hasMoreEarlier || historyViewState.totalTurnsInScope <= 0) return;
+    if (historyViewState.loadingEarlier || historyViewState.earlierError !== null) return;
+    const attemptKey = `${viewScopeKey}:${scopeVisitSeq}`;
+    if (attemptedScopeAutoloadKeysRef.current.has(attemptKey)) return;
+    attemptedScopeAutoloadKeysRef.current.add(attemptKey);
+    void loadEarlierHistory({
+      environmentId,
+      input: {
+        runId,
+        options: { scope },
+      },
+    });
+  }, [
+    environmentId,
+    hasChatDetail,
+    historyViewState.earlierError,
+    historyViewState.hasBoundedHistory,
+    historyViewState.hasMoreEarlier,
+    historyViewState.loadingEarlier,
+    historyViewState.totalTurnsInScope,
+    loadEarlierHistory,
+    runId,
+    scope,
+    scopeVisitSeq,
+    scopedTimeline.length,
+    viewScopeKey,
+  ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to the requested stage review turn and clear the external navigation focus atom once matched.
   useEffect(() => {
@@ -2418,10 +2561,33 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     }
     const targetScopeKey = `${runKey}:public`;
     if (viewScopeKey !== targetScopeKey) return;
-    const targetIndex = scopedTimeline.findIndex((item) => item.turn === requestedPublicFocus.turn);
+    const targetTurn = requestedPublicFocus.turn;
+    const targetIndex = scopedTimeline.findIndex((item) => item.turn === targetTurn);
     clearRequestedDiscussionPublicFocus(environmentId, runId);
-    if (targetIndex < 0) return;
-    const targetRowKey = discussionPromptRowKey(requestedPublicFocus.turn);
+    const targetRowKey = discussionPromptRowKey(targetTurn);
+    if (targetIndex < 0) {
+      if (!historyViewState.hasBoundedHistory) return;
+      const existsInPublicHistory =
+        data?.discussionHistory?.turnIndex.some(
+          (entry) => entry.turn === targetTurn && entry.scope === "public",
+        ) ?? targetTurn < (data?.discussionHistory?.totalTurns ?? 0);
+      if (!existsInPublicHistory) return;
+      pendingScrollToEndScopeRef.current = null;
+      pendingJumpRef.current = {
+        scopeKey: targetScopeKey,
+        rowKey: targetRowKey,
+        turn: targetTurn,
+        target: "prompt",
+      };
+      void loadEarlierHistory({
+        environmentId,
+        input: {
+          runId,
+          options: { throughTurn: targetTurn, scope: "public" },
+        },
+      });
+      return;
+    }
     pendingScrollToEndScopeRef.current = null;
     if (listReadyScopeRef.current === targetScopeKey) {
       const index = findFeedRowIndexByKey(feedRows, targetRowKey);
@@ -2434,13 +2600,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     pendingJumpRef.current = {
       scopeKey: targetScopeKey,
       rowKey: targetRowKey,
-      turn: requestedPublicFocus.turn,
+      turn: targetTurn,
       target: "prompt",
     };
   }, [
+    data?.discussionHistory,
     environmentId,
     feedRows,
     hasChatDetail,
+    historyViewState.hasBoundedHistory,
+    loadEarlierHistory,
     requestedPublicFocus,
     runId,
     runKey,
@@ -2450,8 +2619,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to a deferred target row or latest bottom once LegendList commits updated rows after window change, tab switch, or process expand/collapse.
   useEffect(() => {
-    flushPendingScroll();
-  }, [flushPendingScroll]);
+    flushPendingScrollEffect({ viewScopeKey, effectiveIsAtLatest, feedRows });
+  }, [effectiveIsAtLatest, feedRows, viewScopeKey]);
 
   const setProcessOpenOverride = (targetTurn: number, open: boolean) => {
     setProcessOpenOverridesState((previous) => {
@@ -2522,25 +2691,152 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     }
   };
 
+  const handleLoadEarlier = () => {
+    void Haptics.selectionAsync();
+    if (historyViewState.hasBoundedHistory) {
+      if (historyViewState.loadingEarlier) return;
+      void loadEarlierHistory({
+        environmentId,
+        input: {
+          runId,
+          options: { scope },
+        },
+      });
+      return;
+    }
+    setTurnWindowState({
+      scopeKey: viewScopeKey,
+      window: expandDiscussionTurnWindowEarlier(scopedTimeline.length, activeTurnWindow),
+    });
+  };
+
+  const handleRetryLoadEarlier = () => {
+    void Haptics.selectionAsync();
+    if (historyViewState.loadingEarlier) return;
+    void loadEarlierHistory({
+      environmentId,
+      input: {
+        runId,
+        options: { retry: true },
+      },
+    });
+  };
+
+  const handleCollapseEarlier = () => {
+    void Haptics.selectionAsync();
+    pendingJumpRef.current = null;
+    pendingScrollToEndScopeRef.current = viewScopeKey;
+    serverEnvironment.collapseEarlierDiscussionHistory(appAtomRegistry, {
+      environmentId,
+      runId,
+    });
+  };
+
+  const handleToggleBranchContext = () => {
+    void Haptics.selectionAsync();
+    const opening = !isBranchContextOpen;
+    setOpenBranchContextScopes((previous) => {
+      const next = new Set(previous);
+      if (next.has(viewScopeKey)) {
+        next.delete(viewScopeKey);
+      } else {
+        next.add(viewScopeKey);
+      }
+      return next;
+    });
+    if (
+      opening &&
+      branchContext.length === 0 &&
+      unloadedBranchContextCount > 0 &&
+      historyViewState.hasBoundedHistory &&
+      !historyViewState.loadingEarlier
+    ) {
+      const includeIndependentForMembers =
+        audience !== null && audience.length === 1 ? audience : undefined;
+      void loadEarlierHistory({
+        environmentId,
+        input: {
+          runId,
+          options: {
+            scope: "public",
+            ...(includeIndependentForMembers !== undefined ? { includeIndependentForMembers } : {}),
+          },
+        },
+      });
+    }
+  };
+
+  const handleShowEarlierBranchContext = () => {
+    void Haptics.selectionAsync();
+    if (hiddenLocalBranchContextCount > 0) {
+      setExpandedAllBranchContextScopes((previous) => {
+        if (previous.has(viewScopeKey)) return previous;
+        const next = new Set(previous);
+        next.add(viewScopeKey);
+        return next;
+      });
+    }
+    if (
+      unloadedBranchContextCount > 0 &&
+      historyViewState.hasBoundedHistory &&
+      !historyViewState.loadingEarlier
+    ) {
+      const includeIndependentForMembers =
+        audience !== null && audience.length === 1 ? audience : undefined;
+      void loadEarlierHistory({
+        environmentId,
+        input: {
+          runId,
+          options: {
+            scope: "public",
+            ...(includeIndependentForMembers !== undefined ? { includeIndependentForMembers } : {}),
+          },
+        },
+      });
+    }
+  };
+
   const handleJumpToTurn = (targetTurn: number, target: "prompt" | "summary" = "prompt") => {
     setSheetOpen(false);
     const targetIndex = scopedTimeline.findIndex((item) => item.turn === targetTurn);
-    if (targetIndex < 0) return;
-    const nextWindow = resolveDiscussionTurnWindowForJump(
-      scopedTimeline.length,
-      targetIndex,
-      activeTurnWindow,
-    );
-    if (nextWindow !== activeTurnWindow) {
+    if (targetIndex < 0) {
+      if (!historyViewState.hasBoundedHistory) return;
       pendingScrollToEndScopeRef.current = null;
       pendingJumpRef.current = {
         scopeKey: viewScopeKey,
-        rowKey: discussionPromptRowKey(targetTurn),
+        rowKey:
+          target === "summary"
+            ? discussionSummaryRowKey(targetTurn)
+            : discussionPromptRowKey(targetTurn),
         turn: targetTurn,
         target,
       };
-      setTurnWindowState({ scopeKey: viewScopeKey, window: nextWindow });
+      void loadEarlierHistory({
+        environmentId,
+        input: {
+          runId,
+          options: { throughTurn: targetTurn, scope },
+        },
+      });
       return;
+    }
+    if (!historyViewState.hasBoundedHistory) {
+      const nextWindow = resolveDiscussionTurnWindowForJump(
+        scopedTimeline.length,
+        targetIndex,
+        activeTurnWindow,
+      );
+      if (nextWindow !== activeTurnWindow) {
+        pendingScrollToEndScopeRef.current = null;
+        pendingJumpRef.current = {
+          scopeKey: viewScopeKey,
+          rowKey: discussionPromptRowKey(targetTurn),
+          turn: targetTurn,
+          target,
+        };
+        setTurnWindowState({ scopeKey: viewScopeKey, window: nextWindow });
+        return;
+      }
     }
     handleJumpToRow(
       resolveDiscussionTurnJumpRowKey({
@@ -2554,7 +2850,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const handleJumpToLatest = () => {
     void Haptics.selectionAsync();
     pendingJumpRef.current = null;
-    if (!resolvedWindow.isAtLatest) {
+    if (!effectiveIsAtLatest) {
       pendingScrollToEndScopeRef.current = viewScopeKey;
       setTurnWindowState({ scopeKey: viewScopeKey, window: null });
       return;
@@ -2566,7 +2862,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   const handleJumpToPendingApproval = (target: DiscussionComposerPendingApprovalTarget) => {
     const targetIndex = scopedTimeline.findIndex((item) => item.turn === target.turn);
-    if (targetIndex >= 0) {
+    if (!historyViewState.hasBoundedHistory && targetIndex >= 0) {
       const nextWindow = resolveDiscussionTurnWindowForJump(
         scopedTimeline.length,
         targetIndex,
@@ -2720,7 +3016,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setError(formatEnvironmentQueryError(result.cause, m));
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleSend = async (options?: { readonly interrupt?: boolean }) => {
@@ -2807,13 +3103,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     if (currentSelectedReferences.length > 0) {
       setSelectedReferencesForScope(scope, []);
     }
-    if (!resolvedWindow.isAtLatest) {
+    if (!effectiveIsAtLatest) {
       pendingScrollToEndScopeRef.current = viewScopeKey;
       setTurnWindowState({ scopeKey: viewScopeKey, window: null });
     } else {
       void listRef.current?.scrollToEnd({ animated: true });
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const verifyFreshDestructiveSnapshot = async (
@@ -2835,7 +3131,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setError(
         gt`Discussion state changed on another device and has been refreshed. Review it before trying again.`,
       );
-      detail.refresh();
+      refreshDiscussionDetail();
       return null;
     }
     return fresh.detail;
@@ -2848,9 +3144,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     const verifiedDetail = await verifyFreshDestructiveSnapshot(expectedSnapshot, (fresh) => {
       if (fresh.run.endedAt !== null || fresh.run.status === "paused") return false;
       const freshTimeline = fresh.discussion
-        ? discussionTimeline(fresh.discussion, fresh.steps)
+        ? discussionTimeline(fresh.discussion, fresh.steps, fresh.discussionHistory)
         : [];
-      const freshTurn = freshTimeline.length;
+      const freshTurn = discussionNextTurn(fresh, freshTimeline);
       const freshReady =
         fresh.run.status === "waiting" && fresh.run.detail === discussionMessageStep(freshTurn);
       return !freshReady && freshTurn > 0;
@@ -2867,7 +3163,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       setError(formatEnvironmentQueryError(result.cause, m));
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleStop = () => {
@@ -2930,7 +3226,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       return;
     }
     attemptRef.current = null;
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const executeCancelQueued = async (expectedSnapshot: DiscussionDestructiveSnapshot) => {
@@ -2981,7 +3277,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         return { ...previous, [restored.scope]: restored.prompt };
       });
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleCancelQueued = () => {
@@ -3050,7 +3346,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setError(formatEnvironmentQueryError(result.cause, m));
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleAddMemberSelection = async (selection: ModelSelection) => {
@@ -3079,7 +3375,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setError(formatEnvironmentQueryError(result.cause, m));
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleRemoveMember = async (memberIndex: number) => {
@@ -3099,7 +3395,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setError(formatEnvironmentQueryError(result.cause, m));
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleRestoreMembers = async (indices: ReadonlyArray<number>) => {
@@ -3123,7 +3419,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       }
     }
     setMutatingMembers(false);
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleSetSummaryModel = async (nextModel: ModelSelection | null) => {
@@ -3152,7 +3448,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setError(formatEnvironmentQueryError(result.cause, m));
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const openPickerAfterClosingSheet = (open: () => void) => {
@@ -3255,25 +3551,86 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           question: item.message.question,
         })),
         fallbackTitle: gt`Multi-agent discussion`,
+        discussionHistory: data?.discussionHistory,
       })
     : gt`Multi-agent discussion`;
 
-  const openImplementSheet = (options?: {
+  const openImplementSheet = async (options?: {
     readonly turn?: number;
     readonly summaryMarkdown?: string | null;
     readonly preferredMember?: number | null;
     readonly targetThreadId?: ThreadId | null;
     readonly resolveStageReviewId?: string | null;
   }) => {
-    if (!canImplement || !data) return;
+    if (!canImplement || !data || !run || loadingImplementTurn) return;
     const targetTurn = selectDiscussionImplementationTargetTurn({
       publicTurns,
       requestedTurn: options?.turn,
+      discussionHistory: data.discussionHistory,
     });
     if (targetTurn === null) return;
-    let summaryMarkdown: string | null = options?.summaryMarkdown ?? null;
-    if (options?.summaryMarkdown === undefined) {
-      const turnSummary = discussionTurnSummary(data.steps, targetTurn, stepByName);
+
+    let effectiveDetail = data;
+    let reconciledFromServer = false;
+    if (
+      needsDiscussionTurnLoadForImplement({
+        targetTurn,
+        summaryMarkdownOption: options?.summaryMarkdown,
+        resolveStageReviewId: options?.resolveStageReviewId,
+        steps: data.steps,
+        discussionHistory: data.discussionHistory,
+      })
+    ) {
+      setLoadingImplementTurn(true);
+      const loaded = await ensureDiscussionTurnLoaded({
+        environmentId,
+        input: { runId: run.runId, turn: targetTurn },
+      });
+      setLoadingImplementTurn(false);
+      if (loaded._tag === "Failure") {
+        if (!isAtomCommandInterrupted(loaded)) {
+          void Dialog.confirm({
+            title: gt`Could not load round summary`,
+            message: formatEnvironmentQueryError(loaded.cause, m),
+            confirmText: gt`Retry`,
+            onConfirm: () => {
+              void openImplementSheet(options);
+            },
+          });
+        }
+        return;
+      }
+      effectiveDetail = loaded.value;
+      reconciledFromServer = true;
+    }
+
+    const effectiveStepByName =
+      effectiveDetail === data
+        ? stepByName
+        : new Map(effectiveDetail.steps.map((step) => [step.name, step]));
+    const effectiveTimeline =
+      effectiveDetail === data
+        ? timeline
+        : effectiveDetail.discussion
+          ? discussionTimeline(
+              effectiveDetail.discussion,
+              effectiveDetail.steps,
+              effectiveDetail.discussionHistory,
+            )
+          : timeline;
+
+    let summaryMarkdown: string | null =
+      !reconciledFromServer &&
+      typeof options?.summaryMarkdown === "string" &&
+      options.summaryMarkdown.trim().length > 0
+        ? options.summaryMarkdown
+        : null;
+    if (summaryMarkdown === null) {
+      const turnSummary = discussionTurnSummary(
+        effectiveDetail.steps,
+        targetTurn,
+        effectiveStepByName,
+      );
       if (turnSummary.status === "completed" && turnSummary.summary !== null) {
         summaryMarkdown = discussionSummaryMarkdown(turnSummary.summary, {
           conclusions: gt`Key conclusions`,
@@ -3281,7 +3638,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           decisions: gt`Needs your decision`,
         });
       } else if (options?.resolveStageReviewId) {
-        const turnEntry = timeline.find((entry) => entry.turn === targetTurn);
+        const turnEntry = effectiveTimeline.find((entry) => entry.turn === targetTurn);
         if (turnEntry) {
           const notes = turnEntry.replies
             .filter(
@@ -3294,9 +3651,14 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       }
     }
     if (options?.resolveStageReviewId) {
+      const effectiveStageReviewIndex =
+        effectiveDetail === data
+          ? stageReviewIndex
+          : indexDiscussionStageReviews(effectiveDetail.steps);
       const targetReview =
-        stageReviewIndex?.all.find((item) => item.reviewId === options.resolveStageReviewId) ??
-        activeStageReview;
+        effectiveStageReviewIndex?.all.find(
+          (item) => item.reviewId === options.resolveStageReviewId,
+        ) ?? activeStageReview;
       summaryMarkdown = appendMissingStageVerdictBlockers(
         summaryMarkdown,
         targetReview?.verdict?.blockers,
@@ -3304,7 +3666,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       );
     }
     const resolvedForSheet = resolveDiscussionLinkableImplementations({
-      steps: data.steps,
+      steps: effectiveDetail.steps,
       threadsById: implThreadsById,
       preferredMember: options?.preferredMember,
     });
@@ -3554,7 +3916,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setAutopilotSheetOpen(false);
       setAutopilotSheetForceNew(false);
       setAutopilotDraft(null);
-      detail.refresh();
+      refreshDiscussionDetail();
       return;
     }
     const modelSelection =
@@ -3635,7 +3997,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setAutopilotSheetOpen(false);
     setAutopilotSheetForceNew(false);
     setAutopilotDraft(null);
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleSubmitUpdateAutopilotRule = async (andResume: boolean) => {
@@ -3657,7 +4019,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       }
       setAutopilotSheetOpen(false);
       setAutopilotDraft(null);
-      detail.refresh();
+      refreshDiscussionDetail();
       return;
     }
 
@@ -3726,7 +4088,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     }
     setAutopilotSheetOpen(false);
     setAutopilotDraft(null);
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handlePauseAutopilot = async () => {
@@ -3742,7 +4104,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       Dialog.alert(gt`Could not pause Autopilot`, result.error);
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleResumeAutopilot = async () => {
@@ -3811,7 +4173,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       Dialog.alert(gt`Could not resume Autopilot`, result.error);
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleStopAutopilot = async () => {
@@ -3827,7 +4189,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       Dialog.alert(gt`Could not stop Autopilot`, result.error);
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleCancelStageReview = async (review: DiscussionStageReviewRecord) => {
@@ -3844,7 +4206,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       Dialog.alert(gt`Could not cancel stage review`, result.error);
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleAcceptStageReview = async (review: DiscussionStageReviewRecord) => {
@@ -3862,7 +4224,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       Dialog.alert(gt`Could not update stage review`, result.error);
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleRerunStageReview = async (plan: DiscussionStageReviewRerunPlan) => {
@@ -3879,7 +4241,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       Dialog.alert(gt`Could not re-run stage review`, result.error);
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleRearmStageReview = async (plan: DiscussionStageReviewRearmPlan) => {
@@ -3893,7 +4255,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       return;
     }
     const targetTurn =
-      publicTurns.at(-1)?.turn ??
+      selectDiscussionImplementationTargetTurn({
+        publicTurns,
+        discussionHistory: data?.discussionHistory,
+      }) ??
       resolvedImplementations.implementations.find(
         (item) => item.link.threadId === plan.record.threadId,
       )?.link.turn ??
@@ -3912,7 +4277,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       Dialog.alert(gt`Could not re-arm automatic stage review`, result.error);
       return;
     }
-    detail.refresh();
+    refreshDiscussionDetail();
   };
 
   const handleOpenImplementOtherModelPicker = () => {
@@ -4153,7 +4518,18 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         customModelSelection: implementDraft.customModelSelection,
         inheritMemberMemory: implementDraft.inheritMemberMemory,
         eligibility: implementMemberMemoryEligibility,
+        loading: implementMemberMemoryLoading,
+        error: implementMemberMemoryError,
       });
+      if (supportsDiscussionMemberFork && memoryToggle.blocksSubmit) {
+        setImplementSubmitting(false);
+        setImplementError(
+          memoryToggle.reason === "error"
+            ? gt`Could not verify discussion memory. Retry or turn off memory inheritance to start fresh.`
+            : gt`Wait for discussion memory eligibility to finish checking.`,
+        );
+        return;
+      }
       const memberIndex = memoryToggle.selectedMemberIndex;
       const modelSelection =
         implementDraft.customModelSelection ??
@@ -4782,11 +5158,14 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       other: part`${{ count: activeMembers.length }} members`,
     },
   )}`;
+  const scopedTotalRounds = historyViewState.hasBoundedHistory
+    ? historyViewState.totalTurnsInScope
+    : scopedTimeline.length;
   const roundsCountText = gt`${plural(
-    { count: scopedTimeline.length },
+    { count: scopedTotalRounds },
     {
-      one: part`${{ count: scopedTimeline.length }} round`,
-      other: part`${{ count: scopedTimeline.length }} rounds`,
+      one: part`${{ count: scopedTotalRounds }} round`,
+      other: part`${{ count: scopedTotalRounds }} rounds`,
     },
   )}`;
 
@@ -4879,7 +5258,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       title: gt({
         context: "discussion app bar menu item opening rounds timeline",
       })`Discussion timeline`,
-      ...(scopedTimeline.length > 0 ? { subtitle: roundsCountText } : {}),
+      ...(scopedTotalRounds > 0 ? { subtitle: roundsCountText } : {}),
       icon: "list.bullet.indent",
       onPress: () => {
         void Haptics.selectionAsync();
@@ -4961,7 +5340,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         icon: "hammer",
         onPress: () => {
           void Haptics.selectionAsync();
-          openImplementSheet();
+          void openImplementSheet();
         },
       });
     }
@@ -5003,7 +5382,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         icon: pinned ? "pin.slash" : "pin",
         onPress: () => {
           void lifecycleActions.togglePin(environmentId, run).then((ok) => {
-            if (ok) detail.refresh();
+            if (ok) refreshDiscussionDetail();
           });
         },
       });
@@ -5016,7 +5395,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           icon: "arrow.uturn.backward",
           onPress: () => {
             void lifecycleActions.reopenDiscussion(environmentId, run, input).then((ok) => {
-              if (ok) detail.refresh();
+              if (ok) refreshDiscussionDetail();
             });
           },
         });
@@ -5028,7 +5407,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         icon: "arrow.uturn.backward",
         onPress: () => {
           void lifecycleActions.unarchiveDiscussion(environmentId, run).then((ok) => {
-            if (ok) detail.refresh();
+            if (ok) refreshDiscussionDetail();
           });
         },
       });
@@ -5047,7 +5426,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 skipConfirm: true,
               })
               .then((ok) => {
-                if (ok) detail.refresh();
+                if (ok) refreshDiscussionDetail();
               });
           };
           if (queuedDiscussion !== null || isDiscussionRunActiveForArchive(run)) {
@@ -5090,6 +5469,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const topStrip = resolveDiscussionTopStrip({
     implementations: resolvedImplementations.implementations,
     steps: data?.steps ?? [],
+    discussionHistory: data?.discussionHistory,
     audience,
     runningBackgroundBranch,
   });
@@ -5127,44 +5507,25 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   );
   const effectiveTopStrip = hideTopStripForCompactStatus ? null : topStrip;
 
-  const listExtraData = useMemo(
-    () => ({
-      stepsLength: data?.steps.length ?? 0,
-      runStartedAt: data?.run.startedAt ?? null,
-      formatMessageTime,
-      latestAllTurn,
-      summarizingTurns,
-      summaryModel,
-      canUpdate,
-      runStatus: run?.status,
-      collapsedReplyKeys,
-      activityOpenReplyKeys,
-      pendingApprovalReplyKeys,
-      independentTabByTurn,
-      processOpenOverrides,
-      canImplement,
-      hasLiveImplementation,
-      implementations: resolvedImplementations.implementations,
-    }),
-    [
-      data?.steps.length,
-      data?.run.startedAt,
-      formatMessageTime,
-      latestAllTurn,
-      summarizingTurns,
-      summaryModel,
-      canUpdate,
-      run?.status,
-      collapsedReplyKeys,
-      activityOpenReplyKeys,
-      pendingApprovalReplyKeys,
-      independentTabByTurn,
-      processOpenOverrides,
-      canImplement,
-      hasLiveImplementation,
-      resolvedImplementations.implementations,
-    ],
-  );
+  const listExtraData = {
+    stepsLength: data?.steps.length ?? 0,
+    loadedTurnsKey: data?.discussionHistory?.loadedTurns.join(",") ?? "",
+    runStartedAt: data?.run.startedAt ?? null,
+    formatMessageTime,
+    latestAllTurn,
+    summarizingTurns,
+    summaryModel,
+    canUpdate,
+    runStatus: run?.status,
+    collapsedReplyKeys,
+    activityOpenReplyKeys,
+    pendingApprovalReplyKeys,
+    independentTabByTurn,
+    processOpenOverrides,
+    canImplement,
+    hasLiveImplementation,
+    implementations: resolvedImplementations.implementations,
+  };
 
   const renderFeedRow = ({ item: row }: { readonly item: DiscussionFeedRow }) => {
     if (!data) return null;
@@ -5178,7 +5539,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           activeIndependentMember={row.activeIndependentMember}
           processCollapsed={row.processCollapsed}
           members={members}
+          discussionInput={input}
           steps={data.steps}
+          sourceById={sourceById}
+          quoteById={quoteById}
           runStartedAt={data.run.startedAt}
           formatMessageTime={formatMessageTime}
           pendingMemberIndices={isObservedTurn ? pendingMemberIndicesForLatestTurn : undefined}
@@ -5267,8 +5631,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             canImplement &&
             isDiscussionPublicTurn(row.turn.message, members.length) &&
             !removedMemberSet.has(row.reply.member)
-              ? (targetTurn, memberIndex) =>
-                  openImplementSheet({ turn: targetTurn, preferredMember: memberIndex })
+              ? (targetTurn, memberIndex) => {
+                  void openImplementSheet({ turn: targetTurn, preferredMember: memberIndex });
+                }
               : undefined
           }
           onCopiedReply={() => showCopyToast(gt`Copied reply`)}
@@ -5296,6 +5661,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         latestAllTurn={latestAllTurn}
         turnItem={row.turn}
         steps={data.steps}
+        discussionHistory={data.discussionHistory}
         members={members}
         removedMembers={removedMemberSet}
         serverConfig={serverConfig}
@@ -5320,8 +5686,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         turnImplementations={resolvedImplementations.byTurn.get(row.turn.turn)}
         onImplement={
           canImplementTurn
-            ? (targetTurn, summaryMarkdown) =>
-                openImplementSheet({ turn: targetTurn, summaryMarkdown })
+            ? (targetTurn, summaryMarkdown) => {
+                void openImplementSheet({ turn: targetTurn, summaryMarkdown });
+              }
             : undefined
         }
         onOpenImplementation={handleOpenImplementationThread}
@@ -5372,7 +5739,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               onAction={
                 detail.error || live.error
                   ? () => {
-                      detail.refresh();
+                      refreshDiscussionDetail();
                       live.refresh();
                     }
                   : undefined
@@ -5635,7 +6002,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                     onPress={() => {
                       if (!run) return;
                       void lifecycleActions.unarchiveDiscussion(environmentId, run).then((ok) => {
-                        if (ok) detail.refresh();
+                        if (ok) refreshDiscussionDetail();
                       });
                     }}
                   />
@@ -5662,7 +6029,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       void lifecycleActions
                         .reopenDiscussion(environmentId, run, input)
                         .then((ok) => {
-                          if (ok) detail.refresh();
+                          if (ok) refreshDiscussionDetail();
                         });
                     }}
                   />
@@ -5822,7 +6189,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                           hitSlop={4}
                           onPress={() => {
                             void Haptics.selectionAsync();
-                            openImplementSheet({
+                            void openImplementSheet({
                               ...(activeStageReview.reviewTurn !== undefined
                                 ? { turn: activeStageReview.reviewTurn }
                                 : {}),
@@ -6036,10 +6403,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 recycleItems={false}
                 scrollsChildToFocus={false}
                 maintainVisibleContentPosition
-                initialScrollAtEnd={resolvedWindow.isAtLatest && requestedPublicFocus === null}
+                initialScrollAtEnd={effectiveIsAtLatest && requestedPublicFocus === null}
                 onReady={() => {
                   listReadyScopeRef.current = viewScopeKey;
-                  flushPendingScroll();
+                  flushPendingScroll({ viewScopeKey, effectiveIsAtLatest, feedRows });
                 }}
                 data={feedRows}
                 keyExtractor={(row) => row.key}
@@ -6054,90 +6421,342 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 onScroll={handleListScroll}
                 scrollEventThrottle={64}
                 ListHeaderComponent={
-                  resolvedWindow.hiddenEarlierCount > 0 ? (
-                    <View className="items-center px-4 py-2.5">
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={gt`Load earlier`}
-                        onPress={() => {
-                          void Haptics.selectionAsync();
-                          setTurnWindowState({
-                            scopeKey: viewScopeKey,
-                            window: expandDiscussionTurnWindowEarlier(
-                              scopedTimeline.length,
-                              activeTurnWindow,
-                            ),
-                          });
-                        }}
-                        className="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-3.5 py-1.5 active:opacity-75"
-                      >
-                        <SymbolView
-                          name="chevron.up"
-                          size={12}
-                          tintColorClassName="accent-foreground-secondary"
-                        />
-                        <Text className="font-t3-medium text-xs text-foreground-secondary">
-                          {`${gt`Load earlier`} (${resolvedWindow.hiddenEarlierCount})`}
-                        </Text>
-                      </Pressable>
+                  (audience !== null && totalBranchContextCount > 0) ||
+                  (feedRows.length > 0 &&
+                    (effectiveHasMoreEarlier ||
+                      historyViewState.loadingEarlier ||
+                      historyViewState.earlierError !== null ||
+                      historyViewState.expanded)) ? (
+                    <View className="gap-2 px-3.5 py-2.5">
+                      {audience !== null && totalBranchContextCount > 0 ? (
+                        <View className="overflow-hidden rounded-2xl border border-border-subtle bg-grouped-card">
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityState={{ expanded: isBranchContextOpen }}
+                            onPress={handleToggleBranchContext}
+                            className="flex-row items-center justify-between gap-2 px-3.5 py-2.5 active:opacity-75"
+                          >
+                            <View className="min-w-0 flex-1 flex-row items-center gap-2">
+                              <SymbolView
+                                name="bubble.left.and.bubble.right"
+                                size={13}
+                                tintColorClassName="accent-icon-muted"
+                              />
+                              <Text
+                                numberOfLines={1}
+                                className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-secondary"
+                              >
+                                {totalPublicContextCount > 0 && totalIndependentContextCount > 0
+                                  ? gt`${plural(
+                                      { count: totalBranchContextCount },
+                                      {
+                                        one: part`Inherited context (${{ count: totalBranchContextCount }} round · ${{ publicCount: totalPublicContextCount }} public, ${{ independentCount: totalIndependentContextCount }} independent)`,
+                                        other: part`Inherited context (${{ count: totalBranchContextCount }} rounds · ${{ publicCount: totalPublicContextCount }} public, ${{ independentCount: totalIndependentContextCount }} independent)`,
+                                      },
+                                    )}`
+                                  : totalPublicContextCount > 0
+                                    ? gt`${plural(
+                                        { count: totalPublicContextCount },
+                                        {
+                                          one: part`Inherited context (${{ count: totalPublicContextCount }} public round)`,
+                                          other: part`Inherited context (${{ count: totalPublicContextCount }} public rounds)`,
+                                        },
+                                      )}`
+                                    : gt`${plural(
+                                        { count: totalIndependentContextCount },
+                                        {
+                                          one: part`Inherited context (${{ count: totalIndependentContextCount }} independent round)`,
+                                          other: part`Inherited context (${{ count: totalIndependentContextCount }} independent rounds)`,
+                                        },
+                                      )}`}
+                              </Text>
+                            </View>
+                            <SymbolView
+                              name={isBranchContextOpen ? "chevron.down" : "chevron.right"}
+                              size={12}
+                              tintColorClassName="accent-chevron"
+                            />
+                          </Pressable>
+
+                          {isBranchContextOpen ? (
+                            <View className="gap-2 border-t border-border-subtle px-3.5 py-2.5">
+                              {remainingEarlierBranchContextCount > 0 ? (
+                                <View className="items-center gap-1.5">
+                                  <Button
+                                    tone="secondary"
+                                    size="compact"
+                                    icon="chevron.up"
+                                    loading={historyViewState.loadingEarlier}
+                                    disabled={historyViewState.loadingEarlier}
+                                    label={
+                                      historyViewState.loadingEarlier
+                                        ? gt`Loading earlier rounds…`
+                                        : gt`${plural(
+                                            { count: remainingEarlierBranchContextCount },
+                                            {
+                                              one: part`Show earlier (${{ count: remainingEarlierBranchContextCount }} round)`,
+                                              other: part`Show earlier (${{ count: remainingEarlierBranchContextCount }} rounds)`,
+                                            },
+                                          )}`
+                                    }
+                                    onPress={handleShowEarlierBranchContext}
+                                  />
+                                  {unloadedBranchContextCount > 0 &&
+                                  historyViewState.earlierError !== null &&
+                                  !historyViewState.loadingEarlier ? (
+                                    <View className="items-center gap-1">
+                                      <Text className="text-center text-xs text-foreground-muted">
+                                        {gt`Could not load earlier rounds.`}
+                                      </Text>
+                                      <Button
+                                        tone="secondary"
+                                        size="compact"
+                                        label={gt`Retry`}
+                                        onPress={handleRetryLoadEarlier}
+                                      />
+                                    </View>
+                                  ) : null}
+                                </View>
+                              ) : null}
+
+                              {visibleBranchContext.map((item) => {
+                                const questionSummary = discussionPlainSummary(
+                                  item.message.question,
+                                );
+                                const completedReplies = item.replies.filter(
+                                  (reply) =>
+                                    reply.step?.status === "completed" &&
+                                    typeof reply.step.result === "string" &&
+                                    reply.step.result.trim().length > 0 &&
+                                    reply.step.result.trim() !== DISCUSSION_PASS,
+                                );
+                                return (
+                                  <View
+                                    key={`branch-ctx:${item.kind}:${item.turn}`}
+                                    className="gap-1 rounded-xl border border-border-subtle bg-card px-3 py-2"
+                                  >
+                                    <View className="flex-row items-center justify-between gap-2">
+                                      <Text className="font-t3-medium text-3xs text-foreground-muted">
+                                        {item.kind === "independent"
+                                          ? gt`Independent`
+                                          : gt`Main room`}
+                                      </Text>
+                                      <Text className="text-3xs tabular-nums text-foreground-tertiary">
+                                        {gt`Round ${{ count: item.turn + 1 }}`}
+                                      </Text>
+                                    </View>
+                                    {questionSummary ? (
+                                      <Text
+                                        numberOfLines={2}
+                                        className="font-t3-medium text-xs text-foreground"
+                                      >
+                                        {questionSummary}
+                                      </Text>
+                                    ) : null}
+                                    {completedReplies.slice(0, 3).map((reply) => {
+                                      const memberName =
+                                        members[reply.member]?.name ??
+                                        gt`Member ${{ index: reply.member + 1 }}`;
+                                      const replyPreview = discussionPlainSummary(
+                                        typeof reply.step?.result === "string"
+                                          ? reply.step.result
+                                          : "",
+                                      );
+                                      if (!replyPreview) return null;
+                                      return (
+                                        <Text
+                                          key={`branch-ctx-reply:${item.turn}:${reply.name}`}
+                                          numberOfLines={2}
+                                          className="text-2xs text-foreground-secondary"
+                                        >
+                                          {[memberName, replyPreview].join(" · ")}
+                                        </Text>
+                                      );
+                                    })}
+                                  </View>
+                                );
+                              })}
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
+
+                      {feedRows.length > 0 &&
+                      (effectiveHasMoreEarlier ||
+                        historyViewState.loadingEarlier ||
+                        historyViewState.earlierError !== null ||
+                        historyViewState.expanded) ? (
+                        <View className="items-center gap-2">
+                          <View className="flex-row flex-wrap items-center justify-center gap-2">
+                            {effectiveHasMoreEarlier || historyViewState.loadingEarlier ? (
+                              <Button
+                                tone="secondary"
+                                size="compact"
+                                icon="chevron.up"
+                                loading={historyViewState.loadingEarlier}
+                                disabled={historyViewState.loadingEarlier}
+                                label={
+                                  historyViewState.loadingEarlier
+                                    ? gt`Loading earlier rounds…`
+                                    : effectiveHiddenEarlierCount > 0
+                                      ? gt`${plural(
+                                          { count: effectiveHiddenEarlierCount },
+                                          {
+                                            one: part`Load earlier (${{ count: effectiveHiddenEarlierCount }} round)`,
+                                            other: part`Load earlier (${{ count: effectiveHiddenEarlierCount }} rounds)`,
+                                          },
+                                        )}`
+                                      : gt`Load earlier rounds`
+                                }
+                                accessibilityLabel={gt`Load earlier rounds`}
+                                onPress={handleLoadEarlier}
+                              />
+                            ) : null}
+
+                            {historyViewState.hasBoundedHistory &&
+                            historyViewState.expanded &&
+                            !historyViewState.loadingEarlier ? (
+                              <Button
+                                tone="secondary"
+                                size="compact"
+                                icon="chevron.down"
+                                label={gt`Show recent rounds`}
+                                accessibilityLabel={gt`Show recent rounds`}
+                                onPress={handleCollapseEarlier}
+                              />
+                            ) : null}
+                          </View>
+
+                          {historyViewState.earlierError !== null &&
+                          !historyViewState.loadingEarlier ? (
+                            <View className="items-center gap-1.5">
+                              <Text className="text-center text-xs text-foreground-muted">
+                                {gt`Could not load earlier rounds.`}
+                              </Text>
+                              <Button
+                                tone="secondary"
+                                size="compact"
+                                label={gt`Retry`}
+                                onPress={handleRetryLoadEarlier}
+                              />
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
                     </View>
                   ) : null
                 }
                 ListFooterComponent={
-                  resolvedWindow.hiddenNewerCount > 0 ? (
-                    <View className="flex-row items-center justify-center gap-2 px-4 py-3">
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={gt`Show more`}
-                        onPress={() => {
-                          void Haptics.selectionAsync();
-                          setTurnWindowState({
-                            scopeKey: viewScopeKey,
-                            window: expandDiscussionTurnWindowNewer(
-                              scopedTimeline.length,
-                              activeTurnWindow,
-                            ),
-                          });
-                        }}
-                        className="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-3.5 py-1.5 active:opacity-75"
-                      >
-                        <Text className="font-t3-medium text-xs text-foreground-secondary">
-                          {`${gt`Show more`} (+${Math.min(
-                            DISCUSSION_WINDOW_STEP_TURNS,
-                            resolvedWindow.hiddenNewerCount,
-                          )})`}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={gt`Latest turn`}
-                        onPress={handleJumpToLatest}
-                        className="flex-row items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 active:opacity-75"
-                      >
-                        <Text className="font-t3-semibold text-xs text-primary-foreground">
-                          {gt`Latest turn`}
-                        </Text>
-                      </Pressable>
+                  effectiveHiddenNewerCount > 0 ||
+                  (historyViewState.hasBoundedHistory &&
+                    historyViewState.expanded &&
+                    !historyViewState.loadingEarlier &&
+                    feedRows.length > 0) ? (
+                    <View className="flex-row flex-wrap items-center justify-center gap-2 px-4 py-3">
+                      {effectiveHiddenNewerCount > 0 ? (
+                        <>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Show more`}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              setTurnWindowState({
+                                scopeKey: viewScopeKey,
+                                window: expandDiscussionTurnWindowNewer(
+                                  scopedTimeline.length,
+                                  activeTurnWindow,
+                                ),
+                              });
+                            }}
+                            className="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-3.5 py-1.5 active:opacity-75"
+                          >
+                            <Text className="font-t3-medium text-xs text-foreground-secondary">
+                              {gt`Show more (+${{
+                                count: Math.min(
+                                  DISCUSSION_WINDOW_STEP_TURNS,
+                                  effectiveHiddenNewerCount,
+                                ),
+                              }})`}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Latest turn`}
+                            onPress={handleJumpToLatest}
+                            className="flex-row items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 active:opacity-75"
+                          >
+                            <Text className="font-t3-semibold text-xs text-primary-foreground">
+                              {gt`Latest turn`}
+                            </Text>
+                          </Pressable>
+                        </>
+                      ) : null}
+                      {historyViewState.hasBoundedHistory &&
+                      historyViewState.expanded &&
+                      !historyViewState.loadingEarlier ? (
+                        <Button
+                          tone="secondary"
+                          size="compact"
+                          icon="chevron.down"
+                          label={gt`Show recent rounds`}
+                          accessibilityLabel={gt`Show recent rounds`}
+                          onPress={handleCollapseEarlier}
+                        />
+                      ) : null}
                     </View>
                   ) : null
                 }
                 ListEmptyComponent={
                   <View className="px-4 pt-12">
-                    <EmptyState
-                      variant="plain"
-                      title={gt`No messages in ${{ channel: scopeLabel }}`}
-                      detail={
-                        audience === null
-                          ? gt`Send a message below to kick off the next round.`
-                          : gt`Start a private side conversation with ${{ channel: scopeLabel }}. They keep context from the main room.`
-                      }
-                    />
+                    {historyViewState.loadingEarlier ? (
+                      <EmptyState
+                        variant="plain"
+                        title={gt`Loading earlier rounds…`}
+                        detail={gt`One moment.`}
+                      />
+                    ) : historyViewState.earlierError !== null && effectiveHasMoreEarlier ? (
+                      <EmptyState
+                        variant="plain"
+                        title={gt`Could not load earlier rounds.`}
+                        detail={gt`Check your connection and try again.`}
+                        actionLabel={gt`Retry`}
+                        onAction={handleRetryLoadEarlier}
+                      />
+                    ) : effectiveHasMoreEarlier ? (
+                      <EmptyState
+                        variant="plain"
+                        title={
+                          effectiveHiddenEarlierCount > 0
+                            ? gt`${plural(
+                                { count: effectiveHiddenEarlierCount },
+                                {
+                                  one: part`${{ count: effectiveHiddenEarlierCount }} earlier round`,
+                                  other: part`${{ count: effectiveHiddenEarlierCount }} earlier rounds`,
+                                },
+                              )}`
+                            : gt`Load earlier rounds`
+                        }
+                        detail={gt`Earlier rounds in ${{ channel: scopeLabel }} have not been loaded yet.`}
+                        actionLabel={gt`Load earlier rounds`}
+                        onAction={handleLoadEarlier}
+                      />
+                    ) : (
+                      <EmptyState
+                        variant="plain"
+                        title={gt`No messages in ${{ channel: scopeLabel }}`}
+                        detail={
+                          audience === null
+                            ? gt`Send a message below to kick off the next round.`
+                            : gt`Start a private side conversation with ${{ channel: scopeLabel }}. They keep context from the main room.`
+                        }
+                      />
+                    )}
                   </View>
                 }
                 renderItem={renderFeedRow}
               />
 
-              {(showScrollToBottom || !resolvedWindow.isAtLatest) && feedRows.length > 0 ? (
+              {(showScrollToBottom || !effectiveIsAtLatest) && feedRows.length > 0 ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={gt`Scroll to bottom`}
@@ -6282,6 +6901,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 timeline={timeline}
                 scopedTimeline={scopedTimeline}
                 steps={data.steps}
+                discussionHistory={data.discussionHistory}
                 runStartedAt={data.run.startedAt}
                 formatMessageTime={formatMessageTime}
                 members={members}
@@ -6949,7 +7569,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                                   onPress={() => {
                                     void Haptics.selectionAsync();
                                     setStatusSheetOpen(false);
-                                    openImplementSheet({
+                                    void openImplementSheet({
                                       ...(activeStageReview.reviewTurn !== undefined
                                         ? { turn: activeStageReview.reviewTurn }
                                         : {}),
@@ -6978,7 +7598,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                                   onPress={() => {
                                     void Haptics.selectionAsync();
                                     setStatusSheetOpen(false);
-                                    openImplementSheet({
+                                    void openImplementSheet({
                                       ...(activeStageReview.reviewTurn !== undefined
                                         ? { turn: activeStageReview.reviewTurn }
                                         : {}),
@@ -7250,6 +7870,15 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   (activeStageReview.status === "armed" || activeStageReview.status === "reviewing")
                 }
                 memberMemoryEligibility={implementMemberMemoryEligibility}
+                memberMemoryLoading={implementMemberMemoryLoading}
+                memberMemoryError={implementMemberMemoryError}
+                onRetryMemberMemory={
+                  shouldFetchImplementMemberMemory
+                    ? () => {
+                        implementMemberMemoryQuery.refresh();
+                      }
+                    : undefined
+                }
                 continueCandidates={resolvedImplementations.continueCandidates}
                 startBranchOptions={resolvedStartBranches.options}
                 defaultStartBranchLabel={resolvedUnfilteredStartBranches.currentBranch}

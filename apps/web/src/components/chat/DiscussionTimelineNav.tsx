@@ -100,9 +100,12 @@ export function DiscussionTimelineNav({
                 : gt({ context: "discussion timeline public room badge" })`Public`
               : null;
           const turnTimestamp =
-            stepByName !== null || runStartedAt
+            (stepByName !== null || runStartedAt
               ? discussionTurnTimestamp(item.turn, stepByName ?? [], runStartedAt)
-              : null;
+              : null) ??
+            item.timestamp ??
+            null;
+          const replyCount = item.replyCount ?? item.replies.length;
           const formattedTimestamp = turnTimestamp
             ? formatDayAwareTimestamp(turnTimestamp, timestampFormat, undefined, undefined, m)
             : "";
@@ -200,9 +203,9 @@ export function DiscussionTimelineNav({
                           aria-hidden="true"
                         />
                       ) : null}
-                      {item.replies.length > 0 ? (
+                      {replyCount > 0 ? (
                         <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
-                          {item.replies.length}
+                          {replyCount}
                         </span>
                       ) : null}
                     </span>

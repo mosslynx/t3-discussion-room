@@ -64,6 +64,10 @@ import {
 } from "./discussion.logic";
 import { DiscussionAutopilotDialog } from "./DiscussionAutopilotDialog";
 import { DiscussionAutopilotStatusBar } from "./DiscussionAutopilotStatusBar";
+import {
+  resolveDiscussionImplementSummary,
+  usePendingDiscussionShareResolution,
+} from "./DiscussionComposer";
 import { DiscussionFindBar } from "./DiscussionFindBar";
 import { DiscussionImplementationMergeDialog } from "./DiscussionImplementationMergeDialog";
 import { DiscussionImplementDialog } from "./DiscussionImplementDialog";
@@ -2877,6 +2881,7 @@ it("shows native floating Cite toolbar for single-reply and cross-reply text sel
   const onReplyQuote = vi.fn();
   await using screen = await render(
     renderView(fixture, null, {
+      processOpenOverrides: new Map([[0, true]]),
       onCiteSelection,
       onCiteSelectionInPrivate,
       onReplyQuote,
@@ -7466,8 +7471,15 @@ it("DiscussionWorktreeCleanupDialog enforces clean-only and occupancy checks and
       id: environmentId,
       enabled: true,
       pinned: false,
-      target: { _tag: "PrimaryConnectionTarget" as const, label: "Local" },
+      target: {
+        _tag: "PrimaryConnectionTarget" as const,
+        environmentId,
+        label: "Local",
+        httpBaseUrl: "http://127.0.0.1:3773",
+        wsBaseUrl: "ws://127.0.0.1:3773",
+      },
     },
+    routes: [],
     connection: { phase: "connected" as const, error: null, traceId: null },
     serverConfig: {
       cwd: "/repo",
@@ -7705,8 +7717,15 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
       id: environmentId,
       enabled: true,
       pinned: false,
-      target: { _tag: "PrimaryConnectionTarget" as const, label: "Local" },
+      target: {
+        _tag: "PrimaryConnectionTarget" as const,
+        environmentId,
+        label: "Local",
+        httpBaseUrl: "http://127.0.0.1:3773",
+        wsBaseUrl: "ws://127.0.0.1:3773",
+      },
     },
+    routes: [],
     connection: { phase: "connected" as const, error: null, traceId: null },
     serverConfig: {
       cwd: "/repo",
@@ -8555,4 +8574,1244 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
     });
     _presentationSpy.mockImplementation(() => presentationAtom);
   }
+});
+
+it("renders bounded discussion history controls, preserves scroll on prepend, shows unloaded quote fallback, find hint, and outline jump", async () => {
+  await page.viewport(1280, 800);
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const models = [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }];
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: "Round 0 initial question",
+    mode: "chat",
+    chat: {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+    },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+
+  const turn0Steps: WorkflowStep[] = [
+    completedStep("reply-0-0-0", "t-agy-0", "Round 0 agy reply\n".repeat(12)),
+    completedStep("reply-0-0-1", "t-codex-0", "Round 0 codex reply\n".repeat(12)),
+  ];
+  const turn1Steps: WorkflowStep[] = [
+    completedStep("message-1", null, {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      question: "Round 1 earlier question",
+      models,
+    }),
+    completedStep("reply-1-0-0", "t-agy-1", "Round 1 agy reply\n".repeat(12)),
+    completedStep("reply-1-0-1", "t-codex-1", "Round 1 codex reply\n".repeat(12)),
+  ];
+  const tailSteps: WorkflowStep[] = [
+    completedStep("message-2", null, {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: ["reply-0-0-0"],
+      question: "Round 2 tail question",
+      models,
+    }),
+    completedStep("reply-2-0-0", "t-agy-2", "Round 2 agy reply"),
+    completedStep("reply-2-0-1", "t-codex-2", "Round 2 codex reply"),
+    completedStep("message-3", null, {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      question: "Round 3 latest question",
+      models,
+    }),
+    completedStep("reply-3-0-0", "t-agy-3", "Round 3 agy reply"),
+    completedStep("reply-3-0-1", "t-codex-3", "Round 3 codex reply"),
+  ];
+
+  const turnIndex = [
+    {
+      turn: 0,
+      visibility: "public" as const,
+      scope: "public",
+      automatic: false,
+      questionPreview: "Round 0 initial question",
+      startedAt: "2026-06-01T10:00:00.000Z",
+      endedAt: "2026-06-01T10:01:00.000Z",
+      replyCount: 2,
+      hasSummary: false,
+      isRunning: false,
+    },
+    {
+      turn: 1,
+      visibility: "public" as const,
+      scope: "public",
+      automatic: false,
+      questionPreview: "Round 1 earlier question",
+      startedAt: "2026-06-01T10:02:00.000Z",
+      endedAt: "2026-06-01T10:03:00.000Z",
+      replyCount: 2,
+      hasSummary: false,
+      isRunning: false,
+    },
+    {
+      turn: 2,
+      visibility: "public" as const,
+      scope: "public",
+      automatic: false,
+      questionPreview: "Round 2 tail question",
+      startedAt: "2026-06-01T10:04:00.000Z",
+      endedAt: "2026-06-01T10:05:00.000Z",
+      replyCount: 2,
+      hasSummary: false,
+      isRunning: false,
+    },
+    {
+      turn: 3,
+      visibility: "public" as const,
+      scope: "public",
+      automatic: false,
+      questionPreview: "Round 3 latest question",
+      startedAt: "2026-06-01T10:06:00.000Z",
+      endedAt: "2026-06-01T10:07:00.000Z",
+      replyCount: 2,
+      hasSummary: false,
+      isRunning: false,
+    },
+  ];
+
+  const buildDetail = (
+    loadedTurns: readonly number[],
+    steps: WorkflowStep[],
+  ): WorkflowRunDetail => ({
+    run: {
+      runId: "run-bounded-ui",
+      workflow: DISCUSSION_WORKFLOW,
+      version: 1,
+      title: "Bounded discussion UI",
+      status: "waiting",
+      detail: "message-4",
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      startedAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:07:00.000Z",
+      endedAt: null,
+    },
+    steps,
+    references: [],
+    questions: [],
+    discussion,
+    discussionHistory: {
+      totalTurns: 4,
+      loadedTurns: [...loadedTurns],
+      oldestLoadedTurn: loadedTurns[0] ?? null,
+      hasMoreEarlier: loadedTurns.length < 4,
+      turnIndex,
+      memberLatestThreads: [],
+    },
+  });
+
+  const onCollapseSpy = vi.fn();
+  const onRetrySpy = vi.fn();
+  const onLoadAllSpy = vi.fn();
+  const onJumpSpy = vi.fn();
+
+  function BoundedHarness({ initialError = null }: { readonly initialError?: unknown | null }) {
+    const [expanded, setExpanded] = useState(false);
+    const [earlierError, setEarlierError] = useState<unknown | null>(initialError);
+    const detail = expanded
+      ? buildDetail([0, 1, 2, 3], [...turn0Steps, ...turn1Steps, ...tailSteps])
+      : buildDetail([2, 3], tailSteps);
+    const allTimeline = discussionTimeline(discussion, detail.steps, detail.discussionHistory);
+    const viewTimeline = discussionViewItems(allTimeline, null, discussion.participants.length);
+    const sources = discussionSources(allTimeline, discussion.participants);
+    const outline = discussionOutlineTurns(
+      allTimeline,
+      detail.steps,
+      discussion.participants,
+      detail.discussionHistory,
+    );
+    return (
+      <SidebarProvider defaultOpen>
+        <div className="flex h-[420px] w-full overflow-hidden">
+          <div className="w-60 shrink-0 overflow-y-auto border-r p-2">
+            <DiscussionTimelineNav
+              turns={outline}
+              members={discussion.participants}
+              providers={providers}
+              steps={detail.steps}
+              runStartedAt={detail.run.startedAt}
+              activeScope="public"
+              activeTurn={3}
+              onJump={onJumpSpy}
+            />
+          </div>
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <DiscussionMessages
+              environmentId={environmentId}
+              data={detail}
+              jumpToEnd={{ current: null }}
+              timeline={viewTimeline}
+              viewTimeline={viewTimeline}
+              allTimeline={allTimeline}
+              audience={null}
+              onViewAudience={vi.fn()}
+              sources={sources}
+              onShare={vi.fn()}
+              selectedQuotes={[]}
+              labels={labels}
+              providers={providers}
+              options={options}
+              onQuote={vi.fn()}
+              onReply={vi.fn()}
+              disabled={false}
+              findOpen
+              findQuery="tail"
+              activeFindMatch={null}
+              findNavigationId={0}
+              findBar={
+                <DiscussionFindBar
+                  open
+                  query="tail"
+                  matchCount={1}
+                  activeIndex={0}
+                  navigationId={0}
+                  focusRequestId={0}
+                  onQueryChange={vi.fn()}
+                  onNext={vi.fn()}
+                  onPrevious={vi.fn()}
+                  onClose={vi.fn()}
+                  otherViews={[]}
+                  members={discussion.participants}
+                  onSelectAudience={vi.fn()}
+                  hasUnloadedHistory={!expanded}
+                  loadingHistory={false}
+                  onLoadAllHistory={onLoadAllSpy}
+                />
+              }
+              showScrollToBottom={false}
+              onShowScrollToBottomChange={vi.fn()}
+              historyView={{
+                hasMoreEarlier: !expanded,
+                unloadedEarlierCount: expanded ? 0 : 2,
+                oldestLoadedTurn: expanded ? 0 : 2,
+                nextBeforeTurn: expanded ? null : 2,
+                totalTurnsInScope: 4,
+                totalTurns: 4,
+                expanded,
+                loadingEarlier: false,
+                earlierError,
+                hasBoundedHistory: true,
+              }}
+              onLoadEarlier={() => {
+                setEarlierError(null);
+                setExpanded(true);
+              }}
+              onRetryLoadEarlier={() => {
+                onRetrySpy();
+                setEarlierError(null);
+                setExpanded(true);
+              }}
+              onCollapseEarlier={() => {
+                onCollapseSpy();
+                setExpanded(false);
+              }}
+            />
+          </div>
+        </div>
+      </SidebarProvider>
+    );
+  }
+
+  await using screen = await render(<BoundedHarness initialError={new Error("offline")} />);
+
+  // Unloaded cross-turn quote renders fallback instead of disappearing.
+  await expect.element(screen.getByText("Quoted from an earlier round")).toBeVisible();
+  // FindBar warns that search only covers loaded rounds and exposes Load all rounds.
+  await expect.element(screen.getByText("Searching loaded rounds only")).toBeVisible();
+  await screen.getByRole("button", { name: "Load all rounds" }).click();
+  expect(onLoadAllSpy).toHaveBeenCalledTimes(1);
+  // Outline shows unloaded Turn 0 from turnIndex and fires jump callback.
+  await screen.getByRole("button", { name: /Round 0 initial question/ }).click();
+  expect(onJumpSpy).toHaveBeenCalledWith(expect.objectContaining({ turn: 0, kind: "turn" }));
+
+  // Error status + Retry and Load earlier divider are visible.
+  await expect.element(screen.getByText("Could not load earlier rounds.")).toBeVisible();
+  const loadEarlierBtn = screen.getByRole("button", { name: "Load earlier (2 rounds)" });
+  await expect.element(loadEarlierBtn).toBeVisible();
+
+  // Scroll up to the top (as a user reading the top to click Load earlier / Retry), capture Turn 2 offset, then click Retry.
+  const scrollEl = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+  scrollEl.scrollTop = 0;
+  const turn2Before = screen.container.querySelector<HTMLElement>('[data-discussion-turn="2"]')!;
+  const offsetBefore =
+    turn2Before.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+
+  await screen.getByRole("button", { name: "Retry" }).click();
+  expect(onRetrySpy).toHaveBeenCalledTimes(1);
+  await expect
+    .element(screen.container.querySelector<HTMLElement>('[data-discussion-turn="0"]')!)
+    .toBeInTheDocument();
+
+  // Scroll anchoring preserved Turn 2's relative viewport position after prepend.
+  const turn2After = screen.container.querySelector<HTMLElement>('[data-discussion-turn="2"]')!;
+  const offsetAfter = turn2After.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+  expect(scrollEl.scrollTop).toBeGreaterThan(100);
+  expect(Math.abs(offsetAfter - offsetBefore)).toBeLessThan(8);
+
+  // Reverse state: scroll back to top and click Collapse earlier rounds to reset to bounded tail.
+  scrollEl.scrollTop = 0;
+  const collapseBtn = screen.getByRole("button", { name: "Collapse earlier rounds" });
+  await expect.element(collapseBtn).toBeVisible();
+  await collapseBtn.click();
+  expect(onCollapseSpy).toHaveBeenCalledTimes(1);
+  await expect
+    .element(screen.getByRole("button", { name: "Load earlier (2 rounds)" }))
+    .toBeVisible();
+});
+
+it("shows inherited context for private chat with only unloaded eligible independent replies and hides it for non-replying members", async () => {
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: "Independent round 0",
+    mode: "chat",
+    chat: {
+      visibility: "independent",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+    },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+  const data: WorkflowRunDetail = {
+    run: {
+      runId: "run-indep-context",
+      workflow: DISCUSSION_WORKFLOW,
+      version: 1,
+      title: "Independent context",
+      status: "waiting",
+      detail: "message-2",
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      startedAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:02:00.000Z",
+      endedAt: null,
+    },
+    steps: [],
+    references: [],
+    questions: [],
+    discussion,
+    discussionHistory: {
+      totalTurns: 2,
+      loadedTurns: [],
+      oldestLoadedTurn: null,
+      hasMoreEarlier: true,
+      turnIndex: [
+        {
+          turn: 0,
+          visibility: "independent",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Independent round 0",
+          startedAt: "2026-06-01T10:00:00.000Z",
+          endedAt: "2026-06-01T10:01:00.000Z",
+          replyCount: 1,
+          hasSummary: false,
+          isRunning: false,
+          independentReplyMembers: [0],
+        },
+      ],
+      memberLatestThreads: [],
+    },
+  };
+  const onLoadContext = vi.fn();
+
+  // Member 0 (Antigravity) has 1 unloaded eligible independent turn and 0 public turns -> shows branch context + Show earlier.
+  await using member0Screen = await render(
+    <SidebarProvider defaultOpen>
+      <DiscussionMessages
+        environmentId={environmentId}
+        data={data}
+        jumpToEnd={{ current: null }}
+        timeline={[]}
+        viewTimeline={[]}
+        allTimeline={[]}
+        audience={[0]}
+        onViewAudience={vi.fn()}
+        sources={[]}
+        onShare={vi.fn()}
+        selectedQuotes={[]}
+        labels={labels}
+        providers={providers}
+        options={options}
+        onQuote={vi.fn()}
+        onReply={vi.fn()}
+        disabled={false}
+        findOpen={false}
+        findQuery=""
+        activeFindMatch={null}
+        findNavigationId={0}
+        showScrollToBottom={false}
+        onShowScrollToBottomChange={vi.fn()}
+        onLoadEarlierContext={onLoadContext}
+      />
+    </SidebarProvider>,
+  );
+  const contextToggle = member0Screen.getByRole("button", {
+    name: /Inherited context \(1 independent round from Antigravity\)/,
+  });
+  await expect.element(contextToggle).toBeVisible();
+  await contextToggle.click();
+  const showEarlierBtn = member0Screen.getByRole("button", { name: "Show earlier (1)" });
+  await expect.element(showEarlierBtn).toBeVisible();
+  await showEarlierBtn.click();
+  expect(onLoadContext).toHaveBeenCalledTimes(1);
+
+  // Member 1 (Codex) did NOT complete a valid reply in Turn 0 -> no inherited context banner.
+  await using member1Screen = await render(
+    <SidebarProvider defaultOpen>
+      <DiscussionMessages
+        environmentId={environmentId}
+        data={data}
+        jumpToEnd={{ current: null }}
+        timeline={[]}
+        viewTimeline={[]}
+        allTimeline={[]}
+        audience={[1]}
+        onViewAudience={vi.fn()}
+        sources={[]}
+        onShare={vi.fn()}
+        selectedQuotes={[]}
+        labels={labels}
+        providers={providers}
+        options={options}
+        onQuote={vi.fn()}
+        onReply={vi.fn()}
+        disabled={false}
+        findOpen={false}
+        findQuery=""
+        activeFindMatch={null}
+        findNavigationId={0}
+        showScrollToBottom={false}
+        onShowScrollToBottomChange={vi.fn()}
+        onLoadEarlierContext={onLoadContext}
+      />
+    </SidebarProvider>,
+  );
+  await expect
+    .element(member1Screen.getByRole("button", { name: /Inherited context/ }))
+    .not.toBeInTheDocument();
+});
+
+it("resolves pending shares independently across out-of-order turns, scope switches, remove/re-add, and failure recovery", async () => {
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: "Root",
+    mode: "chat",
+    chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+  const makePageDetail = (turn: number, text: string): WorkflowRunDetail => ({
+    run: {
+      runId: "run-share-race",
+      workflow: DISCUSSION_WORKFLOW,
+      version: 1,
+      title: "Share race",
+      status: "waiting",
+      detail: "message-10",
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      startedAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:02:00.000Z",
+      endedAt: null,
+    },
+    steps: [completedStep(`reply-${turn}-0-0`, `t-${turn}-0`, text)],
+    references: [],
+    questions: [],
+    discussion,
+  });
+
+  const resolvers = new Map<
+    number,
+    Array<
+      (
+        res:
+          | { readonly _tag: "Success"; readonly value: WorkflowRunDetail | null }
+          | { readonly _tag: "Failure"; readonly cause: unknown },
+      ) => void
+    >
+  >();
+  const ensureTurnLoaded = vi.fn(
+    (args: {
+      readonly environmentId: EnvironmentId;
+      readonly input: { readonly runId: string; readonly turn: number };
+    }) =>
+      new Promise<
+        | { readonly _tag: "Success"; readonly value: WorkflowRunDetail | null }
+        | { readonly _tag: "Failure"; readonly cause: unknown }
+      >((resolve) => {
+        const list = resolvers.get(args.input.turn) ?? [];
+        list.push(resolve);
+        resolvers.set(args.input.turn, list);
+      }),
+  );
+
+  function PendingShareHarness() {
+    const [scope, setScope] = useState("public");
+    const state = usePendingDiscussionShareResolution({
+      environmentId,
+      activeRunId: "run-share-race",
+      scope,
+      sources: [],
+      stepByName: new Map(),
+      members: discussion.participants,
+      discussionInput: discussion,
+      canFetchMissing: true,
+      ensureTurnLoaded,
+    });
+    return (
+      <div>
+        <button
+          type="button"
+          onClick={() => state.setSharesForScope("public", ["reply-2-0-0", "reply-3-0-0"])}
+        >
+          restore-two
+        </button>
+        <button type="button" onClick={() => setScope(scope === "public" ? "0" : "public")}>
+          toggle-scope
+        </button>
+        <button type="button" onClick={() => state.setSharesForScope("public", ["reply-4-0-0"])}>
+          add-turn4
+        </button>
+        <button
+          type="button"
+          onClick={() => state.setSharesForScope("public", ["reply-5-0-0", "reply-6-0-0"])}
+        >
+          add-interrupt-pair
+        </button>
+        <button type="button" onClick={() => state.setSharesForScope("public", ["reply-6-0-0"])}>
+          remove-turn5
+        </button>
+        <button type="button" onClick={() => state.setSharesForScope("public", [])}>
+          clear-public
+        </button>
+        <div data-testid="scope">{scope}</div>
+        <div data-testid="blocked">{String(state.hasUnresolvedShares)}</div>
+        <div data-testid="loading">{String(state.hasLoadingShares)}</div>
+        <div data-testid="summary">
+          {state.pendingShares
+            .map((item) => `${item.id}:${item.status}:${item.source?.text ?? ""}`)
+            .join("|")}
+        </div>
+      </div>
+    );
+  }
+
+  await using screen = await render(<PendingShareHarness />);
+
+  // 1. Out-of-order 2-source restore: Turn 2 resolves while Turn 3 is still in flight; Turn 3 must NOT be aborted.
+  await screen.getByRole("button", { name: "restore-two" }).click();
+  await expect.poll(() => resolvers.get(2)?.length ?? 0).toBe(1);
+  await expect.poll(() => resolvers.get(3)?.length ?? 0).toBe(1);
+  await expect.element(screen.getByTestId("blocked")).toHaveTextContent("true");
+
+  resolvers.get(2)!.shift()!({
+    _tag: "Success",
+    value: makePageDetail(2, "Turn 2 text"),
+  });
+  await expect
+    .element(screen.getByTestId("summary"))
+    .toHaveTextContent("reply-2-0-0:resolved:Turn 2 text|reply-3-0-0:loading:");
+
+  // 2. Scope switch mid-fetch + return: switch to "0", resolve Turn 3, switch back -> Turn 3 is resolved, never stuck loading.
+  await screen.getByRole("button", { name: "toggle-scope" }).click();
+  await expect.element(screen.getByTestId("scope")).toHaveTextContent("0");
+  resolvers.get(3)!.shift()!({
+    _tag: "Success",
+    value: makePageDetail(3, "Turn 3 text"),
+  });
+  await screen.getByRole("button", { name: "toggle-scope" }).click();
+  await expect
+    .element(screen.getByTestId("summary"))
+    .toHaveTextContent("reply-2-0-0:resolved:Turn 2 text|reply-3-0-0:resolved:Turn 3 text");
+  await expect.element(screen.getByTestId("blocked")).toHaveTextContent("false");
+
+  // 3. Failure -> Remove -> Re-add -> Recovery succeeds cleanly.
+  await screen.getByRole("button", { name: "add-turn4" }).click();
+  await expect.poll(() => resolvers.get(4)?.length ?? 0).toBe(1);
+  resolvers.get(4)!.shift()!({
+    _tag: "Failure",
+    cause: Cause.fail(new Error("offline")),
+  });
+  await expect.element(screen.getByTestId("summary")).toHaveTextContent("reply-4-0-0:failed:");
+  await expect.element(screen.getByTestId("blocked")).toHaveTextContent("true");
+
+  await screen.getByRole("button", { name: "clear-public" }).click();
+  await expect.element(screen.getByTestId("blocked")).toHaveTextContent("false");
+
+  await screen.getByRole("button", { name: "add-turn4" }).click();
+  await expect.poll(() => resolvers.get(4)?.length ?? 0).toBe(1);
+  resolvers.get(4)!.shift()!({
+    _tag: "Success",
+    value: makePageDetail(4, "Turn 4 recovered"),
+  });
+  await expect
+    .element(screen.getByTestId("summary"))
+    .toHaveTextContent("reply-4-0-0:resolved:Turn 4 recovered");
+  await expect.element(screen.getByTestId("blocked")).toHaveTextContent("false");
+
+  // 4. Pure interrupt failure (e.g. WebSocket disconnect) alongside sibling completing normally:
+  // Turn 5 must commit as "failed" (0 orphaned "loading" items), Turn 6 resolves, and remove + re-add recovers Turn 5.
+  await screen.getByRole("button", { name: "add-interrupt-pair" }).click();
+  await expect.poll(() => resolvers.get(5)?.length ?? 0).toBe(1);
+  await expect.poll(() => resolvers.get(6)?.length ?? 0).toBe(1);
+  await expect.element(screen.getByTestId("loading")).toHaveTextContent("true");
+
+  resolvers.get(5)!.shift()!({
+    _tag: "Failure",
+    cause: Cause.interrupt(),
+  });
+  resolvers.get(6)!.shift()!({
+    _tag: "Success",
+    value: makePageDetail(6, "Turn 6 ok"),
+  });
+  await expect
+    .element(screen.getByTestId("summary"))
+    .toHaveTextContent("reply-5-0-0:failed:|reply-6-0-0:resolved:Turn 6 ok");
+  await expect.element(screen.getByTestId("loading")).toHaveTextContent("false");
+  await expect.element(screen.getByTestId("blocked")).toHaveTextContent("true");
+
+  await screen.getByRole("button", { name: "remove-turn5" }).click();
+  await expect
+    .element(screen.getByTestId("summary"))
+    .toHaveTextContent("reply-6-0-0:resolved:Turn 6 ok");
+  await expect.element(screen.getByTestId("blocked")).toHaveTextContent("false");
+
+  await screen.getByRole("button", { name: "add-interrupt-pair" }).click();
+  await expect.poll(() => resolvers.get(5)?.length ?? 0).toBe(1);
+  resolvers.get(5)!.shift()!({
+    _tag: "Success",
+    value: makePageDetail(5, "Turn 5 recovered after interrupt"),
+  });
+  await expect
+    .element(screen.getByTestId("summary"))
+    .toHaveTextContent(
+      "reply-5-0-0:resolved:Turn 5 recovered after interrupt|reply-6-0-0:resolved:Turn 6 ok",
+    );
+  await expect.element(screen.getByTestId("loading")).toHaveTextContent("false");
+  await expect.element(screen.getByTestId("blocked")).toHaveTextContent("false");
+});
+
+it("handles DiscussionImplementDialog historical member memory error + Retry + opt-out + custom-model unblocking", async () => {
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: "Root question",
+    mode: "chat",
+    chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+  const dialogProviders: ReadonlyArray<ProviderInstanceEntry> = providers.map((entry) => {
+    const models: ReadonlyArray<ServerProviderModel> = (options.get(entry.instanceId) ?? []).map(
+      (model) => ({
+        slug: model.slug,
+        name: model.name,
+        isCustom: false,
+        capabilities: null,
+      }),
+    );
+    return {
+      ...entry,
+      models,
+      snapshot: {
+        ...entry.snapshot,
+        models,
+      },
+    };
+  });
+  const presentationAtom = Atom.make({
+    entry: {
+      id: environmentId,
+      enabled: true,
+      pinned: false,
+      target: {
+        _tag: "PrimaryConnectionTarget" as const,
+        environmentId,
+        label: "Local",
+        httpBaseUrl: "http://127.0.0.1:3773",
+        wsBaseUrl: "ws://127.0.0.1:3773",
+      },
+    },
+    routes: [],
+    connection: { phase: "connected" as const, error: null, traceId: null },
+    serverConfig: {
+      cwd: "/repo",
+      keybindingsConfigPath: "/repo/keybindings.json",
+      keybindings: [],
+      issues: [],
+      providers: dialogProviders.map((p) => p.snapshot),
+      availableEditors: [],
+      settings: DEFAULT_SERVER_SETTINGS,
+      environment: {
+        environmentId,
+        label: "Local",
+        platform: { os: "linux" as const, arch: "x64" },
+        serverVersion: "0.1.17",
+        capabilities: { discussionMemberFork: true },
+      },
+    },
+  } as never) as unknown as ReturnType<typeof environmentPresentations.presentationAtom>;
+  const startPointAtom = Atom.make(
+    AsyncResult.success({
+      source: "workspace_head" as const,
+      branch: "main",
+      commitOid: "a".repeat(40),
+    }),
+  );
+  const refsAtom = Atom.make(AsyncResult.success({ refs: [], nextCursor: null, totalCount: 0 }));
+  const memoryStateAtom = Atom.make<AsyncResult.AsyncResult<WorkflowRunDetail, unknown>>(
+    AsyncResult.fail(new Error("memory probe failed")),
+  );
+  const resolvedMemoryDetail: WorkflowRunDetail = {
+    run: {
+      runId: "run-hist-mem",
+      workflow: DISCUSSION_WORKFLOW,
+      version: 1,
+      title: "Historical memory",
+      status: "waiting",
+      detail: "message-21",
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      startedAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:21:00.000Z",
+      endedAt: null,
+    },
+    steps: [],
+    references: [],
+    questions: [],
+    discussion,
+    discussionHistory: {
+      totalTurns: 21,
+      loadedTurns: [20],
+      oldestLoadedTurn: 20,
+      hasMoreEarlier: true,
+      turnIndex: [],
+      memberLatestThreads: [],
+      memberMemoryThreads: [
+        {
+          member: 0,
+          scope: "public",
+          threadId: ThreadId.make("t-2-0"),
+          environmentId,
+          turn: 2,
+          pass: 0,
+          status: "completed",
+          completedPublic: true,
+        },
+      ],
+    },
+  };
+  const registry = AtomRegistry.make();
+  let memoryRefreshCount = 0;
+  const memoryAtom = Atom.readable((get) => get(memoryStateAtom)).pipe(
+    Atom.withLabel("test:discussion-member-memory"),
+  );
+  const refreshableMemoryAtom = Object.assign(
+    Object.create(Object.getPrototypeOf(memoryAtom)),
+    memoryAtom,
+    {
+      refresh: () => {
+        memoryRefreshCount += 1;
+        registry.set(memoryStateAtom, AsyncResult.success(resolvedMemoryDetail));
+      },
+    },
+  );
+
+  using _presSpy = vi
+    .spyOn(environmentPresentations, "presentationAtom")
+    .mockReturnValue(presentationAtom);
+  using _spSpy = vi
+    .spyOn(serverEnvironment, "discussionImplementationStartPoint")
+    .mockReturnValue(startPointAtom as never);
+  using _refsSpy = vi.spyOn(vcsEnvironment, "listRefs").mockReturnValue(refsAtom as never);
+  using _memSpy = vi
+    .spyOn(serverEnvironment, "discussionMemberMemory")
+    .mockReturnValue(refreshableMemoryAtom as never);
+
+  await using _screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={"a".repeat(40)}
+            runId="run-hist-mem"
+            discussionInput={discussion}
+            discussionTitle="Historical memory"
+            request={{ turn: 12, preferredMember: 0 }}
+            steps={[]}
+            discussionHistory={{
+              hasMoreEarlier: true,
+              totalTurns: 21,
+              memberLatestThreads: [
+                {
+                  member: 0,
+                  scope: "public",
+                  threadId: ThreadId.make("t-18-0"),
+                  environmentId,
+                  turn: 18,
+                  pass: 0,
+                  status: "completed",
+                  completedPublic: true,
+                },
+              ],
+            }}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>
+    </RegistryContext.Provider>,
+    { router: `/${environmentId}/host-thread?discussion=run-hist-mem` },
+  );
+
+  // 1. Error state: shows error + Retry and blocks new member implementation while inherit-memory is still desired.
+  await expect
+    .element(page.getByText("Could not verify discussion memory for this round."))
+    .toBeVisible();
+  const submitBtn = page.getByRole("button", { name: "Start implementation" });
+  await expect.element(submitBtn).toBeDisabled();
+
+  // 2. Explicit user opt-out unchecks memory and unblocks submission cleanly.
+  const memoryLabel = page.getByText("Inherit Antigravity's discussion memory");
+  await memoryLabel.click();
+  await expect.element(submitBtn).toBeEnabled();
+
+  // 3. Re-enabling memory restores error + Retry; clicking Retry recovers eligibility and enables submit.
+  await memoryLabel.click();
+  await expect.element(submitBtn).toBeDisabled();
+  await page.getByRole("button", { name: "Retry" }).click();
+  expect(memoryRefreshCount).toBe(1);
+  await expect.element(submitBtn).toBeEnabled();
+  await expect
+    .element(page.getByText("Could not verify discussion memory for this round."))
+    .not.toBeInTheDocument();
+});
+
+it("reconciles cached v1 summary to v2 (and strips deleted summary) before opening DiscussionImplementDialog when turnIndex advances", async () => {
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: "Root question",
+    mode: "chat",
+    chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+  const dialogProviders: ReadonlyArray<ProviderInstanceEntry> = providers.map((entry) => {
+    const models: ReadonlyArray<ServerProviderModel> = (options.get(entry.instanceId) ?? []).map(
+      (model) => ({
+        slug: model.slug,
+        name: model.name,
+        isCustom: false,
+        capabilities: null,
+      }),
+    );
+    return {
+      ...entry,
+      models,
+      snapshot: {
+        ...entry.snapshot,
+        models,
+      },
+    };
+  });
+  const presentationAtom = Atom.make({
+    entry: {
+      id: environmentId,
+      enabled: true,
+      pinned: false,
+      target: {
+        _tag: "PrimaryConnectionTarget" as const,
+        environmentId,
+        label: "Local",
+        httpBaseUrl: "http://127.0.0.1:3773",
+        wsBaseUrl: "ws://127.0.0.1:3773",
+      },
+    },
+    routes: [],
+    connection: { phase: "connected" as const, error: null, traceId: null },
+    serverConfig: {
+      cwd: "/repo",
+      keybindingsConfigPath: "/repo/keybindings.json",
+      keybindings: [],
+      issues: [],
+      providers: dialogProviders.map((p) => p.snapshot),
+      availableEditors: [],
+      settings: DEFAULT_SERVER_SETTINGS,
+      environment: {
+        environmentId,
+        label: "Local",
+        platform: { os: "linux" as const, arch: "x64" },
+        serverVersion: "0.1.17",
+        capabilities: { discussionMemberFork: true },
+      },
+    },
+  } as never) as unknown as ReturnType<typeof environmentPresentations.presentationAtom>;
+  const startPointAtom = Atom.make(
+    AsyncResult.success({
+      source: "workspace_head" as const,
+      branch: "main",
+      commitOid: "a".repeat(40),
+    }),
+  );
+  const refsAtom = Atom.make(AsyncResult.success({ refs: [], nextCursor: null, totalCount: 0 }));
+
+  const baseRun: WorkflowRunDetail["run"] = {
+    runId: "run-impl-reconcile",
+    workflow: DISCUSSION_WORKFLOW,
+    version: 1,
+    title: "Implement reconcile",
+    status: "waiting",
+    detail: "message-20",
+    result: null,
+    pauses: 0,
+    retired: false,
+    resumesAt: null,
+    parentRunId: null,
+    parentStep: null,
+    startedAt: "2026-06-01T10:00:00.000Z",
+    updatedAt: "2026-06-01T10:20:00.000Z",
+    endedAt: null,
+  };
+  const v1SummaryStep = {
+    ...completedStep("summary-0", "sum-0", {
+      member: 1,
+      model: "gpt-5.4",
+      headline: "Stale v1 summary",
+      conclusions: [],
+      disagreements: [],
+      decisions: [],
+      markdown: "Stale v1 summary prose",
+    }),
+    endedAt: "2026-06-01T10:00:20.000Z",
+  };
+  const v2SummaryStep = {
+    ...completedStep("summary-0", "sum-0", {
+      member: 1,
+      model: "gpt-5.4",
+      headline: "Fresh v2 summary",
+      conclusions: [],
+      disagreements: [],
+      decisions: [],
+      markdown: "Fresh v2 reconciled summary prose",
+    }),
+    endedAt: "2026-06-01T10:00:40.000Z",
+  };
+  const baseSteps: ReadonlyArray<WorkflowStep> = [
+    completedStep("reply-0-0-0", "t-0-0", "Round 0 reply"),
+    v1SummaryStep,
+  ];
+  const turn19Entry = {
+    turn: 19,
+    visibility: "public" as const,
+    scope: "public",
+    automatic: false,
+    questionPreview: "Latest round",
+    startedAt: "2026-06-01T10:19:00.000Z",
+    endedAt: "2026-06-01T10:19:30.000Z",
+    replyCount: 1,
+    hasSummary: false,
+    isRunning: false,
+  };
+  const cachedV1WithV2Index: WorkflowRunDetail = {
+    run: baseRun,
+    steps: baseSteps,
+    references: [],
+    questions: [],
+    discussion,
+    discussionHistory: {
+      totalTurns: 20,
+      loadedTurns: [0, 19],
+      oldestLoadedTurn: 0,
+      hasMoreEarlier: true,
+      turnIndex: [
+        {
+          turn: 0,
+          visibility: "public",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Root question",
+          startedAt: "2026-06-01T10:00:00.000Z",
+          endedAt: "2026-06-01T10:00:30.000Z",
+          replyCount: 1,
+          hasSummary: true,
+          summaryStatus: "completed",
+          summaryUpdatedAt: "2026-06-01T10:00:40.000Z",
+          isRunning: false,
+        },
+        turn19Entry,
+      ],
+      memberLatestThreads: [],
+    },
+  };
+  const cachedV1WithDeletedIndex: WorkflowRunDetail = {
+    ...cachedV1WithV2Index,
+    discussionHistory: {
+      ...cachedV1WithV2Index.discussionHistory!,
+      turnIndex: [
+        {
+          turn: 0,
+          visibility: "public",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Root question",
+          startedAt: "2026-06-01T10:00:00.000Z",
+          endedAt: "2026-06-01T10:00:30.000Z",
+          replyCount: 1,
+          hasSummary: false,
+          isRunning: false,
+        },
+        turn19Entry,
+      ],
+    },
+  };
+  const reconciledV2Detail: WorkflowRunDetail = {
+    ...cachedV1WithV2Index,
+    steps: [completedStep("reply-0-0-0", "t-0-0", "Round 0 reply"), v2SummaryStep],
+  };
+  const deletedReconciledDetail: WorkflowRunDetail = {
+    ...cachedV1WithDeletedIndex,
+    steps: [completedStep("reply-0-0-0", "t-0-0", "Round 0 reply")],
+  };
+
+  vi.spyOn(environmentPresentations, "presentationAtom").mockImplementation(() => presentationAtom);
+  vi.spyOn(serverEnvironment, "discussionImplementationStartPoint").mockImplementation(
+    () => startPointAtom as never,
+  );
+  vi.spyOn(vcsEnvironment, "listRefs").mockImplementation(() => refsAtom as never);
+  vi.spyOn(serverEnvironment, "discussionMemberMemory").mockImplementation(
+    () => Atom.make(AsyncResult.success(reconciledV2Detail)) as never,
+  );
+
+  type EnsureResult =
+    | { readonly _tag: "Success"; readonly value: WorkflowRunDetail | null }
+    | { readonly _tag: "Failure"; readonly cause: unknown };
+  const pendingResolvers: Array<(result: EnsureResult) => void> = [];
+  const ensureCalls: Array<{ runId: string; turn: number; forceReload?: boolean | undefined }> = [];
+  const ensureTurnLoaded = (args: {
+    readonly environmentId: EnvironmentId;
+    readonly input: {
+      readonly runId: string;
+      readonly turn: number;
+      readonly forceReload?: boolean | undefined;
+    };
+  }) =>
+    new Promise<EnsureResult>((resolve) => {
+      ensureCalls.push(args.input);
+      pendingResolvers.push(resolve);
+    });
+
+  const registry = AtomRegistry.make();
+
+  function ImplementReconcileHarness({ detail }: { readonly detail: WorkflowRunDetail }) {
+    const [request, setRequest] = useState<{
+      readonly turn: number;
+      readonly summaryMarkdown: string | null;
+    } | null>(null);
+    const [failedCount, setFailedCount] = useState(0);
+    const allTimeline = discussionTimeline(discussion, detail.steps, detail.discussionHistory);
+    return (
+      <RegistryContext.Provider value={registry}>
+        <ToastProvider timeout={0}>
+          <SharedTooltipProvider>
+            <SidebarProvider defaultOpen>
+              <div data-testid="implement-failed-count">{failedCount}</div>
+              <div className="flex h-[520px] w-full flex-col overflow-hidden">
+                <DiscussionMessages
+                  environmentId={environmentId}
+                  data={detail}
+                  jumpToEnd={{ current: null }}
+                  timeline={allTimeline}
+                  viewTimeline={allTimeline}
+                  allTimeline={allTimeline}
+                  audience={null}
+                  onViewAudience={vi.fn()}
+                  sources={[]}
+                  onShare={vi.fn()}
+                  selectedQuotes={[]}
+                  labels={labels}
+                  providers={providers}
+                  options={options}
+                  onQuote={vi.fn()}
+                  onReply={vi.fn()}
+                  disabled={false}
+                  findOpen={false}
+                  findQuery=""
+                  activeFindMatch={null}
+                  findNavigationId={0}
+                  showScrollToBottom={false}
+                  onShowScrollToBottomChange={vi.fn()}
+                  canUpdate
+                  canImplement
+                  onImplementTurn={(turn, knownSummaryMarkdown) => {
+                    void resolveDiscussionImplementSummary({
+                      environmentId,
+                      runId: detail.run.runId,
+                      data: detail,
+                      targetTurn: turn,
+                      knownSummaryMarkdown,
+                      formatSummaryMarkdown: (summary) =>
+                        summary ? (summary.markdown ?? summary.headline) : null,
+                      ensureTurnLoaded,
+                    }).then((resolved) => {
+                      if (!resolved.ok) {
+                        setFailedCount((count) => count + 1);
+                        return;
+                      }
+                      setRequest({ turn, summaryMarkdown: resolved.summaryMarkdown });
+                    });
+                  }}
+                />
+              </div>
+              {request ? (
+                <DiscussionImplementDialog
+                  environmentId={environmentId}
+                  projectId={ProjectId.make("project-1")}
+                  gitCwd="/repo"
+                  baseRef={"a".repeat(40)}
+                  runId={detail.run.runId}
+                  discussionInput={discussion}
+                  discussionTitle={detail.run.title}
+                  request={request}
+                  steps={detail.steps}
+                  discussionHistory={detail.discussionHistory}
+                  threadsById={new Map()}
+                  members={discussion.participants}
+                  activeMemberIndices={[0, 1]}
+                  selections={[
+                    { instanceId: agyInstanceId, model: "gemini-4-neon" },
+                    { instanceId: codexInstanceId, model: "gpt-5.4" },
+                  ]}
+                  providers={dialogProviders}
+                  visibleProviders={dialogProviders}
+                  options={options}
+                  pickerOptions={options}
+                  onClose={() => setRequest(null)}
+                />
+              ) : null}
+            </SidebarProvider>
+          </SharedTooltipProvider>
+        </ToastProvider>
+      </RegistryContext.Provider>
+    );
+  }
+
+  await using screen = await render(<ImplementReconcileHarness detail={cachedV1WithV2Index} />, {
+    router: `/${environmentId}/host-thread?discussion=run-impl-reconcile`,
+  });
+
+  // 1. Click real Implement button on Turn 0's cached v1 summary card while turnIndex has advanced to v2:
+  // dialog must wait for deferred ensureTurnLoaded (never open prematurely with v1), then display v2 prose.
+  await screen.getByRole("button", { name: "Implement…" }).click();
+  await expect.poll(() => ensureCalls.length).toBe(1);
+  expect(ensureCalls[0]).toEqual({ runId: baseRun.runId, turn: 0 });
+  await expect
+    .element(page.getByRole("button", { name: "Start implementation" }))
+    .not.toBeInTheDocument();
+
+  pendingResolvers.shift()!({ _tag: "Success", value: reconciledV2Detail });
+  await expect.element(page.getByRole("button", { name: "Start implementation" })).toBeVisible();
+  const briefBoxV2 = page.getByRole("textbox").element() as HTMLTextAreaElement;
+  expect(briefBoxV2.value).toContain("Fresh v2 reconciled summary prose");
+  expect(briefBoxV2.value).not.toContain("Stale v1 summary prose");
+
+  // Close dialog before testing deleted-summary reconciliation.
+  await page.getByRole("button", { name: "Cancel" }).click({ force: true });
+  await expect
+    .element(page.getByRole("button", { name: "Start implementation" }))
+    .not.toBeInTheDocument();
+
+  // 2. Real server deletion metadata (hasSummary: false, summaryStatus: undefined) while cached step still holds v1:
+  // clicking Implement reconciles, clears stale v1, and opens cleanly without v1 prose.
+  await screen.rerender(<ImplementReconcileHarness detail={cachedV1WithDeletedIndex} />);
+  await screen.getByRole("button", { name: "Implement…" }).click();
+  await expect.poll(() => ensureCalls.length).toBe(2);
+  expect(ensureCalls[1]).toEqual({ runId: baseRun.runId, turn: 0 });
+
+  pendingResolvers.shift()!({ _tag: "Success", value: deletedReconciledDetail });
+  await expect.element(page.getByRole("button", { name: "Start implementation" })).toBeVisible();
+  const briefBoxDeleted = page.getByRole("textbox").element() as HTMLTextAreaElement;
+  expect(briefBoxDeleted.value).toContain("Implement the agreed approach from the discussion.");
+  expect(briefBoxDeleted.value).not.toContain("Stale v1 summary prose");
+
+  // 3. Failure from ensureTurnLoaded keeps dialog closed (never falls back to stale v1).
+  await page.getByRole("button", { name: "Cancel" }).click({ force: true });
+  await expect
+    .element(page.getByRole("button", { name: "Start implementation" }))
+    .not.toBeInTheDocument();
+
+  await screen.rerender(<ImplementReconcileHarness detail={cachedV1WithV2Index} />);
+  await screen.getByRole("button", { name: "Implement…" }).click();
+  await expect.poll(() => ensureCalls.length).toBe(3);
+  pendingResolvers.shift()!({
+    _tag: "Failure",
+    cause: Cause.fail(new Error("summary out of date")),
+  });
+  await expect.element(screen.getByTestId("implement-failed-count")).toHaveTextContent("1");
+  await expect
+    .element(page.getByRole("button", { name: "Start implementation" }))
+    .not.toBeInTheDocument();
 });

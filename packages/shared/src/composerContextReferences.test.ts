@@ -393,6 +393,28 @@ describe("provider projection", () => {
     const crlf = `\`\`\`md\r\n${link}\r\n${link}\r\n\`\`\``;
     expect(projectComposerContextForProvider({ text: crlf, records: [] })).toBe(crlf);
   });
+
+  it("keeps unbound inline-code examples literal while projecting bound chips and single-line JSON links in one pass", () => {
+    const unbound = "[example](t3-context://v1/file/demo)";
+    const bound = "[shot.png](t3-context://v1/image/ctx_i)";
+    const mixed = `\`\`\`md\n${unbound}\n\`\`\`\n\`${unbound}\` \`${bound}\` ${unbound}`;
+    const projected = projectComposerContextForProvider({ text: mixed, records: [image] });
+    expect(projected).toContain(`\`\`\`md\n${unbound}\n\`\`\``);
+    expect(projected).toContain(`\`${unbound}\``);
+    expect(projected).toContain("`[Image: shot.png; ref=ctx_i]`");
+    expect(projected).toContain("[File: example; ref=demo]");
+
+    const singleLineJson = JSON.stringify([
+      { text: "```ts\\nconst x = 1;\\n```" },
+      { text: `See ${bound} and \`\`\`md` },
+    ]);
+    const jsonProjected = projectComposerContextForProvider({
+      text: singleLineJson,
+      records: [image],
+    });
+    expect(jsonProjected).toContain("[Image: shot.png; ref=ctx_i]");
+    expect(jsonProjected).toContain('<context kind="image" id="ctx_i">');
+  });
 });
 
 describe("threadContextsOutsideEnvironment", () => {

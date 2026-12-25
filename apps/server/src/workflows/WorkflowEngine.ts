@@ -49,6 +49,11 @@ import {
   DiscussionAutopilotRecord,
   type DiscussionAutopilotResumePreflightResult,
   type DiscussionAutopilotResumeUnrecoverableReason,
+  type DiscussionHistoryMeta,
+  type DiscussionHistoryWindow,
+  type DiscussionMemberLatestThread,
+  type DiscussionTurnIndexEntry,
+  type DiscussionVisibility,
   discussionAudienceOf,
   discussionAutopilotStep,
   DiscussionImplementationLink,
@@ -103,8 +108,10 @@ import {
   RunId,
   RuntimeMode,
   ThreadId,
+  TurnId,
   type WorkflowRunProgress,
   type WorkflowRunsUpdate,
+  type WorkflowStepStatus,
   workflowQuestionKey,
 } from "@t3tools/contracts";
 
@@ -210,6 +217,7 @@ import {
 } from "../scheduledTasks/Schedule.ts";
 import { currentScheduleId } from "./triggers.ts";
 import { constantTimeEquals } from "../scheduledTasks/webhookVerification.ts";
+import { graphemePrefix } from "../utils/graphemePrefix.ts";
 import {
   answerStamped,
   END_STEP,
@@ -726,6 +734,981 @@ const discussionRoster = (input: DiscussionInput, steps: ReadonlyArray<WorkflowS
         result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
       })),
   );
+
+const DEFAULT_DISCUSSION_TAIL_TURNS = 12;
+const DEFAULT_DISCUSSION_PAGE_TURNS = 16;
+const DISCUSSION_QUESTION_PREVIEW_MAX_CHARS = 180;
+const DISCUSSION_IMPL_RECONCILE_CONCURRENCY = 8;
+
+const isDiscussionVisibility = (value: unknown): value is DiscussionVisibility =>
+  value === "single" || value === "independent" || value === "public" || value === "group";
+
+const parseTrimmedString = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
+const parseTrimmedThreadId = (value: unknown): ThreadId | undefined => {
+  const trimmed = parseTrimmedString(value);
+  return trimmed === undefined ? undefined : ThreadId.make(trimmed);
+};
+
+const parseNumberArrayJson = (raw: string | null): ReadonlyArray<number> | undefined => {
+  if (raw === null) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return undefined;
+    const result: Array<number> = [];
+    for (const item of parsed) {
+      if (typeof item === "number" && Number.isSafeInteger(item) && item >= 0) {
+        result.push(item);
+      }
+    }
+    return result;
+  } catch {
+    return undefined;
+  }
+};
+
+const parseStringArrayJson = (raw: string | null): ReadonlyArray<string> => {
+  if (raw === null) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const result: Array<string> = [];
+    for (const item of parsed) {
+      if (typeof item === "string" && item.trim().length > 0) {
+        result.push(item.trim());
+      }
+    }
+    return result;
+  } catch {
+    return [];
+  }
+};
+
+const formatDiscussionQuestionPreview = (raw: string): string => {
+  const plain = raw.includes("](t3-context:")
+    ? raw.replace(/\[([^\]]+)\]\(t3-context:[^)]+\)/g, "$1")
+    : raw;
+  const firstLine = plain.split(/\r?\n/).find((line) => line.trim().length > 0) ?? "";
+  const normalized = firstLine.replace(/\s+/g, " ").trim();
+  if (normalized.length <= DISCUSSION_QUESTION_PREVIEW_MAX_CHARS) return normalized;
+  const prefix = graphemePrefix(normalized, DISCUSSION_QUESTION_PREVIEW_MAX_CHARS - 1).trimEnd();
+  return `${prefix}…`;
+};
+
+const resolveDiscussionViewScope = (input: {
+  readonly visibility: DiscussionVisibility;
+  readonly audience: ReadonlyArray<number> | undefined;
+  readonly recipients: ReadonlyArray<number>;
+  readonly removedMembers: ReadonlyArray<number> | undefined;
+  readonly memberCount: number;
+}): {
+  readonly audience: ReadonlyArray<number> | null;
+  readonly scope: string;
+  readonly isStrictPublic: boolean;
+} => {
+  const explicitAudience =
+    input.audience ?? (input.visibility === "single" ? input.recipients : undefined);
+  const resolvedAudience = explicitAudience
+    ? [...explicitAudience].sort((left, right) => left - right)
+    : (() => {
+        const removed = new Set(input.removedMembers);
+        return Array.from({ length: input.memberCount }, (_, index) => index).filter(
+          (index) => !removed.has(index),
+        );
+      })();
+  const baseScopeIsPublic =
+    input.visibility === "public" ||
+    (input.visibility === "independent" && input.audience === undefined) ||
+    (resolvedAudience.length === input.memberCount &&
+      input.visibility !== "single" &&
+      !(input.removedMembers && input.removedMembers.length > 0));
+  const viewAudience =
+    input.visibility === "group" ? resolvedAudience : baseScopeIsPublic ? null : resolvedAudience;
+  return {
+    audience: viewAudience,
+    scope: viewAudience === null ? "public" : viewAudience.join(","),
+    isStrictPublic: input.visibility === "public" && baseScopeIsPublic,
+  };
+};
+
+const stageReviewStatusPriority = (status: string): number => {
+  if (status === "armed" || status === "reviewing") return 2;
+  if (status === "awaiting_confirmation") return 1;
+  return 0;
+};
+
+const isActiveStageReviewStatus = (status: string): boolean =>
+  status === "armed" || status === "reviewing" || status === "awaiting_confirmation";
+
+const stepRowToDiscussionMetadata = (
+  step: WorkflowStore.StepRow,
+): WorkflowStore.DiscussionStepMetadataRow => {
+  let parsed: unknown = null;
+  if (step.status === "completed" && step.result_json !== null) {
+    try {
+      parsed = WorkflowStore.jsonValue(step.result_json);
+    } catch {
+      parsed = null;
+    }
+  }
+  const obj =
+    parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  const isMessage = step.name.startsWith("message-") && obj !== null;
+  const isReply = step.name.startsWith("reply-") && step.status === "completed";
+  const isSummary = step.name.startsWith("summary-") && obj !== null;
+  const isAutopilot = step.name.startsWith("autopilot-") && obj !== null;
+  const isReview = step.name.startsWith("review-") && obj !== null;
+  const isStageReview = step.name.startsWith("stage-review-") && obj !== null;
+  const reviewTarget =
+    isMessage &&
+    obj.reviewTarget !== null &&
+    typeof obj.reviewTarget === "object" &&
+    !Array.isArray(obj.reviewTarget)
+      ? (obj.reviewTarget as Record<string, unknown>)
+      : null;
+
+  return {
+    name: step.name,
+    kind: step.kind,
+    status: step.status,
+    thread_id: step.thread_id,
+    turn_id: step.turn_id,
+    environment_id: step.environment_id,
+    started_at: step.started_at,
+    ended_at: step.ended_at,
+    has_valid_reply: isReply && isDiscussionValidReplyText(parsed) ? 1 : 0,
+    has_valid_summary: isSummary && obj.model !== undefined && obj.headline !== undefined ? 1 : 0,
+    has_valid_autopilot: isAutopilot && obj.autopilotId !== undefined ? 1 : 0,
+    visibility: isMessage && typeof obj.visibility === "string" ? obj.visibility : null,
+    audience_json: isMessage && Array.isArray(obj.audience) ? JSON.stringify(obj.audience) : null,
+    recipients_json:
+      isMessage && Array.isArray(obj.recipients) ? JSON.stringify(obj.recipients) : null,
+    removed_members_json:
+      isMessage && Array.isArray(obj.removedMembers) ? JSON.stringify(obj.removedMembers) : null,
+    members_count: isMessage && Array.isArray(obj.members) ? obj.members.length : null,
+    models_count: isMessage && Array.isArray(obj.models) ? obj.models.length : null,
+    automatic: isMessage && typeof obj.automatic === "boolean" ? (obj.automatic ? 1 : 0) : null,
+    share_only: isMessage && typeof obj.shareOnly === "boolean" ? (obj.shareOnly ? 1 : 0) : null,
+    question_prefix:
+      isMessage && typeof obj.question === "string" ? obj.question.slice(0, 512) : null,
+    shares_json: isMessage && Array.isArray(obj.shares) ? JSON.stringify(obj.shares) : null,
+    quotes_json: isMessage && Array.isArray(obj.quotes) ? JSON.stringify(obj.quotes) : null,
+    review_thread_id:
+      isMessage && typeof reviewTarget?.threadId === "string"
+        ? reviewTarget.threadId
+        : isReview && typeof obj.threadId === "string"
+          ? obj.threadId
+          : null,
+    stage_review_id:
+      isMessage && typeof reviewTarget?.stageReviewId === "string"
+        ? reviewTarget.stageReviewId
+        : isStageReview && typeof obj.reviewId === "string"
+          ? obj.reviewId
+          : null,
+    stage_review_stage:
+      isMessage && typeof reviewTarget?.stage === "string"
+        ? reviewTarget.stage
+        : isStageReview && typeof obj.stage === "string"
+          ? obj.stage
+          : null,
+    stage_review_status: isStageReview && typeof obj.status === "string" ? obj.status : null,
+    stage_review_thread_id: isStageReview && typeof obj.threadId === "string" ? obj.threadId : null,
+    stage_review_turn: isStageReview && typeof obj.reviewTurn === "number" ? obj.reviewTurn : null,
+  };
+};
+
+interface ResolvedStageReviewMeta {
+  firstSeq: number;
+  latestSeq: number;
+  stepName: string;
+  readonly reviewId: string;
+  threadId: string;
+  status: string;
+  reviewTurn: number | null;
+  stage: string | null;
+}
+
+const planBoundedDiscussionFetch = (input: {
+  readonly row: WorkflowStore.RunRow;
+  readonly discussion: DiscussionInput & {
+    readonly chat: NonNullable<DiscussionInput["chat"]>;
+  };
+  readonly metadataRows: ReadonlyArray<WorkflowStore.DiscussionStepMetadataRow>;
+  readonly window: DiscussionHistoryWindow;
+}): {
+  readonly totalTurns: number;
+  readonly discussionHistory: DiscussionHistoryMeta;
+  readonly neededStepNames: ReadonlyArray<string>;
+} => {
+  const { row, discussion, metadataRows, window } = input;
+  const metadataNameSet = new Set<string>();
+  const messageMetaByTurn = new Map<number, WorkflowStore.DiscussionStepMetadataRow>();
+  const hasMessageStepByTurn = new Set<number>();
+  const replyCountByTurn = new Map<number, number>();
+  const hasValidCompletedReplyByTurn = new Set<number>();
+  const hasRunningReplyByTurn = new Set<number>();
+  const validCompletedReplyMembersByTurn = new Map<number, Set<number>>();
+  const startedPass0MembersByTurn = new Map<number, Set<number>>();
+  const summaryMetaByTurn = new Map<
+    number,
+    {
+      readonly status: WorkflowStepStatus;
+      readonly hasSummary: boolean;
+      readonly updatedAt: string;
+    }
+  >();
+  const reviewThreadIdByTurn = new Map<number, ThreadId>();
+  const stageReviewById = new Map<string, ResolvedStageReviewMeta>();
+  const nonCompletedStageReviewNames: Array<string> = [];
+  let latestCompletedAutopilot: { seq: number; name: string } | null = null;
+  const nonCompletedAutopilotNames: Array<string> = [];
+  const replyRowsForThreads: Array<{
+    readonly turn: number;
+    readonly pass: number;
+    readonly member: number;
+    readonly threadId: ThreadId | null;
+    readonly turnId: TurnId | undefined;
+    readonly environmentId: EnvironmentId | null;
+    readonly status: WorkflowStepStatus;
+  }> = [];
+
+  let totalTurns = 1;
+
+  for (const meta of metadataRows) {
+    metadataNameSet.add(meta.name);
+    if (meta.name.startsWith("message-")) {
+      const match = /^message-(\d+)$/.exec(meta.name);
+      if (!match) continue;
+      const turn = Number(match[1]);
+      if (!Number.isSafeInteger(turn)) continue;
+      hasMessageStepByTurn.add(turn);
+      if (
+        meta.kind === "wait" &&
+        meta.status === "completed" &&
+        turn >= 1 &&
+        isDiscussionVisibility(meta.visibility)
+      ) {
+        messageMetaByTurn.set(turn, meta);
+        totalTurns = Math.max(totalTurns, turn + 1);
+      }
+      continue;
+    }
+    if (meta.name.startsWith("reply-")) {
+      const match = /^reply-(\d+)-(\d+)-(\d+)$/.exec(meta.name);
+      if (!match) continue;
+      const turn = Number(match[1]);
+      const pass = Number(match[2]);
+      const member = Number(match[3]);
+      if (
+        !Number.isSafeInteger(turn) ||
+        !Number.isSafeInteger(pass) ||
+        !Number.isSafeInteger(member)
+      ) {
+        continue;
+      }
+      if (pass === 0) {
+        let started = startedPass0MembersByTurn.get(turn);
+        if (started === undefined) {
+          started = new Set<number>();
+          startedPass0MembersByTurn.set(turn, started);
+        }
+        started.add(member);
+      }
+      if (meta.status === "running") {
+        hasRunningReplyByTurn.add(turn);
+        replyCountByTurn.set(turn, (replyCountByTurn.get(turn) ?? 0) + 1);
+      } else if (meta.status === "completed" && Number(meta.has_valid_reply) === 1) {
+        hasValidCompletedReplyByTurn.add(turn);
+        replyCountByTurn.set(turn, (replyCountByTurn.get(turn) ?? 0) + 1);
+        let validMembers = validCompletedReplyMembersByTurn.get(turn);
+        if (validMembers === undefined) {
+          validMembers = new Set<number>();
+          validCompletedReplyMembersByTurn.set(turn, validMembers);
+        }
+        validMembers.add(member);
+      }
+      const threadId = parseTrimmedThreadId(meta.thread_id) ?? null;
+      const rawTurnId = parseTrimmedString(meta.turn_id);
+      const rawEnvId = parseTrimmedString(meta.environment_id);
+      replyRowsForThreads.push({
+        turn,
+        pass,
+        member,
+        threadId,
+        turnId: rawTurnId === undefined ? undefined : TurnId.make(rawTurnId),
+        environmentId: rawEnvId === undefined ? null : EnvironmentId.make(rawEnvId),
+        status: meta.status,
+      });
+      continue;
+    }
+    if (meta.name.startsWith("summary-")) {
+      const match = /^summary-(\d+)$/.exec(meta.name);
+      if (!match) continue;
+      const turn = Number(match[1]);
+      if (!Number.isSafeInteger(turn)) continue;
+      summaryMetaByTurn.set(turn, {
+        status: meta.status,
+        hasSummary: meta.status === "completed" && Number(meta.has_valid_summary) === 1,
+        updatedAt: meta.ended_at ?? meta.started_at,
+      });
+      continue;
+    }
+    if (meta.name.startsWith("review-")) {
+      const match = /^review-(\d+)$/.exec(meta.name);
+      if (!match || meta.status !== "completed") continue;
+      const turn = Number(match[1]);
+      const reviewThreadId = parseTrimmedThreadId(meta.review_thread_id);
+      if (Number.isSafeInteger(turn) && reviewThreadId !== undefined) {
+        reviewThreadIdByTurn.set(turn, reviewThreadId);
+      }
+      continue;
+    }
+    if (meta.name.startsWith("stage-review-")) {
+      const match = /^stage-review-(\d+)$/.exec(meta.name);
+      if (!match) continue;
+      if (meta.status !== "completed") {
+        nonCompletedStageReviewNames.push(meta.name);
+        continue;
+      }
+      const seq = Number(match[1]);
+      const reviewId = parseTrimmedString(meta.stage_review_id);
+      const reviewStatus = parseTrimmedString(meta.stage_review_status);
+      const threadId = parseTrimmedString(meta.stage_review_thread_id);
+      if (
+        !Number.isSafeInteger(seq) ||
+        reviewId === undefined ||
+        reviewStatus === undefined ||
+        threadId === undefined
+      ) {
+        continue;
+      }
+      const reviewTurn =
+        meta.stage_review_turn !== null && Number.isSafeInteger(Number(meta.stage_review_turn))
+          ? Number(meta.stage_review_turn)
+          : null;
+      const stage = parseTrimmedString(meta.stage_review_stage) ?? null;
+      const existing = stageReviewById.get(reviewId);
+      if (existing === undefined) {
+        stageReviewById.set(reviewId, {
+          firstSeq: seq,
+          latestSeq: seq,
+          stepName: meta.name,
+          reviewId,
+          threadId,
+          status: reviewStatus,
+          reviewTurn,
+          stage,
+        });
+      } else {
+        if (seq < existing.firstSeq) existing.firstSeq = seq;
+        if (seq >= existing.latestSeq) {
+          existing.latestSeq = seq;
+          existing.stepName = meta.name;
+          existing.threadId = threadId;
+          existing.status = reviewStatus;
+          existing.reviewTurn = reviewTurn;
+          existing.stage = stage;
+        }
+      }
+      continue;
+    }
+    if (meta.name.startsWith("autopilot-")) {
+      const match = /^autopilot-(\d+)$/.exec(meta.name);
+      if (!match) continue;
+      if (meta.status !== "completed") {
+        nonCompletedAutopilotNames.push(meta.name);
+        continue;
+      }
+      const seq = Number(match[1]);
+      if (
+        Number.isSafeInteger(seq) &&
+        Number(meta.has_valid_autopilot) === 1 &&
+        (latestCompletedAutopilot === null || seq >= latestCompletedAutopilot.seq)
+      ) {
+        latestCompletedAutopilot = { seq, name: meta.name };
+      }
+    }
+  }
+
+  const resolvedStageReviews = [...stageReviewById.values()].sort(
+    (left, right) => left.firstSeq - right.firstSeq,
+  );
+  const stageReviewsByTurn = new Map<number, Array<ResolvedStageReviewMeta>>();
+  const latestStageReviewByThread = new Map<string, ResolvedStageReviewMeta>();
+  const newestStageReviewByThread = new Map<string, ResolvedStageReviewMeta>();
+  let activeStageReview: ResolvedStageReviewMeta | null = null;
+  for (const review of resolvedStageReviews) {
+    if (isActiveStageReviewStatus(review.status)) {
+      if (
+        activeStageReview === null ||
+        stageReviewStatusPriority(review.status) >=
+          stageReviewStatusPriority(activeStageReview.status)
+      ) {
+        activeStageReview = review;
+      }
+    }
+    if (review.reviewTurn !== null) {
+      const list = stageReviewsByTurn.get(review.reviewTurn);
+      if (list) list.push(review);
+      else stageReviewsByTurn.set(review.reviewTurn, [review]);
+    }
+    const existingForThread = latestStageReviewByThread.get(review.threadId);
+    if (
+      existingForThread === undefined ||
+      stageReviewStatusPriority(review.status) >=
+        stageReviewStatusPriority(existingForThread.status)
+    ) {
+      latestStageReviewByThread.set(review.threadId, review);
+    }
+    newestStageReviewByThread.set(review.threadId, review);
+  }
+
+  const runEnded = row.ended_at !== null;
+  const turnIndex: Array<DiscussionTurnIndexEntry> = [];
+  const turnScopeByTurn = new Map<
+    number,
+    { readonly scope: string; readonly isStrictPublic: boolean }
+  >();
+  const turnReferencesByTurn = new Map<number, ReadonlyArray<string>>();
+
+  const buildTurnEntry = (params: {
+    readonly turn: number;
+    readonly visibility: DiscussionVisibility;
+    readonly rawAudience: ReadonlyArray<number> | undefined;
+    readonly recipients: ReadonlyArray<number>;
+    readonly removedMembers: ReadonlyArray<number> | undefined;
+    readonly memberCount: number;
+    readonly automatic: boolean;
+    readonly shareOnly: boolean;
+    readonly questionRaw: string;
+    readonly startedAt: string;
+    readonly endedAt: string | null;
+    readonly reviewThreadId: ThreadId | undefined;
+    readonly stageReviewId: string | undefined;
+    readonly stageReviewStage: string | undefined;
+    readonly references: ReadonlyArray<string>;
+  }) => {
+    const scopeInfo = resolveDiscussionViewScope({
+      visibility: params.visibility,
+      audience: params.rawAudience,
+      recipients: params.recipients,
+      removedMembers: params.removedMembers,
+      memberCount: params.memberCount,
+    });
+    turnScopeByTurn.set(params.turn, {
+      scope: scopeInfo.scope,
+      isStrictPublic: scopeInfo.isStrictPublic,
+    });
+    if (params.references.length > 0) {
+      turnReferencesByTurn.set(params.turn, params.references);
+    }
+    const summaryMeta = summaryMetaByTurn.get(params.turn);
+    const startedPass0 = startedPass0MembersByTurn.get(params.turn);
+    const hasRunningReply = hasRunningReplyByTurn.has(params.turn);
+    const hasPendingReply =
+      !runEnded &&
+      !params.shareOnly &&
+      params.turn === totalTurns - 1 &&
+      !hasMessageStepByTurn.has(params.turn + 1) &&
+      params.recipients.some((member) => !(startedPass0?.has(member) ?? false));
+    const isAwaitingFollowUp =
+      !runEnded &&
+      params.turn === totalTurns - 1 &&
+      row.status === "running" &&
+      !hasMessageStepByTurn.has(params.turn + 1) &&
+      summaryMeta?.status !== "running";
+    const isRunning =
+      hasRunningReply || hasPendingReply || isAwaitingFollowUp || summaryMeta?.status === "running";
+    const turnStageReviews = stageReviewsByTurn.get(params.turn);
+    const matchedStageReview =
+      params.stageReviewId !== undefined
+        ? stageReviewById.get(params.stageReviewId)
+        : turnStageReviews?.at(-1);
+    const resolvedStageReviewId = params.stageReviewId ?? matchedStageReview?.reviewId;
+    const resolvedStageReviewStage =
+      params.stageReviewStage ?? matchedStageReview?.stage ?? undefined;
+    const hasBlockedStageReview =
+      turnStageReviews?.some(
+        (review) =>
+          review.status === "failed" ||
+          review.status === "cancelled" ||
+          review.status === "reviewing",
+      ) ?? false;
+    const independentReplyMembers =
+      params.visibility === "independent"
+        ? [...(validCompletedReplyMembersByTurn.get(params.turn) ?? [])].sort(
+            (left, right) => left - right,
+          )
+        : undefined;
+    const entry: DiscussionTurnIndexEntry = {
+      turn: params.turn,
+      visibility: params.visibility,
+      ...(scopeInfo.audience !== null ? { audience: [...scopeInfo.audience] } : {}),
+      scope: scopeInfo.scope,
+      automatic: params.automatic,
+      ...(params.shareOnly ? { shareOnly: true } : {}),
+      questionPreview: formatDiscussionQuestionPreview(params.questionRaw),
+      startedAt: params.startedAt,
+      endedAt: params.endedAt,
+      replyCount: replyCountByTurn.get(params.turn) ?? 0,
+      hasSummary: summaryMeta?.hasSummary ?? false,
+      ...(summaryMeta !== undefined
+        ? { summaryStatus: summaryMeta.status, summaryUpdatedAt: summaryMeta.updatedAt }
+        : {}),
+      isRunning,
+      ...(params.reviewThreadId !== undefined ? { reviewThreadId: params.reviewThreadId } : {}),
+      ...(resolvedStageReviewId !== undefined ? { stageReviewId: resolvedStageReviewId } : {}),
+      ...(resolvedStageReviewStage !== undefined
+        ? { stageReviewStage: resolvedStageReviewStage }
+        : {}),
+      ...(params.reviewThreadId !== undefined
+        ? {
+            hasEffectiveReview:
+              hasValidCompletedReplyByTurn.has(params.turn) && !hasBlockedStageReview,
+          }
+        : {}),
+      ...(independentReplyMembers !== undefined ? { independentReplyMembers } : {}),
+    };
+    turnIndex.push(entry);
+  };
+
+  // Turn 0 comes from the run's discussion input.
+  buildTurnEntry({
+    turn: 0,
+    visibility: discussion.chat.visibility,
+    rawAudience: discussion.chat.audience,
+    recipients: discussion.chat.recipients,
+    removedMembers: undefined,
+    memberCount: discussion.participants.length,
+    automatic: discussion.chat.automatic,
+    shareOnly: discussion.chat.shareOnly === true,
+    questionRaw: discussion.question.slice(0, 512),
+    startedAt: row.started_at,
+    endedAt: row.started_at,
+    reviewThreadId: reviewThreadIdByTurn.get(0),
+    stageReviewId: undefined,
+    stageReviewStage: undefined,
+    references: [...(discussion.chat.shares ?? []), ...discussion.chat.quotes],
+  });
+
+  const sortedMessageTurns = [...messageMetaByTurn.keys()].sort((left, right) => left - right);
+  for (const turn of sortedMessageTurns) {
+    const meta = messageMetaByTurn.get(turn)!;
+    if (!isDiscussionVisibility(meta.visibility)) continue;
+    const recipients = parseNumberArrayJson(meta.recipients_json) ?? [];
+    const rawAudience = parseNumberArrayJson(meta.audience_json);
+    const removedMembers = parseNumberArrayJson(meta.removed_members_json);
+    const memberCount =
+      Number(meta.members_count ?? 0) ||
+      Number(meta.models_count ?? 0) ||
+      discussion.participants.length;
+    const shares = parseStringArrayJson(meta.shares_json);
+    const quotes = parseStringArrayJson(meta.quotes_json);
+    buildTurnEntry({
+      turn,
+      visibility: meta.visibility,
+      rawAudience,
+      recipients,
+      removedMembers,
+      memberCount,
+      automatic: meta.automatic === true || Number(meta.automatic) === 1,
+      shareOnly: meta.share_only === true || Number(meta.share_only) === 1,
+      questionRaw: meta.question_prefix ?? "",
+      startedAt: meta.started_at,
+      endedAt: meta.ended_at,
+      reviewThreadId: parseTrimmedThreadId(meta.review_thread_id) ?? reviewThreadIdByTurn.get(turn),
+      stageReviewId: parseTrimmedString(meta.stage_review_id),
+      stageReviewStage: parseTrimmedString(meta.stage_review_stage),
+      references: [...shares, ...quotes],
+    });
+  }
+
+  // Compute latest thread + latest overall status per (member, scope), latest completed
+  // strict-public reply per member, and optional bounded `memberMemoryThroughTurn` map.
+  interface ReplyThreadCandidate {
+    readonly member: number;
+    readonly scope: string;
+    readonly threadId: ThreadId | null;
+    readonly turnId: TurnId | undefined;
+    readonly environmentId: EnvironmentId | null;
+    readonly turn: number;
+    readonly pass: number;
+    readonly status: WorkflowStepStatus;
+  }
+  const isNewerOrSameReply = (next: ReplyThreadCandidate, prev: ReplyThreadCandidate): boolean =>
+    next.turn > prev.turn || (next.turn === prev.turn && next.pass >= prev.pass);
+  const isStrictlyNewerReply = (next: ReplyThreadCandidate, prev: ReplyThreadCandidate): boolean =>
+    next.turn > prev.turn || (next.turn === prev.turn && next.pass > prev.pass);
+
+  const latestThreadedByMemberScope = new Map<string, ReplyThreadCandidate>();
+  const latestOverallByMemberScope = new Map<string, ReplyThreadCandidate>();
+  const latestCompletedPublicByMember = new Map<number, ReplyThreadCandidate>();
+  const memoryThroughTurn = window.memberMemoryThroughTurn;
+  const latestMemoryPublicByMember =
+    memoryThroughTurn !== undefined ? new Map<number, ReplyThreadCandidate>() : null;
+
+  for (const reply of replyRowsForThreads) {
+    const turnScope = turnScopeByTurn.get(reply.turn);
+    if (turnScope === undefined) continue;
+    const candidate: ReplyThreadCandidate = {
+      member: reply.member,
+      scope: turnScope.scope,
+      threadId: reply.threadId,
+      turnId: reply.turnId,
+      environmentId: reply.environmentId,
+      turn: reply.turn,
+      pass: reply.pass,
+      status: reply.status,
+    };
+    const scopeKey = `${reply.member}\0${turnScope.scope}`;
+    const prevOverall = latestOverallByMemberScope.get(scopeKey);
+    if (prevOverall === undefined || isNewerOrSameReply(candidate, prevOverall)) {
+      latestOverallByMemberScope.set(scopeKey, candidate);
+    }
+    if (candidate.threadId !== null) {
+      const prevThreaded = latestThreadedByMemberScope.get(scopeKey);
+      if (prevThreaded === undefined || isNewerOrSameReply(candidate, prevThreaded)) {
+        latestThreadedByMemberScope.set(scopeKey, candidate);
+      }
+      if (turnScope.isStrictPublic && reply.status === "completed") {
+        const prevPublic = latestCompletedPublicByMember.get(reply.member);
+        if (prevPublic === undefined || isNewerOrSameReply(candidate, prevPublic)) {
+          latestCompletedPublicByMember.set(reply.member, candidate);
+        }
+        if (
+          latestMemoryPublicByMember !== null &&
+          memoryThroughTurn !== undefined &&
+          reply.turn <= memoryThroughTurn
+        ) {
+          const prevMem = latestMemoryPublicByMember.get(reply.member);
+          if (prevMem === undefined || isNewerOrSameReply(candidate, prevMem)) {
+            latestMemoryPublicByMember.set(reply.member, candidate);
+          }
+        }
+      }
+    }
+  }
+
+  const memberLatestThreads: Array<DiscussionMemberLatestThread> = [];
+  const emittedCompletedPublicMembers = new Set<number>();
+  for (const [scopeKey, overall] of latestOverallByMemberScope) {
+    const threaded = latestThreadedByMemberScope.get(scopeKey);
+    if (threaded !== undefined) {
+      const completedPublic =
+        threaded.scope === "public"
+          ? latestCompletedPublicByMember.get(threaded.member)
+          : undefined;
+      const isSameAsCompletedPublic =
+        completedPublic !== undefined &&
+        completedPublic.turn === threaded.turn &&
+        completedPublic.pass === threaded.pass &&
+        completedPublic.threadId === threaded.threadId;
+      if (isSameAsCompletedPublic) {
+        emittedCompletedPublicMembers.add(threaded.member);
+      }
+      const hasNewerThreadlessStatus = isStrictlyNewerReply(overall, threaded);
+      memberLatestThreads.push({
+        member: threaded.member,
+        scope: threaded.scope,
+        threadId: threaded.threadId,
+        ...(threaded.turnId !== undefined ? { turnId: threaded.turnId } : {}),
+        environmentId: threaded.environmentId,
+        turn: threaded.turn,
+        pass: threaded.pass,
+        status: threaded.status,
+        ...(hasNewerThreadlessStatus
+          ? {
+              latestStatus: overall.status,
+              latestStatusTurn: overall.turn,
+              latestStatusPass: overall.pass,
+            }
+          : {}),
+        ...(isSameAsCompletedPublic ? { completedPublic: true } : {}),
+      });
+    } else {
+      memberLatestThreads.push({
+        member: overall.member,
+        scope: overall.scope,
+        threadId: null,
+        environmentId: overall.environmentId,
+        turn: overall.turn,
+        pass: overall.pass,
+        status: overall.status,
+        latestStatus: overall.status,
+        latestStatusTurn: overall.turn,
+        latestStatusPass: overall.pass,
+      });
+    }
+  }
+  for (const [member, candidate] of latestCompletedPublicByMember) {
+    if (emittedCompletedPublicMembers.has(member)) continue;
+    memberLatestThreads.push({
+      member: candidate.member,
+      scope: "public",
+      threadId: candidate.threadId,
+      ...(candidate.turnId !== undefined ? { turnId: candidate.turnId } : {}),
+      environmentId: candidate.environmentId,
+      turn: candidate.turn,
+      pass: candidate.pass,
+      status: candidate.status,
+      completedPublic: true,
+    });
+  }
+  memberLatestThreads.sort((left, right) => {
+    if (left.member !== right.member) return left.member - right.member;
+    if (left.scope !== right.scope) return left.scope < right.scope ? -1 : 1;
+    if (left.turn !== right.turn) return left.turn - right.turn;
+    if ((left.pass ?? 0) !== (right.pass ?? 0)) return (left.pass ?? 0) - (right.pass ?? 0);
+    return (left.completedPublic === true ? 1 : 0) - (right.completedPublic === true ? 1 : 0);
+  });
+
+  const memberMemoryThreads: Array<DiscussionMemberLatestThread> | undefined =
+    latestMemoryPublicByMember === null
+      ? undefined
+      : [...latestMemoryPublicByMember.values()]
+          .sort((left, right) => left.member - right.member)
+          .map((candidate) => ({
+            member: candidate.member,
+            scope: "public",
+            threadId: candidate.threadId,
+            ...(candidate.turnId !== undefined ? { turnId: candidate.turnId } : {}),
+            environmentId: candidate.environmentId,
+            turn: candidate.turn,
+            pass: candidate.pass,
+            status: candidate.status,
+            completedPublic: true,
+          }));
+
+  const independentMemberSet =
+    window.includeIndependentForMembers && window.includeIndependentForMembers.length > 0
+      ? new Set(window.includeIndependentForMembers)
+      : null;
+  const matchesWindowScope = (entry: DiscussionTurnIndexEntry): boolean => {
+    if (window.scope === undefined) return true;
+    if (entry.scope === window.scope) return true;
+    if (
+      window.scope === "public" &&
+      independentMemberSet !== null &&
+      entry.visibility === "independent" &&
+      entry.independentReplyMembers?.some((member) => independentMemberSet.has(member))
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const eligibleTurns = turnIndex.filter(matchesWindowScope).map((entry) => entry.turn);
+
+  let selectedTurns: Array<number>;
+  if (window.throughTurn !== undefined) {
+    const upperExclusive = window.beforeTurn ?? totalTurns;
+    selectedTurns = eligibleTurns.filter(
+      (turn) => turn >= window.throughTurn! && turn < upperExclusive,
+    );
+  } else if (window.beforeTurn !== undefined) {
+    const limit = window.limitTurns ?? window.tailTurns ?? DEFAULT_DISCUSSION_PAGE_TURNS;
+    const older = eligibleTurns.filter((turn) => turn < window.beforeTurn!);
+    selectedTurns = older.slice(-limit);
+  } else {
+    const limit = window.tailTurns ?? window.limitTurns ?? DEFAULT_DISCUSSION_TAIL_TURNS;
+    selectedTurns = eligibleTurns.slice(-limit);
+  }
+
+  const loadedTurns = [...new Set(selectedTurns)].sort((left, right) => left - right);
+  const oldestLoadedTurn = loadedTurns[0] ?? null;
+  const hasMoreEarlier =
+    oldestLoadedTurn !== null && eligibleTurns.length > 0 && eligibleTurns[0]! < oldestLoadedTurn;
+
+  // Steps fetched in full include loadedTurns plus active/running turns and active stageReview
+  // reviewTurn on tail fetches without punching middle gaps into loadedTurns.
+  const fullStepTurns = new Set<number>(loadedTurns);
+  const isTailFetch = window.beforeTurn === undefined && window.throughTurn === undefined;
+  if (isTailFetch) {
+    for (const entry of turnIndex) {
+      if (!entry.isRunning) continue;
+      if (matchesWindowScope(entry)) {
+        fullStepTurns.add(entry.turn);
+      }
+    }
+    if (window.scope === undefined) {
+      if (
+        activeStageReview?.reviewTurn !== null &&
+        activeStageReview?.reviewTurn !== undefined &&
+        activeStageReview.reviewTurn >= 0 &&
+        activeStageReview.reviewTurn < totalTurns
+      ) {
+        fullStepTurns.add(activeStageReview.reviewTurn);
+      }
+      for (const review of resolvedStageReviews) {
+        if (
+          review.status === "reviewing" &&
+          review.reviewTurn !== null &&
+          review.reviewTurn >= 0 &&
+          review.reviewTurn < totalTurns
+        ) {
+          fullStepTurns.add(review.reviewTurn);
+        }
+      }
+    }
+  }
+
+  const keptStageReviewIds = new Set<string>();
+  for (const review of resolvedStageReviews) {
+    if (isActiveStageReviewStatus(review.status)) {
+      keptStageReviewIds.add(review.reviewId);
+    }
+    if (review.reviewTurn !== null && fullStepTurns.has(review.reviewTurn)) {
+      keptStageReviewIds.add(review.reviewId);
+    }
+  }
+  for (const review of latestStageReviewByThread.values()) {
+    keptStageReviewIds.add(review.reviewId);
+  }
+  for (const review of newestStageReviewByThread.values()) {
+    keptStageReviewIds.add(review.reviewId);
+  }
+  const globallyLatestStageReview = resolvedStageReviews.at(-1);
+  if (globallyLatestStageReview !== undefined) {
+    keptStageReviewIds.add(globallyLatestStageReview.reviewId);
+  }
+
+  const neededStepNames = new Set<string>();
+  if (latestCompletedAutopilot !== null) {
+    neededStepNames.add(latestCompletedAutopilot.name);
+  }
+  for (const name of nonCompletedAutopilotNames) {
+    neededStepNames.add(name);
+  }
+  const keptStageReviews = resolvedStageReviews.filter((review) =>
+    keptStageReviewIds.has(review.reviewId),
+  );
+  // Preserve `firstSeq` ordering if an older kept review was updated at a higher `seq` than a newer kept review.
+  let minLaterLatestSeq = Number.POSITIVE_INFINITY;
+  for (let index = keptStageReviews.length - 1; index >= 0; index -= 1) {
+    const review = keptStageReviews[index]!;
+    neededStepNames.add(review.stepName);
+    if (review.latestSeq > minLaterLatestSeq && review.firstSeq < review.latestSeq) {
+      neededStepNames.add(discussionStageReviewStep(review.firstSeq));
+    }
+    if (review.latestSeq < minLaterLatestSeq) {
+      minLaterLatestSeq = review.latestSeq;
+    }
+  }
+  for (const name of nonCompletedStageReviewNames) {
+    neededStepNames.add(name);
+  }
+
+  for (const meta of metadataRows) {
+    if (meta.name.startsWith("autopilot-") || meta.name.startsWith("stage-review-")) {
+      continue;
+    }
+    if (meta.name.startsWith("message-")) {
+      const match = /^message-(\d+)$/.exec(meta.name);
+      if (match) {
+        const turn = Number(match[1]);
+        if (meta.status === "running" || (Number.isSafeInteger(turn) && fullStepTurns.has(turn))) {
+          neededStepNames.add(meta.name);
+        }
+        continue;
+      }
+    }
+    if (meta.name.startsWith("reply-")) {
+      const match = /^reply-(\d+)-\d+-\d+$/.exec(meta.name);
+      if (match) {
+        const turn = Number(match[1]);
+        if (Number.isSafeInteger(turn) && fullStepTurns.has(turn)) {
+          neededStepNames.add(meta.name);
+        }
+        continue;
+      }
+    }
+    if (meta.name.startsWith("summary-")) {
+      const match = /^summary-(\d+)$/.exec(meta.name);
+      if (match) {
+        const turn = Number(match[1]);
+        if (Number.isSafeInteger(turn) && fullStepTurns.has(turn)) {
+          neededStepNames.add(meta.name);
+        }
+        continue;
+      }
+    }
+    if (meta.name.startsWith("delivery-")) {
+      const match = /^delivery-(\d+)$/.exec(meta.name);
+      if (match) {
+        const turn = Number(match[1]);
+        if (Number.isSafeInteger(turn) && fullStepTurns.has(turn)) {
+          neededStepNames.add(meta.name);
+        }
+        continue;
+      }
+    }
+    if (meta.name.startsWith("refs-")) {
+      const match = /^refs-(\d+)$/.exec(meta.name);
+      if (match) {
+        const turn = Number(match[1]);
+        if (Number.isSafeInteger(turn) && fullStepTurns.has(turn)) {
+          neededStepNames.add(meta.name);
+        }
+        continue;
+      }
+    }
+    // Always include small global control steps (member-*, summary-model-*, impl-*, review-*, end).
+    neededStepNames.add(meta.name);
+  }
+
+  // Fetch cross-turn shares/quotes step rows referenced by loaded turns without adding their turns to loadedTurns.
+  for (const turn of loadedTurns) {
+    const refs = turnReferencesByTurn.get(turn);
+    if (!refs) continue;
+    for (const refName of refs) {
+      if (metadataNameSet.has(refName)) {
+        neededStepNames.add(refName);
+      }
+    }
+  }
+
+  // Keep the latest superseding review message per kept stage review so client
+  // `isDiscussionStageReviewSuperseded` stays accurate when that review message predates the window.
+  for (const review of keptStageReviews) {
+    let latestSuperseding: { readonly turn: number; readonly endedAtMs: number } | null = null;
+    for (const [turn, meta] of messageMetaByTurn) {
+      if (parseTrimmedString(meta.review_thread_id) !== review.threadId) continue;
+      if (parseTrimmedString(meta.stage_review_id) === review.reviewId) continue;
+      const endedAtMs = meta.ended_at ? Date.parse(meta.ended_at) : Number.NaN;
+      const sortMs = Number.isFinite(endedAtMs) ? endedAtMs : -Infinity;
+      if (
+        latestSuperseding === null ||
+        sortMs > latestSuperseding.endedAtMs ||
+        (sortMs === latestSuperseding.endedAtMs && turn > latestSuperseding.turn)
+      ) {
+        latestSuperseding = { turn, endedAtMs: sortMs };
+      }
+    }
+    if (latestSuperseding !== null) {
+      neededStepNames.add(discussionMessageStep(latestSuperseding.turn));
+    }
+  }
+
+  return {
+    totalTurns,
+    discussionHistory: {
+      totalTurns,
+      loadedTurns,
+      oldestLoadedTurn,
+      hasMoreEarlier,
+      turnIndex,
+      memberLatestThreads,
+      ...(memberMemoryThreads !== undefined ? { memberMemoryThreads } : {}),
+    },
+    neededStepNames: [...neededStepNames],
+  };
+};
 const encodeTurnEnd = Schema.encodeEffect(Schema.toCodecJson(TurnEnd));
 // Times of day are the server's own, as they are for scheduled tasks.
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
@@ -2190,11 +3173,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       { concurrency: STOP_CONCURRENCY, discard: true },
     );
   });
-  const queuedDiscussion = Effect.fn("WorkflowEngine.queuedDiscussion")(function* (
+  const queuedDiscussionAtTurn = Effect.fn("WorkflowEngine.queuedDiscussion")(function* (
     runId: string,
-    steps: ReadonlyArray<WorkflowStore.StepRow>,
+    turn: number,
   ) {
-    const turn = nextDiscussionTurn(steps);
     const pending = yield* store.mailNext([{ runId, wait: discussionMessageStep(turn) }]);
     if (!pending) return;
     const message = decodeDiscussionMessage(pending.valueJson);
@@ -2212,6 +3194,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         : value;
     return { turn, message: sanitized };
   });
+  const queuedDiscussion = (runId: string, steps: ReadonlyArray<WorkflowStore.StepRow>) =>
+    queuedDiscussionAtTurn(runId, nextDiscussionTurn(steps));
   const quietDiscussion = Effect.fn("WorkflowEngine.quietDiscussion")(function* (runId: string) {
     yield* stopManualSummaries(runId);
     const before = yield* store.steps(runId);
@@ -8544,24 +9528,35 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     store.stepsByPrefix ? store.stepsByPrefix(runId, prefix) : store.steps(runId);
 
   const reconcileAwaitingStageReview = Effect.fn("WorkflowEngine.reconcileAwaitingStageReview")(
-    function* (runId: string, reviewId: string): Effect.fn.Return<void> {
-      const record = yield* discussionUpdates.withLock(
-        runId,
-        Effect.gen(function* () {
-          const row = yield* store.run(runId);
-          if (row === undefined || row.ended_at !== null) return null;
-          const steps = yield* stepsByPrefix(runId, "stage-review-");
-          const found = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
-          if (!found || found.status !== "awaiting_confirmation") return null;
-          return found;
-        }),
-      );
+    function* (
+      runId: string,
+      reviewId: string,
+      initialRecord?: DiscussionStageReviewRecord,
+    ): Effect.fn.Return<void> {
+      const record =
+        initialRecord !== undefined
+          ? initialRecord.status === "awaiting_confirmation"
+            ? initialRecord
+            : null
+          : yield* discussionUpdates.withLock(
+              runId,
+              Effect.gen(function* () {
+                const row = yield* store.run(runId);
+                if (row === undefined || row.ended_at !== null) return null;
+                const steps = yield* stepsByPrefix(runId, "stage-review-");
+                const found = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+                if (!found || found.status !== "awaiting_confirmation") return null;
+                return found;
+              }),
+            );
       if (record === null) return;
       const chainStop = yield* readStageReviewChainStop(runId, stageReviewRootId(record));
       if (chainStop !== undefined) {
         yield* discussionUpdates.withLock(
           runId,
           Effect.gen(function* () {
+            const row = yield* store.run(runId);
+            if (row === undefined || row.ended_at !== null) return;
             const steps = yield* stepsByPrefix(runId, "stage-review-");
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
             if (!current || current.status !== "awaiting_confirmation") return;
@@ -8581,6 +9576,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* discussionUpdates.withLock(
           runId,
           Effect.gen(function* () {
+            const row = yield* store.run(runId);
+            if (row === undefined || row.ended_at !== null) return;
             const steps = yield* stepsByPrefix(runId, "stage-review-");
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
             if (!current || current.status !== "awaiting_confirmation") return;
@@ -8610,6 +9607,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* discussionUpdates.withLock(
           runId,
           Effect.gen(function* () {
+            const row = yield* store.run(runId);
+            if (row === undefined || row.ended_at !== null) return;
             const steps = yield* stepsByPrefix(runId, "stage-review-");
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
             if (!current || current.status !== "awaiting_confirmation") return;
@@ -8628,6 +9627,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* discussionUpdates.withLock(
           runId,
           Effect.gen(function* () {
+            const row = yield* store.run(runId);
+            if (row === undefined || row.ended_at !== null) return;
             const steps = yield* stepsByPrefix(runId, "stage-review-");
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
             if (!current || current.status !== "awaiting_confirmation" || current.stale === true) {
@@ -14511,7 +15512,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
         continue;
       }
-      const steps = yield* store.steps(intent.runId);
+      const steps = yield* stepsByPrefix(intent.runId, "autopilot-");
       const ap = autopilotOf(steps);
       if (
         ap === null ||
@@ -14548,12 +15549,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     yield* recoverOrphanedAutoReviseIntents;
     const runIds = yield* store.activeStageReviewDiscussionRunIds;
     for (const runId of runIds) {
+      const row = yield* store.run(runId);
+      if (row === undefined || row.ended_at !== null) continue;
       const steps = yield* stepsByPrefix(runId, "stage-review-");
       for (const review of stageReviewsOf(steps)) {
         if (review.status === "armed" || review.status === "reviewing") {
           yield* watchStageReview(runId, review.reviewId);
         } else if (review.status === "awaiting_confirmation") {
-          yield* reconcileAwaitingStageReview(runId, review.reviewId);
+          yield* reconcileAwaitingStageReview(runId, review.reviewId, review);
         }
       }
     }
@@ -18571,18 +19574,54 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     resume,
     cancel,
     withdraw,
-    get: Effect.fn("Workflows.get")(function* (runId) {
+    get: Effect.fn("Workflows.get")(function* (runId, options) {
       const row = yield* requireRun(runId);
-      const steps = yield* store.steps(runId);
       const children = yield* store.children(runId, "all", "preview");
       const discussion =
         row.workflow === DISCUSSION_WORKFLOW && row.input_json !== null
           ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
           : Option.none();
-      const queued =
-        row.ended_at === null && Option.isSome(discussion) && discussion.value.mode === "chat"
-          ? yield* queuedDiscussion(runId, steps)
-          : undefined;
+      const discussionWindow = options?.discussionWindow;
+      let steps: ReadonlyArray<WorkflowStore.StepRow>;
+      let discussionHistory: DiscussionHistoryMeta | undefined;
+      let queued: { readonly turn: number; readonly message: DiscussionMessage } | undefined;
+
+      if (
+        discussionWindow !== undefined &&
+        Option.isSome(discussion) &&
+        discussion.value.mode === "chat" &&
+        discussion.value.chat !== undefined
+      ) {
+        const metadataRows = store.discussionStepMetadata
+          ? yield* store.discussionStepMetadata(runId)
+          : (yield* store.steps(runId)).map(stepRowToDiscussionMetadata);
+        const planned = planBoundedDiscussionFetch({
+          row,
+          discussion: { ...discussion.value, chat: discussion.value.chat },
+          metadataRows,
+          window: discussionWindow,
+        });
+        discussionHistory = planned.discussionHistory;
+        steps = store.stepsByNames
+          ? yield* store.stepsByNames(runId, planned.neededStepNames)
+          : yield* store.steps(runId).pipe(
+              Effect.map((all) => {
+                const wanted = new Set(planned.neededStepNames);
+                return all.filter((step) => wanted.has(step.name));
+              }),
+            );
+        queued =
+          row.ended_at === null
+            ? yield* queuedDiscussionAtTurn(runId, planned.totalTurns)
+            : undefined;
+      } else {
+        steps = yield* store.steps(runId);
+        queued =
+          row.ended_at === null && Option.isSome(discussion) && discussion.value.mode === "chat"
+            ? yield* queuedDiscussion(runId, steps)
+            : undefined;
+      }
+
       // Reconcile native_fork impl links whose async fork transfer fell back to portable_context.
       const reconciledImplResults = new Map<string, DiscussionImplementationLink>();
       if (Option.isSome(discussion) && Option.isSome(threadManagement)) {
@@ -18607,20 +19646,27 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
         if (nativeForkThreadIds.size > 0) {
           const downgradedThreads = new Set<ThreadId>();
-          for (const threadId of nativeForkThreadIds) {
-            const records = yield* threadManagement.value
-              .getThreadRecords(threadId, ["runs", "contextTransfers", "contextHandoffs"])
-              .pipe(
-                Effect.provideService(SqlClient.SafeIntegers, false),
-                Effect.orElseSucceed(() => null),
-              );
-            if (
-              records !== null &&
-              inferInheritanceModeFromProjection(records) === "portable_context"
-            ) {
-              downgradedThreads.add(threadId);
-            }
-          }
+          yield* Effect.forEach(
+            nativeForkThreadIds,
+            (threadId) =>
+              threadManagement.value
+                .getThreadRecords(threadId, ["runs", "contextTransfers", "contextHandoffs"])
+                .pipe(
+                  Effect.provideService(SqlClient.SafeIntegers, false),
+                  Effect.orElseSucceed(() => null),
+                  Effect.tap((records) =>
+                    Effect.sync(() => {
+                      if (
+                        records !== null &&
+                        inferInheritanceModeFromProjection(records) === "portable_context"
+                      ) {
+                        downgradedThreads.add(threadId);
+                      }
+                    }),
+                  ),
+                ),
+            { concurrency: DISCUSSION_IMPL_RECONCILE_CONCURRENCY, discard: true },
+          );
           for (const { stepName, link } of nativeForkLinks) {
             if (link.inheritedFrom !== undefined && downgradedThreads.has(link.threadId)) {
               reconciledImplResults.set(stepName, {
@@ -18638,6 +19684,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         references: yield* store.references(runId),
         questions: yield* questionsOf(yield* store.requestsOf([runId])),
         ...(children.length === 0 ? {} : { children: children.map(toRun) }),
+        ...(discussionHistory !== undefined ? { discussionHistory } : {}),
         steps: steps.map((step) => ({
           name: step.name,
           kind: step.kind,

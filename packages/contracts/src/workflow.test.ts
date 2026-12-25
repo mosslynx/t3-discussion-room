@@ -2,7 +2,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { ThreadId, RunId } from "./baseSchemas.ts";
+import { EnvironmentId, RunId, ThreadId, TurnId } from "./baseSchemas.ts";
 import { clientRpcRequiredScopes } from "./clientRpcPermissions.ts";
 import { AuthOrchestrationOperateScope } from "./auth.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
@@ -13,11 +13,14 @@ import {
   DiscussionAction,
   DiscussionAutopilotRecord,
   DiscussionDeliveryMemberRecord,
+  DiscussionHistoryMeta,
+  DiscussionHistoryWindow,
   DiscussionImplementationInheritanceMode,
   DiscussionImplementationLink,
   DiscussionImplementationStartPointInput,
   DiscussionImplementationStartPointResult,
   DiscussionInput,
+  DiscussionMemberLatestThread,
   DiscussionMessage,
   DiscussionPlanVerdict,
   DiscussionReviewSnapshot,
@@ -26,9 +29,12 @@ import {
   DiscussionStageReviewActionKind,
   DiscussionStageReviewRecord,
   DiscussionStageReviewRequest,
+  DiscussionTurnIndexEntry,
   MAX_DISCUSSION_FOLLOW_UPS,
   MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS,
   MIN_DISCUSSION_FOLLOW_UPS,
+  WorkflowRunDetail,
+  WorkflowRunGetInput,
   WorkflowStartDiscussionImplementationInput,
   WorkflowStartDiscussionImplementationResult,
   discussionAutopilotStep,
@@ -1009,5 +1015,160 @@ describe("discussion implementation & review workflow contracts", () => {
     expect(legacyRecord.initialBaseRef).toBe("c".repeat(40));
     expect(legacyRecord.deliveryCompareBase).toBeUndefined();
     expect(legacyRecord.deliveryCompareRef).toBeUndefined();
+  });
+
+  it("decodes opt-in bounded discussion history window and detail metadata while staying backward compatible", () => {
+    const decodeGetInput = Schema.decodeUnknownSync(WorkflowRunGetInput);
+    const decodeGetInputOption = Schema.decodeUnknownOption(WorkflowRunGetInput);
+    const decodeWindowOption = Schema.decodeUnknownOption(DiscussionHistoryWindow);
+    const decodeTurnEntry = Schema.decodeUnknownSync(DiscussionTurnIndexEntry);
+    const decodeMemberThread = Schema.decodeUnknownSync(DiscussionMemberLatestThread);
+    const decodeHistoryMeta = Schema.decodeUnknownSync(DiscussionHistoryMeta);
+    const decodeRunDetail = Schema.decodeUnknownSync(WorkflowRunDetail);
+
+    // Unbounded legacy call without discussionWindow still decodes cleanly.
+    expect(decodeGetInput({ runId: "run-1" })).toEqual({ runId: "run-1" });
+
+    // Bounded call with window options decodes and trims scope.
+    expect(
+      decodeGetInput({
+        runId: "run-1",
+        discussionWindow: {
+          tailTurns: 12,
+          beforeTurn: 10,
+          throughTurn: 2,
+          limitTurns: 16,
+          scope: " 0,2 ",
+          memberMemoryThroughTurn: 8,
+          includeIndependentForMembers: [0, 2],
+        },
+      }),
+    ).toEqual({
+      runId: "run-1",
+      discussionWindow: {
+        tailTurns: 12,
+        beforeTurn: 10,
+        throughTurn: 2,
+        limitTurns: 16,
+        scope: "0,2",
+        memberMemoryThroughTurn: 8,
+        includeIndependentForMembers: [0, 2],
+      },
+    });
+
+    // Rejects invalid bounds and blank scope.
+    expect(Option.isNone(decodeWindowOption({ tailTurns: 0 }))).toBe(true);
+    expect(Option.isNone(decodeWindowOption({ limitTurns: 0 }))).toBe(true);
+    expect(Option.isNone(decodeWindowOption({ beforeTurn: -1 }))).toBe(true);
+    expect(Option.isNone(decodeWindowOption({ throughTurn: -1 }))).toBe(true);
+    expect(Option.isNone(decodeWindowOption({ memberMemoryThroughTurn: -1 }))).toBe(true);
+    expect(Option.isNone(decodeWindowOption({ includeIndependentForMembers: [-1] }))).toBe(true);
+    expect(Option.isNone(decodeWindowOption({ scope: "   " }))).toBe(true);
+    expect(
+      Option.isNone(decodeGetInputOption({ runId: "run-1", discussionWindow: { tailTurns: -2 } })),
+    ).toBe(true);
+
+    const turnEntry = decodeTurnEntry({
+      turn: 3,
+      visibility: "group",
+      audience: [0, 2],
+      scope: "0,2",
+      automatic: true,
+      shareOnly: false,
+      questionPreview: "Review the bounded query plan",
+      startedAt: "2026-06-01T10:00:00.000Z",
+      endedAt: "2026-06-01T10:01:00.000Z",
+      replyCount: 2,
+      hasSummary: true,
+      summaryStatus: "completed",
+      summaryUpdatedAt: "2026-06-01T10:02:00.000Z",
+      isRunning: false,
+      reviewThreadId: "thread-impl-1",
+      stageReviewId: "stage-review:1",
+      stageReviewStage: "Phase 1",
+      hasEffectiveReview: true,
+      independentReplyMembers: [0, 2],
+    });
+    expect(turnEntry.reviewThreadId).toBe(ThreadId.make("thread-impl-1"));
+    expect(turnEntry.summaryUpdatedAt).toBe("2026-06-01T10:02:00.000Z");
+    expect(turnEntry.independentReplyMembers).toEqual([0, 2]);
+
+    const memberThread = decodeMemberThread({
+      member: 1,
+      scope: "public",
+      threadId: "thread-member-1",
+      turnId: "turn-42",
+      environmentId: "env-remote",
+      turn: 4,
+      pass: 1,
+      status: "completed",
+      latestStatus: "failed",
+      latestStatusTurn: 5,
+      latestStatusPass: 0,
+      completedPublic: true,
+    });
+    expect(memberThread.threadId).toBe(ThreadId.make("thread-member-1"));
+    expect(memberThread.turnId).toBe(TurnId.make("turn-42"));
+    expect(memberThread.environmentId).toBe(EnvironmentId.make("env-remote"));
+    expect(memberThread.pass).toBe(1);
+    expect(memberThread.latestStatus).toBe("failed");
+
+    const threadlessMember = decodeMemberThread({
+      member: 2,
+      scope: "public",
+      threadId: null,
+      environmentId: null,
+      turn: 4,
+      pass: 0,
+      status: "failed",
+      latestStatus: "failed",
+      latestStatusTurn: 4,
+      latestStatusPass: 0,
+    });
+    expect(threadlessMember.threadId).toBeNull();
+
+    const history = decodeHistoryMeta({
+      totalTurns: 5,
+      loadedTurns: [3, 4],
+      oldestLoadedTurn: 3,
+      hasMoreEarlier: true,
+      turnIndex: [turnEntry],
+      memberLatestThreads: [memberThread, threadlessMember],
+      memberMemoryThreads: [memberThread],
+    });
+    expect(history.hasMoreEarlier).toBe(true);
+    expect(history.memberMemoryThreads).toEqual([memberThread]);
+
+    const baseRun = {
+      runId: "run-1",
+      workflow: "t3.discussion",
+      version: 1,
+      title: "Bounded discussion",
+      status: "waiting" as const,
+      detail: "message-5",
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      startedAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:05:00.000Z",
+      endedAt: null,
+    };
+    const withoutHistory = decodeRunDetail({
+      run: baseRun,
+      steps: [],
+      references: [],
+    });
+    expect(withoutHistory.discussionHistory).toBeUndefined();
+
+    const withHistory = decodeRunDetail({
+      run: baseRun,
+      steps: [],
+      references: [],
+      discussionHistory: history,
+    });
+    expect(withHistory.discussionHistory).toEqual(history);
   });
 });

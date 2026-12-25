@@ -70,8 +70,10 @@ import {
   type DiscussionDeliveryFailureReasonCode,
   type DiscussionDeliveryMemberMode,
   type DiscussionDeliveryMemberRecord,
+  type DiscussionHistoryMeta,
   type DiscussionImplementationLink,
   type DiscussionInput,
+  type DiscussionMemberLatestThread,
   type DiscussionReviewTarget,
   type DiscussionStageReport,
   type DiscussionStageReviewAutoStopReason,
@@ -112,6 +114,7 @@ import {
   type VcsMergeBranchResult,
   type VcsMergeBranchStrategy,
   type WorkflowRun,
+  type WorkflowRunDetail,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import { renderCodexDirectivesForCopy } from "@t3tools/shared/codexMarkdownDirectives";
@@ -2661,26 +2664,48 @@ export function discussionMessageAudience(
 }
 
 const decodeMessage = Schema.decodeUnknownOption(DiscussionMessage);
-export function discussionTimeline(input: DiscussionInput, steps: ReadonlyArray<WorkflowStep>) {
+export function discussionTimeline(
+  input: DiscussionInput,
+  steps: ReadonlyArray<WorkflowStep>,
+  history?: Pick<DiscussionHistoryMeta, "loadedTurns"> | null | undefined,
+) {
   if (!input.chat) return [];
   const roster = resolveDiscussionRoster(input.participants, steps);
   const byName = new Map(steps.map((step) => [step.name, step]));
-  const messages: DiscussionMessage[] = [
-    {
-      ...(input.runtimeMode !== undefined ? { runtimeMode: input.runtimeMode } : {}),
-      ...input.chat,
-      question: input.question,
-      models: input.participants,
-    },
-  ];
-  for (let turn = 1; turn <= steps.length; turn++) {
-    const step = byName.get(discussionMessageStep(turn));
-    if (step?.status !== "completed") break;
-    const next = decodeMessage(step.result);
-    if (Option.isNone(next)) break;
-    messages.push(next.value);
+  const turn0Message: DiscussionMessage = {
+    ...(input.runtimeMode !== undefined ? { runtimeMode: input.runtimeMode } : {}),
+    ...input.chat,
+    question: input.question,
+    models: input.participants,
+  };
+  const entries: Array<{ readonly turn: number; readonly message: DiscussionMessage }> = [];
+  if (history !== undefined && history !== null) {
+    const loadedTurns = [...new Set(history.loadedTurns)]
+      .filter((turn) => Number.isSafeInteger(turn) && turn >= 0)
+      .sort((left, right) => left - right);
+    for (const turn of loadedTurns) {
+      if (turn === 0) {
+        entries.push({ turn: 0, message: turn0Message });
+        continue;
+      }
+      const step = byName.get(discussionMessageStep(turn));
+      if (step?.status !== "completed") continue;
+      const decoded = decodeMessage(step.result);
+      if (Option.isSome(decoded)) {
+        entries.push({ turn, message: decoded.value });
+      }
+    }
+  } else {
+    entries.push({ turn: 0, message: turn0Message });
+    for (let turn = 1; turn <= steps.length; turn++) {
+      const step = byName.get(discussionMessageStep(turn));
+      if (step?.status !== "completed") break;
+      const next = decodeMessage(step.result);
+      if (Option.isNone(next)) break;
+      entries.push({ turn, message: next.value });
+    }
   }
-  return messages.map((message, turn) => {
+  return entries.map(({ turn, message }) => {
     const reply = (member: number, pass: number) => {
       const name = discussionReplyStep(turn, pass, member);
       return { name, member, step: byName.get(name) };
@@ -2708,6 +2733,13 @@ export function discussionTimeline(input: DiscussionInput, steps: ReadonlyArray<
 }
 
 export type DiscussionTimeline = ReturnType<typeof discussionTimeline>;
+
+export function discussionNextTurn(
+  detail: Pick<WorkflowRunDetail, "discussionHistory"> | null | undefined,
+  timeline: Pick<DiscussionTimeline, "length">,
+): number {
+  return detail?.discussionHistory?.totalTurns ?? timeline.length;
+}
 
 export function discussionStepTimestamp(
   step: Pick<WorkflowStep, "startedAt" | "endedAt"> | null | undefined,
@@ -2848,15 +2880,19 @@ export interface DiscussionOutlineTurn {
   readonly replies: ReadonlyArray<DiscussionOutlineReply>;
   readonly summary: DiscussionOutlineSummary | null;
   readonly isRunning: boolean;
+  readonly loaded?: boolean | undefined;
+  readonly replyCount?: number | undefined;
+  readonly timestamp?: string | null | undefined;
 }
 
 export function discussionOutlineTurns(
   allTimeline: DiscussionTimeline,
   steps: ReadonlyArray<WorkflowStep>,
   participants: DiscussionInput["participants"],
+  history?: Pick<DiscussionHistoryMeta, "turnIndex" | "loadedTurns"> | null | undefined,
 ): DiscussionOutlineTurn[] {
   const stepByName = new Map(steps.map((step) => [step.name, step]));
-  return allTimeline.map(({ turn, message, replies }) => {
+  const loadedTurns = allTimeline.map(({ turn, message, replies }): DiscussionOutlineTurn => {
     const audience = discussionMessageAudience(message, participants.length);
     const scope = discussionMessageScopeKey(audience);
     const outlineReplies: DiscussionOutlineReply[] = [];
@@ -2926,6 +2962,50 @@ export function discussionOutlineTurns(
       isRunning,
     };
   });
+  if (!history || history.turnIndex.length === 0) {
+    return loadedTurns;
+  }
+  const loadedByTurn = new Map(loadedTurns.map((item) => [item.turn, item] as const));
+  return history.turnIndex.map((entry): DiscussionOutlineTurn => {
+    const loaded = loadedByTurn.get(entry.turn);
+    const entryTimestamp = entry.endedAt ?? entry.startedAt;
+    if (loaded !== undefined) {
+      return {
+        ...loaded,
+        loaded: true,
+        replyCount: Math.max(loaded.replies.length, entry.replyCount),
+        timestamp: entryTimestamp,
+      };
+    }
+    const audience = entry.scope === "public" ? null : (entry.audience ?? null);
+    const summary: DiscussionOutlineSummary | null =
+      entry.summaryStatus !== undefined
+        ? { status: entry.summaryStatus, hasContent: entry.hasSummary }
+        : entry.hasSummary
+          ? { status: "completed", hasContent: true }
+          : null;
+    return {
+      turn: entry.turn,
+      scope: entry.scope,
+      audience,
+      visibility: entry.visibility,
+      automatic: entry.automatic,
+      title: discussionOutlineTurnTitle(entry.questionPreview, 36, participants),
+      ...(entry.stageReviewId
+        ? {
+            stageReviewStage:
+              entry.stageReviewStage?.trim() || DEFAULT_DISCUSSION_STAGE_REVIEW_STAGE,
+          }
+        : {}),
+      rowId: discussionMessageStep(entry.turn),
+      replies: [],
+      summary,
+      isRunning: entry.isRunning,
+      loaded: false,
+      replyCount: entry.replyCount,
+      timestamp: entryTimestamp,
+    };
+  });
 }
 
 export const DISCUSSION_SCROLL_SPY_OFFSET_PX = 120;
@@ -2972,7 +3052,10 @@ export function discussionProcessCollapseDefault(input: {
   }
   return (
     input.turn < input.latestTurnInView &&
-    (input.hasCompletedSummary || input.automatic || input.replyCount >= 4)
+    (input.latestTurnInView - input.turn >= 2 ||
+      input.hasCompletedSummary ||
+      input.automatic ||
+      input.replyCount >= 4)
   );
 }
 
@@ -3195,15 +3278,22 @@ export function discussionRunningScopes(
   timeline: DiscussionTimeline,
   members: number,
   runActive: boolean,
+  history?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined,
 ): ReadonlySet<string> {
   if (!runActive) return new Set();
-  return new Set(
+  const scopes = new Set(
     timeline.flatMap(({ message, replies }) =>
       replies.some(({ step }) => step?.status === "running")
         ? [discussionMessageScopeKey(discussionMessageAudience(message, members))]
         : [],
     ),
   );
+  if (history?.turnIndex) {
+    for (const entry of history.turnIndex) {
+      if (entry.isRunning) scopes.add(entry.scope);
+    }
+  }
+  return scopes;
 }
 
 export function discussionViewItems(
@@ -3222,9 +3312,26 @@ export function discussionPublicBackground(timeline: DiscussionTimeline) {
   return timeline.filter(({ message }) => message.visibility === "public");
 }
 
-// Server conversation() only injects public-scope history into independent turns when includeHistory is set.
-export function discussionIndependentPriorRoundCount(timeline: DiscussionTimeline): number {
+export function discussionPublicTurnCount(
+  timeline: DiscussionTimeline,
+  history?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined,
+): number {
+  if (history && history.turnIndex.length > 0) {
+    let count = 0;
+    for (const entry of history.turnIndex) {
+      if (entry.visibility === "public") count += 1;
+    }
+    return count;
+  }
   return discussionPublicBackground(timeline).length;
+}
+
+// Server conversation() only injects public-scope history into independent turns when includeHistory is set.
+export function discussionIndependentPriorRoundCount(
+  timeline: DiscussionTimeline,
+  history?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined,
+): number {
+  return discussionPublicTurnCount(timeline, history);
 }
 
 export interface DiscussionBranchContextItem {
@@ -3261,8 +3368,103 @@ export function discussionBranchContext(
   return items;
 }
 
-export function discussionBranchSummaries(timeline: DiscussionTimeline, members: number) {
+export interface DiscussionInheritedContextCounts {
+  readonly total: number;
+  readonly publicCount: number;
+  readonly independentCount: number;
+  readonly unloadedTotal: number;
+  readonly unloadedPublicCount: number;
+  readonly unloadedIndependentCount: number;
+}
+
+export function discussionInheritedContextCounts(
+  timeline: DiscussionTimeline,
+  audience: readonly number[] | null,
+  history?: Pick<DiscussionHistoryMeta, "loadedTurns" | "turnIndex"> | null | undefined,
+): DiscussionInheritedContextCounts {
+  const loadedItems = discussionBranchContext(timeline, audience);
+  const loadedPublicCount = loadedItems.filter((item) => item.kind === "public").length;
+  const loadedIndependentCount = loadedItems.length - loadedPublicCount;
+  if (
+    audience === null ||
+    audience.length === 0 ||
+    history === undefined ||
+    history === null ||
+    history.turnIndex.length === 0
+  ) {
+    return {
+      total: loadedItems.length,
+      publicCount: loadedPublicCount,
+      independentCount: loadedIndependentCount,
+      unloadedTotal: 0,
+      unloadedPublicCount: 0,
+      unloadedIndependentCount: 0,
+    };
+  }
+  const loadedTurns = new Set<number>(history.loadedTurns);
+  for (const item of timeline) {
+    loadedTurns.add(item.turn);
+  }
+  const privateMember = audience.length === 1 ? audience[0]! : null;
+  let unloadedPublicCount = 0;
+  let unloadedIndependentCount = 0;
+  for (const entry of history.turnIndex) {
+    if (loadedTurns.has(entry.turn)) continue;
+    if (entry.visibility !== "independent" && entry.scope === "public") {
+      unloadedPublicCount += 1;
+      continue;
+    }
+    if (
+      privateMember !== null &&
+      entry.visibility === "independent" &&
+      entry.independentReplyMembers?.includes(privateMember)
+    ) {
+      unloadedIndependentCount += 1;
+    }
+  }
+  const publicCount = loadedPublicCount + unloadedPublicCount;
+  const independentCount = loadedIndependentCount + unloadedIndependentCount;
+  return {
+    total: publicCount + independentCount,
+    publicCount,
+    independentCount,
+    unloadedTotal: unloadedPublicCount + unloadedIndependentCount,
+    unloadedPublicCount,
+    unloadedIndependentCount,
+  };
+}
+
+export function discussionInheritedContextCount(
+  timeline: DiscussionTimeline,
+  history: Pick<DiscussionHistoryMeta, "loadedTurns" | "turnIndex"> | null | undefined,
+  audience: readonly number[] | null,
+): number {
+  return discussionInheritedContextCounts(timeline, audience, history).total;
+}
+
+export function discussionBranchSummaries(
+  timeline: DiscussionTimeline,
+  members: number,
+  history?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined,
+) {
   const branches = new Map<string, { audience: number[]; count: number }>();
+  if (history && history.turnIndex.length > 0) {
+    for (const entry of history.turnIndex) {
+      if (entry.scope === "public") continue;
+      const audience =
+        entry.audience && entry.audience.length > 0
+          ? [...entry.audience]
+          : entry.scope
+              .split(",")
+              .map((part) => Number(part))
+              .filter((index) => Number.isInteger(index) && index >= 0);
+      if (audience.length === 0) continue;
+      const branch = branches.get(entry.scope);
+      if (branch) branch.count++;
+      else branches.set(entry.scope, { audience, count: 1 });
+    }
+    return [...branches.values()];
+  }
   for (const { message } of timeline) {
     const audience = discussionMessageAudience(message, members);
     if (audience === null) continue;
@@ -3470,38 +3672,139 @@ export interface DiscussionMemberSummary {
   readonly threadRef: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId } | null;
 }
 
+function parseReplyStepPass(name: string): number {
+  const match = /^reply-\d+-(\d+)-\d+$/.exec(name);
+  if (!match) return 0;
+  const parsed = Number(match[1]);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function compareTurnPass(turnA: number, passA: number, turnB: number, passB: number): number {
+  return turnA !== turnB ? turnA - turnB : passA - passB;
+}
+
 export function discussionMemberSummaries(
   timeline: DiscussionTimeline,
   participants: DiscussionInput["participants"],
   selections: ReadonlyArray<ModelSelection>,
   discussionEnvironmentId: EnvironmentId,
   runActive: boolean,
+  options?: {
+    readonly memberLatestThreads?: ReadonlyArray<DiscussionMemberLatestThread> | undefined;
+    readonly scope?: string | null | undefined;
+  },
 ): DiscussionMemberSummary[] {
   const latestModelRow = timeline.at(-1)?.message.models;
+  const latestThreads = options?.memberLatestThreads;
+  const filterScope = options?.scope ?? null;
   return participants.map((participant, index) => {
     let running = false;
-    let latestStatus: WorkflowStep["status"] | null = null;
-    let threadRef: DiscussionMemberSummary["threadRef"] = null;
+    let bestStatus: {
+      readonly turn: number;
+      readonly pass: number;
+      readonly status: WorkflowStep["status"];
+      readonly fromCompletedPublicOnly: boolean;
+    } | null = null;
+    let bestThread: {
+      readonly turn: number;
+      readonly pass: number;
+      readonly threadRef: NonNullable<DiscussionMemberSummary["threadRef"]>;
+      readonly fromCompletedPublicOnly: boolean;
+    } | null = null;
 
-    for (let turnIndex = timeline.length - 1; turnIndex >= 0; turnIndex -= 1) {
-      const replies = timeline[turnIndex]!.replies;
-      for (let replyIndex = replies.length - 1; replyIndex >= 0; replyIndex -= 1) {
-        const reply = replies[replyIndex]!;
+    for (const turnItem of timeline) {
+      for (const reply of turnItem.replies) {
         if (reply.member !== index || !reply.step) continue;
+        const pass = parseReplyStepPass(reply.name);
         if (runActive && reply.step.status === "running") running = true;
-        if (latestStatus === null) latestStatus = reply.step.status;
-        if (threadRef === null && reply.step.threadId) {
-          threadRef = {
-            environmentId: discussionStepEnvironmentId(
-              reply.step.environmentId,
-              discussionEnvironmentId,
-            ),
-            threadId: ThreadId.make(reply.step.threadId),
+        if (
+          bestStatus === null ||
+          compareTurnPass(turnItem.turn, pass, bestStatus.turn, bestStatus.pass) >= 0
+        ) {
+          bestStatus = {
+            turn: turnItem.turn,
+            pass,
+            status: reply.step.status,
+            fromCompletedPublicOnly: false,
           };
+        }
+        if (reply.step.threadId) {
+          if (
+            bestThread === null ||
+            compareTurnPass(turnItem.turn, pass, bestThread.turn, bestThread.pass) >= 0
+          ) {
+            bestThread = {
+              turn: turnItem.turn,
+              pass,
+              threadRef: {
+                environmentId: discussionStepEnvironmentId(
+                  reply.step.environmentId,
+                  discussionEnvironmentId,
+                ),
+                threadId: ThreadId.make(reply.step.threadId),
+              },
+              fromCompletedPublicOnly: false,
+            };
+          }
         }
       }
     }
 
+    if (latestThreads && latestThreads.length > 0) {
+      for (const candidate of latestThreads) {
+        if (candidate.member !== index) continue;
+        if (filterScope !== null && candidate.scope !== filterScope) continue;
+        const candidatePass = candidate.pass ?? 0;
+        const statusTurn = candidate.latestStatusTurn ?? candidate.turn;
+        const statusPass = candidate.latestStatusPass ?? candidatePass;
+        const statusValue = candidate.latestStatus ?? candidate.status;
+        const isCompletedPublic = candidate.completedPublic === true;
+        if (runActive && (candidate.status === "running" || statusValue === "running")) {
+          running = true;
+        }
+        const statusCmp =
+          bestStatus === null
+            ? 1
+            : compareTurnPass(statusTurn, statusPass, bestStatus.turn, bestStatus.pass);
+        if (
+          statusCmp > 0 ||
+          (statusCmp === 0 && bestStatus?.fromCompletedPublicOnly === true && !isCompletedPublic)
+        ) {
+          bestStatus = {
+            turn: statusTurn,
+            pass: statusPass,
+            status: statusValue,
+            fromCompletedPublicOnly: isCompletedPublic,
+          };
+        }
+        if (candidate.threadId !== null) {
+          const threadCmp =
+            bestThread === null
+              ? 1
+              : compareTurnPass(candidate.turn, candidatePass, bestThread.turn, bestThread.pass);
+          if (
+            threadCmp > 0 ||
+            (threadCmp === 0 && bestThread?.fromCompletedPublicOnly === true && !isCompletedPublic)
+          ) {
+            bestThread = {
+              turn: candidate.turn,
+              pass: candidatePass,
+              threadRef: {
+                environmentId: discussionStepEnvironmentId(
+                  candidate.environmentId,
+                  discussionEnvironmentId,
+                ),
+                threadId: candidate.threadId,
+              },
+              fromCompletedPublicOnly: isCompletedPublic,
+            };
+          }
+        }
+      }
+    }
+
+    const latestStatus = bestStatus?.status ?? null;
+    const threadRef = bestThread?.threadRef ?? null;
     const status: DiscussionMemberStatus = running
       ? "running"
       : latestStatus === "failed"
@@ -3534,25 +3837,34 @@ export function discussionActiveMemberSummaries(input: {
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly discussionEnvironmentId: EnvironmentId;
   readonly runActive: boolean;
+  readonly discussionHistory?:
+    | Pick<DiscussionHistoryMeta, "memberLatestThreads">
+    | null
+    | undefined;
 }): DiscussionActiveMemberSummary[] {
+  const memberLatestThreads = input.discussionHistory?.memberLatestThreads;
   const overall = discussionMemberSummaries(
     input.allTimeline,
     input.participants,
     input.selections,
     input.discussionEnvironmentId,
     input.runActive,
+    memberLatestThreads ? { memberLatestThreads } : undefined,
   );
   const scopedTimeline = discussionViewItems(
     input.allTimeline,
     input.audience,
     input.participants.length,
   );
+  const activeScope =
+    input.audience === null ? "public" : [...input.audience].sort((a, b) => a - b).join(",");
   const scoped = discussionMemberSummaries(
     scopedTimeline,
     input.participants,
     input.selections,
     input.discussionEnvironmentId,
     input.runActive,
+    memberLatestThreads ? { memberLatestThreads, scope: activeScope } : undefined,
   );
   const isPublicView =
     input.audience === null || input.audience.length >= input.participants.length;
@@ -3667,6 +3979,101 @@ export function discussionSources(
       ),
     ];
   });
+}
+
+function discussionSourceFromMessage(
+  id: string,
+  turn: number,
+  message: DiscussionMessage,
+  memberCount: number,
+): DiscussionSource {
+  return {
+    id,
+    turn,
+    scope:
+      message.visibility === "independent"
+        ? `independent-${turn}`
+        : discussionMessageScopeKey(discussionMessageAudience(message, memberCount)),
+    author: null,
+    text: replaceComposerContextReferences(message.question, (entry) =>
+      (entry.kind === "file" || entry.kind === "image") &&
+      message.materials?.attachments.some((file) => file.name === entry.label)
+        ? ""
+        : entry.label,
+    ),
+    files: message.materials?.attachments ?? [],
+    context:
+      message.materials?.context?.records.filter(
+        (record) => record.kind !== "image" && record.kind !== "file",
+      ) ?? [],
+  };
+}
+
+export function discussionResolveReferencedSource(
+  id: string,
+  byId: ReadonlyMap<string, DiscussionSource>,
+  stepByName: ReadonlyMap<string, WorkflowStep>,
+  members: DiscussionInput["participants"],
+  discussionInput?: DiscussionInput | null | undefined,
+): DiscussionSource | null {
+  const direct = byId.get(id);
+  if (direct !== undefined) return direct;
+  if (id === discussionMessageStep(0) && discussionInput?.chat) {
+    const turn0Message: DiscussionMessage = {
+      ...(discussionInput.runtimeMode !== undefined
+        ? { runtimeMode: discussionInput.runtimeMode }
+        : {}),
+      ...discussionInput.chat,
+      question: discussionInput.question,
+      models: discussionInput.participants,
+    };
+    return discussionSourceFromMessage(id, 0, turn0Message, members.length);
+  }
+  const step = stepByName.get(id);
+  if (!step || step.status !== "completed") return null;
+  const msgMatch = /^message-(\d+)$/.exec(id);
+  if (msgMatch) {
+    const decoded = decodeMessage(step.result);
+    if (Option.isNone(decoded)) return null;
+    return discussionSourceFromMessage(id, Number(msgMatch[1]), decoded.value, members.length);
+  }
+  const replyMatch = /^reply-(\d+)-\d+-(\d+)$/.exec(id);
+  if (
+    replyMatch &&
+    typeof step.result === "string" &&
+    step.result.trim() &&
+    step.result.trim() !== DISCUSSION_PASS
+  ) {
+    const turn = Number(replyMatch[1]);
+    const member = Number(replyMatch[2]);
+    return {
+      id,
+      turn,
+      scope: "public",
+      author: members[member]?.name ?? "",
+      text: step.result,
+      files: [],
+      context: [],
+    };
+  }
+  return null;
+}
+
+export function discussionResolveReferencedQuote(
+  id: string,
+  quotes: ReadonlyMap<
+    string,
+    { readonly member: number; readonly step?: WorkflowStep | undefined }
+  >,
+  stepByName: ReadonlyMap<string, WorkflowStep>,
+): { readonly member: number; readonly step?: WorkflowStep | undefined } | null {
+  const direct = quotes.get(id);
+  if (direct !== undefined) return direct;
+  const replyMatch = /^reply-\d+-\d+-(\d+)$/.exec(id);
+  if (!replyMatch) return null;
+  const step = stepByName.get(id);
+  if (!step) return null;
+  return { member: Number(replyMatch[1]), step };
 }
 
 export function shareSelection(
@@ -4125,21 +4532,33 @@ export function discussionCompactMemberTarget(input: {
   readonly discussionEnvironmentId: EnvironmentId;
   readonly runActive: boolean;
   readonly memberIndex: number;
+  readonly audience?: ReadonlyArray<number> | null | undefined;
+  readonly discussionHistory?:
+    | Pick<DiscussionHistoryMeta, "memberLatestThreads">
+    | null
+    | undefined;
 }): DiscussionMemberSummary | null {
+  const memberLatestThreads = input.discussionHistory?.memberLatestThreads;
   const overall = discussionMemberSummaries(
     input.allTimeline,
     input.participants,
     input.selections,
     input.discussionEnvironmentId,
     input.runActive,
+    memberLatestThreads ? { memberLatestThreads } : undefined,
   )[input.memberIndex];
   if (!overall) return null;
+  const scopedScope =
+    input.audience !== undefined ? discussionMessageScopeKey(input.audience) : undefined;
   const scoped = discussionMemberSummaries(
     input.scopedTimeline,
     input.participants,
     input.selections,
     input.discussionEnvironmentId,
     input.runActive,
+    memberLatestThreads && scopedScope !== undefined
+      ? { memberLatestThreads, scope: scopedScope }
+      : undefined,
   )[input.memberIndex];
   const threadRef = scoped?.threadRef ?? null;
   if (threadRef === null) return null;
@@ -5488,7 +5907,14 @@ export interface DiscussionMemberMemoryEligibility {
 export function resolveDiscussionMemberMemoryEligibility(
   input: DiscussionInput,
   steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "threadId" | "turnId" | "result">>,
-  options?: { readonly throughTurn?: number | null | undefined },
+  options?: {
+    readonly throughTurn?: number | null | undefined;
+    readonly memberMemoryThreads?: ReadonlyArray<DiscussionMemberLatestThread> | null | undefined;
+    readonly discussionHistory?:
+      | Pick<DiscussionHistoryMeta, "memberLatestThreads" | "memberMemoryThreads">
+      | null
+      | undefined;
+  },
 ): ReadonlyMap<number, DiscussionMemberMemoryEligibility> {
   const roster = resolveDiscussionRoster(input.participants, steps);
   const results = new Map<number, DiscussionMemberMemoryEligibility>();
@@ -5569,6 +5995,50 @@ export function resolveDiscussionMemberMemoryEligibility(
       turnId: step.turnId?.trim() ? step.turnId : null,
     });
   }
+
+  const applyMemoryEntries = (
+    entries: ReadonlyArray<DiscussionMemberLatestThread> | null | undefined,
+    requireCompletedPublicFlag: boolean,
+  ) => {
+    if (!entries || entries.length === 0) return;
+    for (const entry of entries) {
+      if (entry.threadId === null) continue;
+      if (requireCompletedPublicFlag && entry.completedPublic !== true) continue;
+      if (!requireCompletedPublicFlag && entry.completedPublic === false) continue;
+      if (throughTurn !== undefined && throughTurn !== null && entry.turn > throughTurn) continue;
+      const existing = results.get(entry.member);
+      if (existing === undefined) continue;
+      const entryPass = entry.pass ?? 0;
+      if (
+        existing.eligible &&
+        existing.latestPublicTurn !== null &&
+        compareTurnPass(
+          entry.turn,
+          entryPass,
+          existing.latestPublicTurn,
+          existing.latestPublicPass ?? 0,
+        ) <= 0
+      ) {
+        continue;
+      }
+      results.set(entry.member, {
+        member: entry.member,
+        eligible: true,
+        latestPublicTurn: entry.turn,
+        latestPublicPass: entry.pass ?? null,
+        latestPublicStepName:
+          entry.pass !== undefined
+            ? discussionReplyStep(entry.turn, entry.pass, entry.member)
+            : null,
+        threadId: entry.threadId,
+        turnId: entry.turnId?.trim() ? entry.turnId : null,
+      });
+    }
+  };
+
+  applyMemoryEntries(options?.discussionHistory?.memberLatestThreads, true);
+  applyMemoryEntries(options?.discussionHistory?.memberMemoryThreads, false);
+  applyMemoryEntries(options?.memberMemoryThreads, false);
 
   return results;
 }
@@ -5977,8 +6447,22 @@ export function resolveDiscussionPublicTitle(input: {
   readonly runTitle: string;
   readonly publicTurns: ReadonlyArray<{ readonly turn: number; readonly question: string }>;
   readonly fallbackTitle?: string | undefined;
+  readonly discussionHistory?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined;
 }): string {
   const fallback = input.fallbackTitle?.trim() || "Multi-agent discussion";
+  if (input.discussionHistory && input.discussionHistory.turnIndex.length > 0) {
+    const firstPublic = input.discussionHistory.turnIndex.find(
+      (entry) => entry.visibility === "public" && entry.scope === "public",
+    );
+    const isTurn0Public = input.mode !== "chat" || firstPublic?.turn === 0;
+    if (isTurn0Public) {
+      return input.runTitle.trim() || fallback;
+    }
+    if (firstPublic !== undefined) {
+      return formatDiscussionPublicQuestionTitle(firstPublic.questionPreview) || fallback;
+    }
+    return fallback;
+  }
   const firstPublicTurn = input.publicTurns[0];
   const isTurn0Public = input.mode !== "chat" || firstPublicTurn?.turn === 0;
   if (isTurn0Public) {
@@ -5988,6 +6472,48 @@ export function resolveDiscussionPublicTitle(input: {
     return formatDiscussionPublicQuestionTitle(firstPublicTurn.question) || fallback;
   }
   return fallback;
+}
+
+export function selectDiscussionImplementationTargetTurn(
+  timeline: DiscussionTimeline,
+  steps: ReadonlyArray<WorkflowStep>,
+  participantCount?: number,
+  history?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined,
+): { readonly turn: number; readonly summary: DiscussionRoundSummary | null } | null {
+  let latestTimelineTurn: number | null = null;
+  for (let index = timeline.length - 1; index >= 0; index -= 1) {
+    const item = timeline[index]!;
+    if (
+      !isDiscussionPublicTurn(
+        item.message,
+        participantCount ?? item.message.members?.length ?? item.message.models.length,
+      )
+    ) {
+      continue;
+    }
+    latestTimelineTurn = item.turn;
+    break;
+  }
+  let latestIndexTurn: number | null = null;
+  if (history && history.turnIndex.length > 0) {
+    for (let index = history.turnIndex.length - 1; index >= 0; index -= 1) {
+      const entry = history.turnIndex[index]!;
+      if (entry.visibility === "public" && entry.scope === "public") {
+        latestIndexTurn = entry.turn;
+        break;
+      }
+    }
+  }
+  const targetTurn =
+    latestTimelineTurn !== null && latestIndexTurn !== null
+      ? Math.max(latestTimelineTurn, latestIndexTurn)
+      : (latestTimelineTurn ?? latestIndexTurn);
+  if (targetTurn === null) return null;
+  const summaryInfo = discussionTurnSummary(steps, targetTurn);
+  return {
+    turn: targetTurn,
+    summary: summaryInfo.status === "completed" ? summaryInfo.summary : null,
+  };
 }
 
 export function findDiscussionSourcesFromMessages(
@@ -6348,8 +6874,16 @@ export function formatDiscussionStageReviewAutoStopReason(
 
 export function effectiveDiscussionReviewTurns(
   steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>,
+  history?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined,
 ): ReadonlySet<number> {
   const valid = new Set<number>();
+  if (history?.turnIndex) {
+    for (const entry of history.turnIndex) {
+      if (entry.hasEffectiveReview === true) {
+        valid.add(entry.turn);
+      }
+    }
+  }
   for (const step of steps) {
     const match = /^reply-(\d+)-\d+-\d+$/.exec(step.name);
     if (match && step.status === "completed" && isDiscussionValidReplyText(step.result))

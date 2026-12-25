@@ -265,18 +265,26 @@ let markdownParser: ReturnType<typeof createMarkdownParser> | undefined;
 const FENCE_OPENER = /^(?:`{3,}|~{3,})/;
 const FENCE_CLOSER = /^[ \t>]*(`{3,}|~{3,})[ \t]*$/;
 
+type CodeRange = { start: number; end: number };
+
 // Parsed rather than matched: a fence ends with its list item or blockquote, and a four-space
 // indent is not one. Context extraction counts only closed fences: chips are appended at the end
 // of the prompt, and an unclosed fence above them would run to the end and silently drop their
 // context. Completion also treats a fence still being typed as code.
-function codeRanges(
+function parseMarkdownCodeRanges(
   markdown: string,
   mode: "fences" | "inline" | "completion" | "display" = "fences",
-) {
-  const ranges: Array<{ start: number; end: number }> = [];
+): {
+  readonly ranges: CodeRange[];
+  readonly fences: CodeRange[];
+  readonly inlineCode: CodeRange[];
+} {
+  const ranges: CodeRange[] = [];
+  const fences: CodeRange[] = [];
+  const inlineCode: CodeRange[] = [];
   const inline = mode !== "fences";
   if (mode !== "display" && !markdown.includes(inline ? "`" : "```") && !markdown.includes("~~~"))
-    return ranges;
+    return { ranges, fences, inlineCode };
   // Remark omits the leading BOM from its offsets.
   const sourceOffset = markdown.startsWith("\uFEFF") ? 1 : 0;
   const visit = (node: Nodes) => {
@@ -293,6 +301,12 @@ function codeRanges(
       if (position?.start.offset === undefined || position.end.offset === undefined) return;
       const start = position.start.offset + sourceOffset;
       const end = position.end.offset + sourceOffset;
+      if (node.type === "inlineCode") {
+        const range = { start, end };
+        ranges.push(range);
+        inlineCode.push(range);
+        return;
+      }
       if (node.type !== "code" || mode === "display") {
         ranges.push({ start, end });
         return;
@@ -313,7 +327,9 @@ function codeRanges(
         closer.length >= opener.length &&
         valueLines + 2 <= sourceLines
       ) {
-        ranges.push({ start, end });
+        const range = { start, end };
+        ranges.push(range);
+        fences.push(range);
       } else if (mode === "completion" && opener !== undefined) {
         // Include the end offset: the caret sits there while typing in the fence.
         ranges.push({ start, end: end + 1 });
@@ -323,7 +339,14 @@ function codeRanges(
     }
   };
   visit((markdownParser ??= createMarkdownParser()).parse(markdown));
-  return ranges;
+  return { ranges, fences, inlineCode };
+}
+
+function codeRanges(
+  markdown: string,
+  mode: "fences" | "inline" | "completion" | "display" = "fences",
+) {
+  return parseMarkdownCodeRanges(markdown, mode).ranges;
 }
 
 export function markdownLinkExclusionRanges(markdown: string) {
@@ -337,22 +360,47 @@ export function isInsideMarkdownCode(markdown: string, cursor: number): boolean 
   );
 }
 
-export function collectComposerContextReferences(
+function collectComposerContextReferencesInternal(
   text: string,
-): ComposerContextReferenceOccurrence[] {
+  collectInline: boolean,
+): {
+  readonly occurrences: ComposerContextReferenceOccurrence[];
+  readonly inlineCode: CodeRange[] | undefined;
+} {
   const occurrences: ComposerContextReferenceOccurrence[] = [];
-  if (!text.includes("](t3-context:")) return occurrences;
+  if (!text.includes("](t3-context:")) return { occurrences, inlineCode: undefined };
   const firstTicks = text.indexOf("```");
   const firstTildes = text.indexOf("~~~");
-  let fences: ReturnType<typeof codeRanges> | undefined;
+  const earliestFence =
+    firstTicks >= 0 && firstTildes >= 0
+      ? Math.min(firstTicks, firstTildes)
+      : Math.max(firstTicks, firstTildes);
+  // A closed Markdown fence requires a line break after its opener; single-line JSON payloads have none.
+  const canHaveClosedFence =
+    earliestFence >= 0 &&
+    (text.indexOf("\n", earliestFence) >= 0 || text.indexOf("\r", earliestFence) >= 0);
+  const hasBackticks = collectInline && text.includes("`");
+  let fences: CodeRange[] | undefined;
+  let inlineCode: CodeRange[] | undefined;
   let fenceIndex = 0;
   for (const match of text.matchAll(CONTEXT_LINK)) {
     const start = match.index;
     const end = start + match[0].length;
     // A closed fence must open before the link ends and close after it starts.
     // Links are ordered, so a missing closer rules out every later link too.
-    if ((firstTicks >= 0 && firstTicks < end) || (firstTildes >= 0 && firstTildes < end)) {
-      fences ??= text.includes("```", start) || text.includes("~~~", start) ? codeRanges(text) : [];
+    if (
+      canHaveClosedFence &&
+      ((firstTicks >= 0 && firstTicks < end) || (firstTildes >= 0 && firstTildes < end))
+    ) {
+      if (fences === undefined) {
+        if (text.includes("```", start) || text.includes("~~~", start)) {
+          const parsed = parseMarkdownCodeRanges(text, hasBackticks ? "inline" : "fences");
+          fences = parsed.fences;
+          if (hasBackticks) inlineCode = parsed.inlineCode;
+        } else {
+          fences = [];
+        }
+      }
       while (fenceIndex < fences.length && fences[fenceIndex]!.end <= start) fenceIndex += 1;
       if (fences[fenceIndex] !== undefined && end > fences[fenceIndex]!.start) continue;
     }
@@ -367,7 +415,13 @@ export function collectComposerContextReferences(
       end,
     });
   }
-  return occurrences;
+  return { occurrences, inlineCode };
+}
+
+export function collectComposerContextReferences(
+  text: string,
+): ComposerContextReferenceOccurrence[] {
+  return collectComposerContextReferencesInternal(text, false).occurrences;
 }
 
 export const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT =
@@ -602,27 +656,44 @@ export function projectComposerContextForProvider(input: {
   text: string;
   records: ReadonlyArray<ComposerContextRecord>;
 }): string {
-  const occurrences = collectComposerContextReferences(input.text);
+  const { occurrences, inlineCode: parsedInlineCode } = collectComposerContextReferencesInternal(
+    input.text,
+    true,
+  );
   if (occurrences.length === 0) return expandAssistantCitationsForProvider(input.text);
   const recordsById = new Map<ComposerContextId, ComposerContextRecord | undefined>();
   for (const record of input.records) {
     recordsById.set(record.contextId, recordsById.has(record.contextId) ? undefined : record);
   }
   // Drafts keep a chip the user wrapped in backticks; only an unbound link there is an example.
-  const inline = codeRanges(input.text, "inline");
+  const needsInlineScan = occurrences.some(
+    (occurrence) =>
+      !recordsById.has(occurrence.contextId) &&
+      occurrence.start > 0 &&
+      input.text.lastIndexOf("`", occurrence.start - 1) >= 0 &&
+      input.text.indexOf("`", occurrence.end) >= 0,
+  );
+  const inlineCode = needsInlineScan
+    ? (parsedInlineCode ?? parseMarkdownCodeRanges(input.text, "inline").inlineCode)
+    : [];
   const isExample = ({ contextId, start, end }: ComposerContextReferenceOccurrence) =>
-    !recordsById.has(contextId) && inline.some((code) => code.start <= start && end <= code.end);
-  const body = expandAssistantCitationsForProvider(
-    replaceComposerContextReferences(input.text, (occurrence) =>
-      isExample(occurrence)
+    !recordsById.has(contextId) &&
+    inlineCode.some((code) => code.start <= start && end <= code.end);
+  let replaced = "";
+  let cursor = 0;
+  for (const occurrence of occurrences) {
+    replaced +=
+      input.text.slice(cursor, occurrence.start) +
+      (isExample(occurrence)
         ? occurrence.source
         : formatComposerContextProviderMarker(
             recordsById.get(occurrence.contextId)?.kind ?? occurrence.kind,
             occurrence.label,
             occurrence.contextId,
-          ),
-    ),
-  );
+          ));
+    cursor = occurrence.end;
+  }
+  const body = expandAssistantCitationsForProvider(replaced + input.text.slice(cursor));
   const seen = new Set<ComposerContextId>();
   const entries: string[] = [];
   for (const occurrence of occurrences) {

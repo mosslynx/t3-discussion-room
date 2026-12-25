@@ -98,12 +98,10 @@ async function linkDiscussionImplementationWithRetry(input: {
       { label: "discussion link implementation", reportFailure: false },
     );
     if (result._tag === "Success") {
-      appAtomRegistry.refresh(
-        serverEnvironment.workflowRun({
-          environmentId: input.environmentId,
-          input: { runId: input.runId },
-        }),
-      );
+      serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+        environmentId: input.environmentId,
+        runId: input.runId,
+      });
       markRememberedDiscussionImplementationLinked(
         input.environmentId,
         input.threadId,
@@ -296,12 +294,10 @@ export async function reopenAndStageDiscussionReview(input: {
           input.resolve(msg("Could not reopen discussion.")),
       };
     }
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
   }
 
   stageDiscussionReviewHandoff({
@@ -342,12 +338,10 @@ export async function unlinkDiscussionImplementation(input: {
   );
   if (result._tag === "Success") {
     clearRememberedDiscussionImplementationSource(input.environmentId, input.threadId);
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
     return { ok: true };
   }
   return {
@@ -407,12 +401,10 @@ export async function cancelDiscussionStageReview(input: {
     { label: "discussion cancel stage review", reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
     return { ok: true };
   }
   return {
@@ -465,12 +457,10 @@ export async function rearmDiscussionStageReview(input: {
     { label: "discussion rearm stage review", reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
     return { ok: true };
   }
   return {
@@ -505,12 +495,10 @@ export async function rerunDiscussionStageReview(input: {
     { label: "discussion rerun stage review", reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
     return { ok: true };
   }
   return {
@@ -546,12 +534,10 @@ export async function resolveDiscussionStageReview(input: {
     { label: "discussion resolve stage review", reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
     return { ok: true };
   }
   return {
@@ -600,12 +586,10 @@ export async function startDiscussionAutopilot(input: {
     { label: "discussion start autopilot", reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
     return { ok: true };
   }
   if (isAtomCommandInterrupted(result)) {
@@ -650,12 +634,10 @@ export async function pauseDiscussionAutopilot(input: {
     { label: "discussion pause autopilot", reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
     return { ok: true };
   }
   return {
@@ -764,12 +746,10 @@ export async function resumeDiscussionAutopilot(input: {
     }),
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
     return { ok: true };
   }
   if (isAtomCommandInterrupted(result)) {
@@ -814,12 +794,10 @@ export async function stopDiscussionAutopilot(input: {
     { label: "discussion stop autopilot", reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
     return { ok: true };
   }
   return {
@@ -864,12 +842,10 @@ export async function updateDiscussionAutopilotRule(input: {
     { label: "discussion update autopilot rule", reportFailure: false },
   );
   if (result._tag === "Success") {
-    appAtomRegistry.refresh(
-      serverEnvironment.workflowRun({
-        environmentId: input.environmentId,
-        input: { runId: input.runId },
-      }),
-    );
+    serverEnvironment.refreshDiscussionRun(appAtomRegistry, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+    });
     return { ok: true };
   }
   if (isAtomCommandInterrupted(result)) {

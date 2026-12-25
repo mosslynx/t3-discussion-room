@@ -21,6 +21,7 @@ import {
   AuthOrchestrationOperateScope,
   indexDiscussionStageReviews,
   resolveEnvironmentMachineKind,
+  type DiscussionHistoryMeta,
   type DiscussionInput,
   type DiscussionStageReviewRecord,
   type EditorId,
@@ -120,7 +121,7 @@ import {
   discussionBranchSummaries,
   discussionCompactableMembers,
   discussionOutlineTurns,
-  discussionPublicBackground,
+  discussionPublicTurnCount,
   discussionRunningScopes,
   resolveDiscussionImplementationInheritanceMode,
   type DiscussionActiveMemberSummary,
@@ -187,6 +188,7 @@ export interface DiscussionRoomSidebarProps {
   readonly effortDisplay?: EffortDisplay | undefined;
   readonly timeline: DiscussionTimeline;
   readonly steps?: ReadonlyArray<WorkflowStep> | undefined;
+  readonly discussionHistory?: DiscussionHistoryMeta | null | undefined;
   readonly runStartedAt?: string | null | undefined;
   readonly activeTurn?: number | null | undefined;
   readonly onJumpToTarget?: ((target: DiscussionJumpTarget) => void) | undefined;
@@ -2116,7 +2118,11 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
     ? "bottom"
     : "right";
   const iconPopupAlign: "start" | "end" = isMobileDrawer ? "end" : "start";
-  const isStarted = props.isStarted ?? (props.timeline.length > 0 || props.runActive);
+  const isStarted =
+    props.isStarted ??
+    (props.timeline.length > 0 ||
+      (props.discussionHistory?.totalTurns ?? 0) > 0 ||
+      props.runActive);
   const defaultTab: "channels" | "members" = !isStarted && !props.loading ? "members" : "channels";
   const [activeTab, setActiveTab] = useState<"channels" | "members">(defaultTab);
   const [prevIsStarted, setPrevIsStarted] = useState(isStarted);
@@ -2525,6 +2531,7 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
     selections: props.selections,
     discussionEnvironmentId: props.environmentId,
     runActive: props.runActive,
+    discussionHistory: props.discussionHistory,
   });
   const removedMemberSet = new Set(props.removedMembers ?? []);
   const activeMemberSummaries = memberSummaries.filter(
@@ -2539,13 +2546,18 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   ).length;
   const isCompactingAny = (props.compactingMemberIndices?.size ?? 0) > 0;
   const hasAnyMemberThread = activeMemberSummaries.some((member) => member.threadRef !== null);
-  const branches = discussionBranchSummaries(props.timeline, props.members.length);
+  const branches = discussionBranchSummaries(
+    props.timeline,
+    props.members.length,
+    props.discussionHistory,
+  );
   const runningScopes = discussionRunningScopes(
     props.timeline,
     props.members.length,
     props.runActive,
+    props.discussionHistory,
   );
-  const publicCount = discussionPublicBackground(props.timeline).length;
+  const publicCount = discussionPublicTurnCount(props.timeline, props.discussionHistory);
   const isViewingImplementation = props.activeImplementationThreadId != null;
   const activeScope =
     props.audience === null ? "public" : [...props.audience].sort((a, b) => a - b).join(",");
@@ -2557,7 +2569,7 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
       : branches;
   const outlineTurns =
     activeTab === "channels" && props.steps
-      ? discussionOutlineTurns(props.timeline, props.steps, props.members)
+      ? discussionOutlineTurns(props.timeline, props.steps, props.members, props.discussionHistory)
       : [];
   const showToggleAllProcesses =
     (props.collapsibleProcessCount ?? 0) > 0 && props.onToggleAllProcesses !== undefined;

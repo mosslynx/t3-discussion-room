@@ -91,6 +91,7 @@ import {
   resolveDiscussionPublicTitle,
   resolveDiscussionSummaryAttribution,
   resolveNextDiscussionButtonRunId,
+  resolvePendingDiscussionShares,
   searchSidebarDiscussions,
   selectDiscussionImplementationTargetTurn,
   selectDiscussionRoomSearchParam,
@@ -4334,5 +4335,109 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     }
     const paddedEmpty = appendMissingStageVerdictBlockers(`  ${"P".repeat(6_000)}  `, []);
     expect(paddedEmpty!.length).toBeLessThanOrEqual(6_000);
+  });
+
+  it("preserves pending share snapshots across history collapse, keeps ID order, flags unresolved shares, and resolves bounded re-enable target turn", () => {
+    const chatInput = {
+      ...input,
+      mode: "chat" as const,
+      chat: { visibility: "public" as const, recipients: [0, 1], automatic: false, quotes: [] },
+    };
+    const turn2Source = {
+      id: "reply-2-0-0",
+      turn: 2,
+      scope: "public",
+      author: "Codex",
+      text: "Older insight from turn 2",
+      files: [],
+      context: [],
+    };
+    const turn14Source = {
+      id: "reply-14-0-1",
+      turn: 14,
+      scope: "public",
+      author: "AGY",
+      text: "Recent insight from turn 14",
+      files: [],
+      context: [],
+    };
+
+    // After collapsing earlier rounds, turn 2 leaves live `sources`, but its snapshot survives in exact ID order.
+    const collapsedResolved = resolvePendingDiscussionShares({
+      shareIds: ["reply-14-0-1", "reply-2-0-0", "message-0"],
+      sources: [turn14Source],
+      stepByName: new Map(),
+      snapshots: new Map([["reply-2-0-0", turn2Source]]),
+      members: chatInput.participants,
+      discussionInput: chatInput,
+      canFetchMissing: true,
+    });
+    expect(collapsedResolved.map((item) => [item.id, item.status, item.source?.turn])).toEqual([
+      ["reply-14-0-1", "resolved", 14],
+      ["reply-2-0-0", "resolved", 2],
+      ["message-0", "resolved", 0],
+    ]);
+
+    // Unresolved restored share without snapshot is marked loading (while fetchable) or failed (after failure / non-step id).
+    const unresolved = resolvePendingDiscussionShares({
+      shareIds: ["reply-3-0-0", "reply-4-0-0", "not-a-step"],
+      sources: [],
+      stepByName: new Map(),
+      members: chatInput.participants,
+      discussionInput: chatInput,
+      fetchStates: new Map([["reply-4-0-0", "failed"]]),
+      canFetchMissing: true,
+    });
+    expect(unresolved.map((item) => [item.id, item.status, item.source])).toEqual([
+      ["reply-3-0-0", "loading", null],
+      ["reply-4-0-0", "failed", null],
+      ["not-a-step", "failed", null],
+    ]);
+
+    // P2-6: selectDiscussionImplementationTargetTurn resolves latest public turn from turnIndex
+    // even when recent turns are private/unloaded from `timeline`.
+    const target = selectDiscussionImplementationTargetTurn([], [], chatInput.participants.length, {
+      turnIndex: [
+        {
+          turn: 0,
+          visibility: "public",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Root",
+          startedAt: "2026-06-01T10:00:00.000Z",
+          endedAt: "2026-06-01T10:01:00.000Z",
+          replyCount: 2,
+          hasSummary: false,
+          isRunning: false,
+        },
+        {
+          turn: 12,
+          visibility: "public",
+          scope: "public",
+          automatic: false,
+          questionPreview: "Latest public",
+          startedAt: "2026-06-01T10:12:00.000Z",
+          endedAt: "2026-06-01T10:13:00.000Z",
+          replyCount: 2,
+          hasSummary: true,
+          summaryStatus: "completed",
+          isRunning: false,
+        },
+        {
+          turn: 13,
+          visibility: "single",
+          audience: [0],
+          scope: "0",
+          automatic: false,
+          questionPreview: "Private follow-up",
+          startedAt: "2026-06-01T10:13:00.000Z",
+          endedAt: "2026-06-01T10:14:00.000Z",
+          replyCount: 1,
+          hasSummary: false,
+          isRunning: false,
+        },
+      ],
+    });
+    expect(target?.turn).toBe(12);
   });
 });

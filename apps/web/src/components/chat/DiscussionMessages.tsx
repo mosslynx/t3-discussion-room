@@ -41,6 +41,7 @@ import {
   stageReviewNeedsOverride,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { DiscussionHistoryViewState } from "@t3tools/client-runtime/state/discussion-history";
 import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { part, plural, T, useGT, useMessages } from "gt-react";
@@ -111,10 +112,13 @@ import {
   discussionBranchContext,
   discussionDefaultSummaryMember,
   discussionFindRevealTargets,
+  discussionInheritedContextCounts,
   discussionPlainSummary,
   discussionProcessCollapseDefault,
   discussionReplyChainPreview,
   discussionReplyTo,
+  discussionResolveReferencedQuote,
+  discussionResolveReferencedSource,
   discussionRunningScopes,
   discussionStepEnvironmentId,
   discussionStepTimestamp,
@@ -496,7 +500,9 @@ function DiscussionUserBubble({
   message,
   byId,
   quotes,
+  stepByName,
   members,
+  discussionInput,
 }: {
   environmentId: EnvironmentId;
   rowId: string;
@@ -504,7 +510,9 @@ function DiscussionUserBubble({
   message: DiscussionMessage;
   byId: ReadonlyMap<string, DiscussionSource>;
   quotes: ReadonlyMap<string, { member: number; step?: WorkflowStep | undefined }>;
+  stepByName: ReadonlyMap<string, WorkflowStep>;
   members: DiscussionInput["participants"];
+  discussionInput?: DiscussionInput | null | undefined;
 }) {
   const gt = useGT();
   const dragGestureRef = useRef<{
@@ -662,8 +670,20 @@ function DiscussionUserBubble({
         </div>
       ) : null}
       {message.shares?.map((id) => {
-        const source = byId.get(id);
-        if (!source) return null;
+        const source = discussionResolveReferencedSource(
+          id,
+          byId,
+          stepByName,
+          members,
+          discussionInput,
+        );
+        if (!source) {
+          return (
+            <p key={id} className="mb-2 border-l-2 pl-2 text-xs text-muted-foreground">
+              <T>Quoted from an earlier round</T>
+            </p>
+          );
+        }
         const summary = discussionPlainSummary(source.text);
         return (
           <details key={id} className="mb-2 border-l-2 pl-2">
@@ -708,8 +728,14 @@ function DiscussionUserBubble({
         </div>
       ) : null}
       {message.quotes.map((id) => {
-        const reply = quotes.get(id);
-        if (!reply || typeof reply.step?.result !== "string") return null;
+        const reply = discussionResolveReferencedQuote(id, quotes, stepByName);
+        if (!reply || typeof reply.step?.result !== "string") {
+          return (
+            <p key={id} className="mb-2 text-xs text-muted-foreground">
+              <T>Quoted from an earlier round</T>
+            </p>
+          );
+        }
         const summary = discussionPlainSummary(reply.step.result);
         return (
           <details key={id} className="mb-2 text-xs text-muted-foreground">
@@ -1561,6 +1587,11 @@ export function DiscussionMessages({
   onEditStageRevisions,
   onAcceptStageReview,
   onCancelStageReview,
+  historyView,
+  onLoadEarlier,
+  onRetryLoadEarlier,
+  onCollapseEarlier,
+  onLoadEarlierContext,
 }: {
   environmentId: EnvironmentId;
   workspaceRoot?: string | null | undefined;
@@ -1622,6 +1653,11 @@ export function DiscussionMessages({
     | undefined;
   onAcceptStageReview?: ((review: DiscussionStageReviewRecord) => void) | undefined;
   onCancelStageReview?: ((review: DiscussionStageReviewRecord) => void) | undefined;
+  historyView?: DiscussionHistoryViewState | undefined;
+  onLoadEarlier?: (() => void) | undefined;
+  onRetryLoadEarlier?: (() => void) | undefined;
+  onCollapseEarlier?: (() => void) | undefined;
+  onLoadEarlierContext?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -1674,6 +1710,13 @@ export function DiscussionMessages({
   const highlightTimerRef = useRef<number | null>(null);
   const scrollSpyFrameRef = useRef<number | null>(null);
   const collapseAnchorFrameRef = useRef<number | null>(null);
+  const prependAnchorRef = useRef<{
+    readonly scope: string;
+    readonly oldestTurnBefore: number | null;
+    readonly firstTurn: number | null;
+    readonly offsetTop: number | null;
+    readonly distanceFromBottom: number;
+  } | null>(null);
 
   const activeScope = audience === null ? "public" : [...audience].sort((a, b) => a - b).join(",");
   const stageReviewsByTurn = indexDiscussionStageReviews(data.steps).byTurn;
@@ -1813,6 +1856,7 @@ export function DiscussionMessages({
     allTimeline,
     members.length,
     data.run.endedAt === null,
+    data.discussionHistory,
   );
   const showCollapsedSidebarNav = !sidebarVisible && !isMobile;
   const otherScopeRunning = [...runningScopes].some((scope) => scope !== activeScope);
@@ -1967,29 +2011,105 @@ export function DiscussionMessages({
     });
   }, [syncScrollToBottom]);
 
+  const oldestVisibleTurn = timeline[0]?.turn ?? null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- preserves viewport scroll position synchronously before paint when earlier discussion rounds are prepended
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    if (!anchor) return;
+    if (anchor.scope !== activeScope) {
+      prependAnchorRef.current = null;
+      return;
+    }
+    const prepended =
+      oldestVisibleTurn !== null &&
+      (anchor.oldestTurnBefore === null || oldestVisibleTurn < anchor.oldestTurnBefore);
+    if (!prepended) {
+      if (!historyView?.loadingEarlier) {
+        prependAnchorRef.current = null;
+      }
+      return;
+    }
+    prependAnchorRef.current = null;
+    const container = view.current;
+    if (!container) return;
+    follow.current = false;
+    if (anchor.firstTurn !== null && anchor.offsetTop !== null) {
+      const target = container.querySelector<HTMLElement>(
+        `[data-discussion-turn="${anchor.firstTurn}"]`,
+      );
+      if (target) {
+        const containerTop = container.getBoundingClientRect().top;
+        const delta = target.getBoundingClientRect().top - containerTop - anchor.offsetTop;
+        if (Math.abs(delta) > 0.5) {
+          const nextScrollTop = Math.max(0, container.scrollTop + delta);
+          container.scrollTop = nextScrollTop;
+          lastTop.current = nextScrollTop;
+        }
+        return;
+      }
+    }
+    const fallbackScrollTop = Math.max(0, container.scrollHeight - anchor.distanceFromBottom);
+    container.scrollTop = fallbackScrollTop;
+    lastTop.current = fallbackScrollTop;
+  }, [activeScope, historyView?.loadingEarlier, oldestVisibleTurn]);
+
+  const capturePrependAnchor = () => {
+    cancelCollapseAnchor();
+    follow.current = false;
+    const container = view.current;
+    if (!container) return;
+    const containerTop = container.getBoundingClientRect().top;
+    const firstTurnNode = container.querySelector<HTMLElement>("[data-discussion-turn]");
+    let firstTurn: number | null = null;
+    let offsetTop: number | null = null;
+    if (firstTurnNode) {
+      const parsed = Number(firstTurnNode.dataset.discussionTurn);
+      if (Number.isInteger(parsed)) {
+        firstTurn = parsed;
+        offsetTop = firstTurnNode.getBoundingClientRect().top - containerTop;
+      }
+    }
+    prependAnchorRef.current = {
+      scope: activeScope,
+      oldestTurnBefore: oldestVisibleTurn,
+      firstTurn,
+      offsetTop,
+      distanceFromBottom: container.scrollHeight - container.scrollTop,
+    };
+  };
+
   const branchContext = discussionBranchContext(allTimeline, audience);
+  const inheritedCounts = discussionInheritedContextCounts(
+    allTimeline,
+    audience,
+    data.discussionHistory,
+  );
+  const unloadedBranchContextCount = inheritedCounts.unloadedTotal;
+  const totalBranchContextCount = inheritedCounts.total;
   const contextScopeKey = `${data.run.runId}:${activeScope}`;
-  const isBranchContextOpen = branchContext.length > 0 && openContextScopes.has(contextScopeKey);
+  const isBranchContextOpen = totalBranchContextCount > 0 && openContextScopes.has(contextScopeKey);
   const isAllBranchContextExpanded = expandedAllContextScopes.has(contextScopeKey);
-  const hiddenBranchContextCount =
+  const loadedHiddenBranchContextCount =
     !isAllBranchContextExpanded && branchContext.length > BRANCH_CONTEXT_RECENT_LIMIT
       ? branchContext.length - BRANCH_CONTEXT_RECENT_LIMIT
       : 0;
+  const hiddenBranchContextCount = loadedHiddenBranchContextCount + unloadedBranchContextCount;
   const visibleBranchContext =
-    hiddenBranchContextCount > 0
+    loadedHiddenBranchContextCount > 0
       ? branchContext.slice(-BRANCH_CONTEXT_RECENT_LIMIT)
       : branchContext;
-  const publicContextCount = branchContext.filter((item) => item.kind === "public").length;
-  const independentContextCount = branchContext.length - publicContextCount;
+  const publicContextCount = inheritedCounts.publicCount;
+  const independentContextCount = inheritedCounts.independentCount;
   const privateMemberName =
     audience !== null && audience.length === 1 ? (members[audience[0]!]?.name ?? "") : "";
   const branchContextSummary =
     publicContextCount > 0 && independentContextCount > 0
       ? gt`${plural(
-          { total: branchContext.length },
+          { total: totalBranchContextCount },
           {
-            one: part`Inherited context (${{ total: branchContext.length }} round · ${{ publicCount: publicContextCount }} public, ${{ independentCount: independentContextCount }} independent)`,
-            other: part`Inherited context (${{ total: branchContext.length }} rounds · ${{ publicCount: publicContextCount }} public, ${{ independentCount: independentContextCount }} independent)`,
+            one: part`Inherited context (${{ total: totalBranchContextCount }} round · ${{ publicCount: publicContextCount }} public, ${{ independentCount: independentContextCount }} independent)`,
+            other: part`Inherited context (${{ total: totalBranchContextCount }} rounds · ${{ publicCount: publicContextCount }} public, ${{ independentCount: independentContextCount }} independent)`,
           },
         )}`
       : independentContextCount > 0
@@ -2026,6 +2146,9 @@ export function DiscussionMessages({
       next.add(contextScopeKey);
       return next;
     });
+    if (unloadedBranchContextCount > 0) {
+      onLoadEarlierContext?.();
+    }
   };
 
   const updateProcessOpenOverrides = (
@@ -2141,7 +2264,7 @@ export function DiscussionMessages({
     );
   };
 
-  const totalRounds = allTimeline.length;
+  const totalRounds = data.discussionHistory?.totalTurns ?? allTimeline.length;
   let roundProgressLabel: string | null = null;
   if (audience === null && showCollapsedSidebarNav && totalRounds > 0) {
     let effectiveActiveTurn: number | null = null;
@@ -2314,7 +2437,76 @@ export function DiscussionMessages({
           <MarkdownFindContext value={findActive}>
             <DiscussionMentionMembersContext value={members}>
               <div className="flex min-h-full w-full min-w-0 flex-col gap-6 py-4">
-                {audience !== null && branchContext.length > 0 ? (
+                {historyView?.hasBoundedHistory &&
+                (historyView.hasMoreEarlier ||
+                  historyView.expanded ||
+                  historyView.earlierError !== null) ? (
+                  <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col items-center gap-1.5">
+                    {historyView.hasMoreEarlier && onLoadEarlier ? (
+                      <button
+                        type="button"
+                        data-discussion-load-earlier=""
+                        disabled={historyView.loadingEarlier}
+                        onClick={() => {
+                          capturePrependAnchor();
+                          onLoadEarlier();
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-3 py-1.5 text-muted-foreground text-xs hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default"
+                      >
+                        <span aria-hidden="true" className="h-px flex-1 bg-border/70" />
+                        <span className="shrink-0">
+                          {historyView.loadingEarlier
+                            ? gt`Loading earlier rounds…`
+                            : historyView.unloadedEarlierCount > 0
+                              ? gt`${plural(
+                                  { count: historyView.unloadedEarlierCount },
+                                  {
+                                    one: part`Load earlier (${{ count: historyView.unloadedEarlierCount }} round)`,
+                                    other: part`Load earlier (${{ count: historyView.unloadedEarlierCount }} rounds)`,
+                                  },
+                                )}`
+                              : gt`Load earlier rounds`}
+                        </span>
+                        <span aria-hidden="true" className="h-px flex-1 bg-border/70" />
+                      </button>
+                    ) : null}
+                    {historyView.earlierError !== null ? (
+                      <div className="flex flex-wrap items-center justify-center gap-1.5">
+                        <p role="status" className="text-center text-xs text-muted-foreground">
+                          <T>Could not load earlier rounds.</T>
+                        </p>
+                        {onRetryLoadEarlier || onLoadEarlier ? (
+                          <Button
+                            size="xs"
+                            variant="ghost-muted"
+                            disabled={historyView.loadingEarlier}
+                            onClick={() => {
+                              capturePrependAnchor();
+                              (onRetryLoadEarlier ?? onLoadEarlier)?.();
+                            }}
+                          >
+                            <T>Retry</T>
+                          </Button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {historyView.expanded && !historyView.loadingEarlier && onCollapseEarlier ? (
+                      <Button
+                        size="xs"
+                        variant="ghost-muted"
+                        data-discussion-collapse-earlier=""
+                        onClick={() => {
+                          cancelCollapseAnchor();
+                          prependAnchorRef.current = null;
+                          onCollapseEarlier();
+                        }}
+                      >
+                        <T>Collapse earlier rounds</T>
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
+                {audience !== null && totalBranchContextCount > 0 ? (
                   <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col gap-5">
                     <div className="flex w-full min-w-0 items-center gap-3">
                       <div className="h-px flex-1 bg-border/60" aria-hidden />
@@ -2519,11 +2711,15 @@ export function DiscussionMessages({
                     ) : null}
                   </div>
                 ) : null}
-                {audience !== null && viewTimeline.length === 0 && !isBranchContextOpen ? (
+                {audience !== null &&
+                viewTimeline.length === 0 &&
+                !isBranchContextOpen &&
+                !historyView?.loadingEarlier &&
+                !historyView?.hasMoreEarlier ? (
                   <div className="mx-auto flex w-full max-w-md flex-col items-center gap-1.5 py-8 text-center text-xs text-muted-foreground">
                     <LockKeyholeIcon className="size-4 text-muted-foreground/60" aria-hidden />
                     <p className="leading-relaxed">
-                      {branchContext.length > 0 ? (
+                      {totalBranchContextCount > 0 ? (
                         <T>
                           This view inherits the context shown above. Messages here stay private to
                           you and the selected members and will not flow back into the public
@@ -3585,7 +3781,9 @@ export function DiscussionMessages({
                                 message={message}
                                 byId={byId}
                                 quotes={quotes}
+                                stepByName={stepByName}
                                 members={members}
+                                discussionInput={data.discussion}
                               />
                             </div>
                           </div>
@@ -3840,7 +4038,9 @@ export function DiscussionMessages({
                                 message={message}
                                 byId={byId}
                                 quotes={quotes}
+                                stepByName={stepByName}
                                 members={members}
+                                discussionInput={data.discussion}
                               />
                             </div>
                           )}

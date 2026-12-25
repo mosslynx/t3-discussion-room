@@ -19,6 +19,7 @@ import {
   type DiscussionAutopilotImplementerConfig,
   type DiscussionAutopilotRecord,
   type DiscussionAutopilotResumePreflightResult,
+  type DiscussionHistoryMeta,
   type DiscussionInput,
   type DiscussionStageReviewFollowUps,
   type EnvironmentId,
@@ -106,6 +107,10 @@ export interface DiscussionAutopilotDialogProps {
   readonly runId: string | null;
   readonly discussionInput: DiscussionInput | null;
   readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly discussionHistory?:
+    | Pick<DiscussionHistoryMeta, "memberLatestThreads">
+    | null
+    | undefined;
   readonly threadsById?: ReadonlyMap<ThreadId, DiscussionImplementationThreadShell> | undefined;
   readonly members: DiscussionInput["participants"];
   readonly activeMemberIndices: ReadonlyArray<number>;
@@ -383,7 +388,9 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
 
   const memberMemoryEligibility =
     supportsDiscussionMemberFork && props.discussionInput
-      ? resolveDiscussionMemberMemoryEligibility(props.discussionInput, props.steps)
+      ? resolveDiscussionMemberMemoryEligibility(props.discussionInput, props.steps, {
+          discussionHistory: props.discussionHistory,
+        })
       : null;
   const selectedMember =
     selectedMemberIndex !== null ? props.members[selectedMemberIndex] : undefined;

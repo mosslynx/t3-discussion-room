@@ -78,6 +78,7 @@ import {
   DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
   discussionAudienceOf,
+  discussionSummaryStep,
   indexDiscussionStageReviews,
   isDiscussionArchived,
   isRuntimeModeAbove,
@@ -89,6 +90,7 @@ import {
   ThreadId,
   type ComposerContextRecord,
   type DiscussionContextRecord,
+  type DiscussionHistoryMeta,
   type DiscussionImplementationInheritanceMode,
   type DiscussionImplementationInheritedFrom,
   type DiscussionImplementationStartPointResult,
@@ -1127,8 +1129,7 @@ export interface DiscussionDestructiveSnapshot {
   readonly status: WorkflowRun["status"];
   readonly detail: string | null;
   readonly updatedAt: string;
-  readonly stepCount: number;
-  readonly turnCount: number;
+  readonly totalTurns: number;
   readonly isActive: boolean;
   readonly isArchived: boolean;
   readonly queueFingerprint: string;
@@ -1150,14 +1151,14 @@ function completedMessageTurnCount(
 export function discussionDestructiveStateSnapshot(detail: {
   readonly run: Pick<WorkflowRun, "status" | "detail" | "updatedAt" | "endedAt" | "tags">;
   readonly steps?: ReadonlyArray<{ readonly name: string; readonly status: string }>;
+  readonly discussionHistory?: Pick<DiscussionHistoryMeta, "totalTurns"> | null | undefined;
   readonly queuedDiscussion?: WorkflowRunDetail["queuedDiscussion"] | null;
 }): DiscussionDestructiveSnapshot {
   return {
     status: detail.run.status,
     detail: detail.run.detail ?? null,
     updatedAt: detail.run.updatedAt,
-    stepCount: detail.steps?.length ?? 0,
-    turnCount: completedMessageTurnCount(detail.steps),
+    totalTurns: detail.discussionHistory?.totalTurns ?? completedMessageTurnCount(detail.steps),
     isActive: isDiscussionRunActiveForArchive(detail.run),
     isArchived: isDiscussionArchived(detail.run),
     queueFingerprint: queuedDiscussionFingerprint(detail.queuedDiscussion),
@@ -1169,6 +1170,7 @@ export function isDestructiveSnapshotUnchanged(
   live: {
     readonly run: Pick<WorkflowRun, "status" | "detail" | "updatedAt" | "endedAt" | "tags">;
     readonly steps?: ReadonlyArray<{ readonly name: string; readonly status: string }>;
+    readonly discussionHistory?: Pick<DiscussionHistoryMeta, "totalTurns"> | null | undefined;
     readonly queuedDiscussion?: WorkflowRunDetail["queuedDiscussion"] | null;
   },
 ): boolean {
@@ -1177,8 +1179,7 @@ export function isDestructiveSnapshotUnchanged(
     expected.status === current.status &&
     expected.detail === current.detail &&
     expected.updatedAt === current.updatedAt &&
-    expected.stepCount === current.stepCount &&
-    expected.turnCount === current.turnCount &&
+    expected.totalTurns === current.totalTurns &&
     expected.isActive === current.isActive &&
     expected.isArchived === current.isArchived &&
     expected.queueFingerprint === current.queueFingerprint
@@ -2406,9 +2407,10 @@ export function formatDiscussionImplementationLabel(
 export function isDiscussionImplementationReviewed(
   impl: Pick<DiscussionLinkableImplementation, "link">,
   steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>,
+  history?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined,
 ): boolean {
   const linkedTime = Date.parse(impl.link.linkedAt);
-  const effective = effectiveDiscussionReviewTurns(steps);
+  const effective = effectiveDiscussionReviewTurns(steps, history);
   for (const step of steps) {
     const match = /^review-(\d+)$/.exec(step.name);
     if (!match || step.status !== "completed") continue;
@@ -2462,6 +2464,7 @@ export type DiscussionTopStripState<TBranch = { readonly audience: ReadonlyArray
 export function resolveDiscussionTopStrip<TBranch>(input: {
   readonly implementations: ReadonlyArray<DiscussionLinkableImplementation>;
   readonly steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>;
+  readonly discussionHistory?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined;
   readonly audience: DiscussionAudience;
   readonly runningBackgroundBranch: TBranch | null;
 }): DiscussionTopStripState<TBranch> {
@@ -2482,7 +2485,7 @@ export function resolveDiscussionTopStrip<TBranch>(input: {
     (item) =>
       item.isLive &&
       item.status === "ready" &&
-      !isDiscussionImplementationReviewed(item, input.steps),
+      !isDiscussionImplementationReviewed(item, input.steps, input.discussionHistory),
   );
   if (readyUnreviewed) {
     return { kind: "impl-ready", implementation: readyUnreviewed };
@@ -2565,6 +2568,8 @@ export function resolveDiscussionPublicTurns(
 
 export type DiscussionMemberMemoryToggleReason =
   | "eligible"
+  | "loading"
+  | "error"
   | "ineligible-member"
   | "custom-model"
   | "no-member";
@@ -2574,7 +2579,85 @@ export interface DiscussionMemberMemoryToggleState {
   readonly eligible: boolean;
   readonly effectiveInheritMemberMemory: boolean;
   readonly disabled: boolean;
+  readonly blocksSubmit: boolean;
   readonly reason: DiscussionMemberMemoryToggleReason;
+}
+
+export function needsHistoricalDiscussionMemberMemory(input: {
+  readonly discussionHistory?:
+    | Pick<DiscussionHistoryMeta, "loadedTurns" | "turnIndex" | "hasMoreEarlier">
+    | null
+    | undefined;
+  readonly throughTurn: number;
+}): boolean {
+  const history = input.discussionHistory;
+  if (!history) return false;
+  if (history.turnIndex.length > 0) {
+    const loadedSet = new Set(history.loadedTurns);
+    return history.turnIndex.some(
+      (entry) =>
+        entry.turn <= input.throughTurn &&
+        entry.visibility === "public" &&
+        entry.scope === "public" &&
+        !loadedSet.has(entry.turn),
+    );
+  }
+  return history.hasMoreEarlier;
+}
+
+export function needsDiscussionTurnLoadForImplement(input: {
+  readonly targetTurn: number;
+  readonly summaryMarkdownOption?: string | null | undefined;
+  readonly resolveStageReviewId?: string | null | undefined;
+  readonly steps: ReadonlyArray<
+    Pick<WorkflowStep, "name" | "status" | "result"> & {
+      readonly startedAt?: string | undefined;
+      readonly endedAt?: string | null | undefined;
+    }
+  >;
+  readonly discussionHistory?:
+    | Pick<DiscussionHistoryMeta, "loadedTurns" | "turnIndex">
+    | null
+    | undefined;
+}): boolean {
+  const history = input.discussionHistory;
+  if (!history || history.turnIndex.length === 0) return false;
+  const indexEntry = history.turnIndex.find((entry) => entry.turn === input.targetTurn);
+  if (!indexEntry) return false;
+  const summaryName = discussionSummaryStep(input.targetTurn);
+  const summaryStep = input.steps.find((step) => step.name === summaryName);
+  const hasSummaryOption =
+    typeof input.summaryMarkdownOption === "string" &&
+    input.summaryMarkdownOption.trim().length > 0;
+  const expectedExists = indexEntry.summaryStatus !== undefined || indexEntry.hasSummary;
+  if (!expectedExists) {
+    if (summaryStep !== undefined || hasSummaryOption) {
+      return true;
+    }
+  } else {
+    if (summaryStep === undefined) {
+      return true;
+    }
+    if (indexEntry.summaryStatus !== undefined && summaryStep.status !== indexEntry.summaryStatus) {
+      return true;
+    }
+    if (indexEntry.hasSummary && summaryStep.status !== "completed") {
+      return true;
+    }
+    if (indexEntry.summaryUpdatedAt !== undefined) {
+      const cachedUpdatedAt = summaryStep.endedAt ?? summaryStep.startedAt ?? null;
+      if (cachedUpdatedAt !== indexEntry.summaryUpdatedAt) {
+        return true;
+      }
+    }
+  }
+  if (hasSummaryOption) {
+    return false;
+  }
+  if (input.resolveStageReviewId && !history.loadedTurns.includes(input.targetTurn)) {
+    return true;
+  }
+  return false;
 }
 
 export function resolveDiscussionMemberMemoryToggleState(input: {
@@ -2582,6 +2665,8 @@ export function resolveDiscussionMemberMemoryToggleState(input: {
   readonly customModelSelection: ModelSelection | null;
   readonly inheritMemberMemory: boolean;
   readonly eligibility: ReadonlyMap<number, DiscussionMemberMemoryEligibility>;
+  readonly loading?: boolean | undefined;
+  readonly error?: string | null | undefined;
 }): DiscussionMemberMemoryToggleState {
   if (input.customModelSelection !== null) {
     return {
@@ -2589,6 +2674,7 @@ export function resolveDiscussionMemberMemoryToggleState(input: {
       eligible: false,
       effectiveInheritMemberMemory: false,
       disabled: true,
+      blocksSubmit: false,
       reason: "custom-model",
     };
   }
@@ -2598,16 +2684,38 @@ export function resolveDiscussionMemberMemoryToggleState(input: {
       eligible: false,
       effectiveInheritMemberMemory: false,
       disabled: true,
+      blocksSubmit: false,
       reason: "no-member",
     };
   }
   const eligible = input.eligibility.get(input.selectedMemberIndex)?.eligible === true;
+  if (!eligible && input.loading === true) {
+    return {
+      selectedMemberIndex: input.selectedMemberIndex,
+      eligible: false,
+      effectiveInheritMemberMemory: input.inheritMemberMemory,
+      disabled: false,
+      blocksSubmit: input.inheritMemberMemory,
+      reason: "loading",
+    };
+  }
+  if (!eligible && typeof input.error === "string" && input.error.trim().length > 0) {
+    return {
+      selectedMemberIndex: input.selectedMemberIndex,
+      eligible: false,
+      effectiveInheritMemberMemory: input.inheritMemberMemory,
+      disabled: false,
+      blocksSubmit: input.inheritMemberMemory,
+      reason: "error",
+    };
+  }
   if (!eligible) {
     return {
       selectedMemberIndex: input.selectedMemberIndex,
       eligible: false,
       effectiveInheritMemberMemory: false,
       disabled: true,
+      blocksSubmit: false,
       reason: "ineligible-member",
     };
   }
@@ -2616,6 +2724,7 @@ export function resolveDiscussionMemberMemoryToggleState(input: {
     eligible: true,
     effectiveInheritMemberMemory: input.inheritMemberMemory,
     disabled: false,
+    blocksSubmit: false,
     reason: "eligible",
   };
 }
@@ -3347,14 +3456,25 @@ export function nextCustomFollowUpsDraft(raw: string): string | null {
 export function selectDiscussionImplementationTargetTurn(input: {
   readonly publicTurns: ReadonlyArray<Pick<DiscussionTurn, "turn">>;
   readonly requestedTurn?: number | null | undefined;
+  readonly discussionHistory?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined;
 }): number | null {
-  if (input.publicTurns.length === 0) return null;
+  const indexPublicTurns =
+    input.discussionHistory?.turnIndex.filter(
+      (entry) => entry.visibility === "public" && entry.scope === "public",
+    ) ?? [];
+  if (input.publicTurns.length === 0 && indexPublicTurns.length === 0) return null;
   if (input.requestedTurn !== undefined && input.requestedTurn !== null) {
-    return input.publicTurns.some((item) => item.turn === input.requestedTurn)
+    return input.publicTurns.some((item) => item.turn === input.requestedTurn) ||
+      indexPublicTurns.some((entry) => entry.turn === input.requestedTurn)
       ? input.requestedTurn
       : null;
   }
-  return input.publicTurns.at(-1)?.turn ?? null;
+  const latestLoaded = input.publicTurns.at(-1)?.turn ?? null;
+  const latestIndexed = indexPublicTurns.at(-1)?.turn ?? null;
+  if (latestLoaded !== null && latestIndexed !== null) {
+    return Math.max(latestLoaded, latestIndexed);
+  }
+  return latestLoaded ?? latestIndexed;
 }
 
 export interface DiscussionSourceCandidate {
@@ -3476,7 +3596,11 @@ export function verifyDiscussionImplementationSource(input: {
       ? resolveDiscussionRoster(input.detail.discussion.participants, input.detail.steps)
       : null;
     const timeline = input.detail.discussion
-      ? discussionTimeline(input.detail.discussion, input.detail.steps)
+      ? discussionTimeline(
+          input.detail.discussion,
+          input.detail.steps,
+          input.detail.discussionHistory,
+        )
       : [];
     const publicTurns = resolveDiscussionPublicTurns(timeline, roster?.participants.length ?? 0);
     const publicTitle = resolveDiscussionPublicTitle({
@@ -3487,6 +3611,7 @@ export function verifyDiscussionImplementationSource(input: {
         question: item.message.question,
       })),
       fallbackTitle: input.fallbackTitle,
+      discussionHistory: input.detail.discussionHistory,
     });
     const implementerLabel =
       matchedLink.label?.trim() ||
@@ -3527,7 +3652,11 @@ export function verifyDiscussionImplementationSource(input: {
             stageReview.reviewId,
           )
         : [];
-    const stageReviewTurn = publicTurns.at(-1)?.turn ?? matchedLink.turn;
+    const stageReviewTurn =
+      selectDiscussionImplementationTargetTurn({
+        publicTurns,
+        discussionHistory: input.detail.discussionHistory,
+      }) ?? matchedLink.turn;
 
     return {
       environmentId: candidate.environmentId,
