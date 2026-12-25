@@ -315,6 +315,7 @@ object AgentNotifications {
   private const val STORE = "t3-agent-notifications"
   private const val LOCAL_STORE = "t3-local-agent-notifications"
   private const val ACTIVITY_CHANNEL = "agent-activity"
+  private const val LOCAL_ACTIVITY_CHANNEL = "local-agent-activity"
   private const val ALERT_CHANNEL = "agent-alerts"
   private const val ACTIVITY_TAG = "t3-agent-activity"
   private const val ALERT_TAG = "t3-agent-alert"
@@ -786,7 +787,7 @@ object AgentNotifications {
     val openTarget = contentIntent(context, scheme, data["activity_path"], LOCAL_ACTIVITY_ID)
     // Android 16 Live Updates are strictly for ongoing activities; finished cards stay standard.
     val ongoing = active
-    val builder = base(context, ACTIVITY_CHANNEL)
+    val builder = base(context, LOCAL_ACTIVITY_CHANNEL)
       .setOngoing(ongoing).setAutoCancel(!ongoing).setOnlyAlertOnce(true).setSilent(true)
       .setTimeoutAfter(remainingMs)
       .setColorized(false)
@@ -859,6 +860,17 @@ object AgentNotifications {
 
   private fun channels(context: Context) {
     if (Build.VERSION.SDK_INT >= 26) {
+      // Local activity uses silent IMPORTANCE_DEFAULT so OEM ROMs (e.g. HyperOS) do not
+      // fold ongoing cards into unimportant notifications while keeping them silent.
+      val localActivityChannel = NotificationChannel(
+        LOCAL_ACTIVITY_CHANNEL,
+        "Live agent activity",
+        NotificationManager.IMPORTANCE_DEFAULT
+      ).apply {
+        setSound(null, null)
+        enableVibration(false)
+        enableLights(false)
+      }
       manager(context).createNotificationChannels(
         listOf(
           NotificationChannel(ALERT_CHANNEL, "Agent alerts", NotificationManager.IMPORTANCE_HIGH),
@@ -867,6 +879,7 @@ object AgentNotifications {
             "Ongoing agent activity",
             NotificationManager.IMPORTANCE_LOW
           ),
+          localActivityChannel,
         )
       )
     }
@@ -875,12 +888,10 @@ object AgentNotifications {
   private fun base(context: Context, channel: String): NotificationCompat.Builder =
     NotificationCompat.Builder(context, channel)
       .setPriority(
-        if (channel ==
-          ALERT_CHANNEL
-        ) {
-          NotificationCompat.PRIORITY_HIGH
-        } else {
-          NotificationCompat.PRIORITY_LOW
+        when (channel) {
+          ALERT_CHANNEL -> NotificationCompat.PRIORITY_HIGH
+          LOCAL_ACTIVITY_CHANNEL -> NotificationCompat.PRIORITY_DEFAULT
+          else -> NotificationCompat.PRIORITY_LOW
         }
       )
       .setDefaults(if (channel == ALERT_CHANNEL) Notification.DEFAULT_ALL else 0)

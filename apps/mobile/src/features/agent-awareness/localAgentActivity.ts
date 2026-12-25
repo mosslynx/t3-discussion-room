@@ -16,6 +16,7 @@ import type { MessageResolver } from "../../i18n/messages";
 const TERMINAL_RETENTION_MS = 3 * 60 * 1000;
 const RUNNING_LIFETIME_MS = 2 * 60 * 60 * 1000;
 const MAX_ACTIVITY_ROWS = 5;
+const DISCUSSION_IDLE_MESSAGE_WAIT = /^message-\d+$/;
 
 export type LocalActivityPhase =
   | "starting"
@@ -280,15 +281,27 @@ function classifyThreadPhase(
   return "idle";
 }
 
+function isDiscussionRunRunning(run: Pick<WorkflowRun, "status" | "detail">): boolean {
+  if (run.status === "running") return true;
+  if (run.status === "waiting") {
+    const detail = run.detail?.trim() ?? "";
+    return detail.length > 0 && !DISCUSSION_IDLE_MESSAGE_WAIT.test(detail);
+  }
+  return false;
+}
+
 function classifyDiscussionPhase(input: {
   readonly run: WorkflowRun;
   readonly hasMemberApproval: boolean;
   readonly hasMemberInput: boolean;
+  readonly hasMemberRunning: boolean;
+  readonly hasMemberStarting: boolean;
 }): LocalActivityPhase | "idle" | "cancelled" {
   if (input.hasMemberApproval) return "waiting_for_approval";
   if (input.hasMemberInput || input.run.status === "paused") return "waiting_for_input";
-  if (input.run.status === "running") return "running";
   if (input.run.status === "stopped" || input.run.status === "cancelled") return "cancelled";
+  if (isDiscussionRunRunning(input.run) || input.hasMemberRunning) return "running";
+  if (input.hasMemberStarting) return "starting";
   return "idle";
 }
 
@@ -333,6 +346,8 @@ export function reconcileLocalAgentActivity(
 
   const discussionApprovalKeys = new Set<string>();
   const discussionInputKeys = new Set<string>();
+  const discussionRunningKeys = new Set<string>();
+  const discussionStartingKeys = new Set<string>();
   const removedKeys = new Set<string>();
   const observedItems: ObservedItem[] = [];
   const isEnvEnabled = (envId: EnvironmentId) =>
@@ -397,8 +412,11 @@ export function reconcileLocalAgentActivity(
     }
     if (shell.workflowRun?.discussion === true) {
       const runKey = `${shell.environmentId}\0${shell.workflowRun.runId}`;
-      if (shell.hasPendingApprovals) discussionApprovalKeys.add(runKey);
-      if (shell.hasPendingUserInput) discussionInputKeys.add(runKey);
+      const memberPhase = classifyThreadPhase(shell);
+      if (memberPhase === "waiting_for_approval") discussionApprovalKeys.add(runKey);
+      else if (memberPhase === "waiting_for_input") discussionInputKeys.add(runKey);
+      else if (memberPhase === "running") discussionRunningKeys.add(runKey);
+      else if (memberPhase === "starting") discussionStartingKeys.add(runKey);
       continue;
     }
 
@@ -452,15 +470,19 @@ export function reconcileLocalAgentActivity(
       explicitThreadReadiness && !currentReadyThreadEnvs.has(entry.environmentId);
     const hasMemberApproval = discussionApprovalKeys.has(runKey);
     const hasMemberInput = discussionInputKeys.has(runKey);
+    const hasMemberRunning = discussionRunningKeys.has(runKey);
+    const hasMemberStarting = discussionStartingKeys.has(runKey);
     let phase = classifyDiscussionPhase({
       run: entry.run,
       hasMemberApproval,
       hasMemberInput,
+      hasMemberRunning,
+      hasMemberStarting,
     });
     let phaseFromThreadSignal = hasMemberApproval || hasMemberInput;
     if (
       threadSignalsUnavailable &&
-      entry.run.status === "running" &&
+      isDiscussionRunRunning(entry.run) &&
       prevTracked?.phaseFromThreadSignal === true &&
       (prevTracked.phase === "waiting_for_approval" || prevTracked.phase === "waiting_for_input")
     ) {
@@ -711,8 +733,19 @@ export function reconcileLocalAgentActivity(
       : (!explicitThreadReadiness || currentReadyThreadEnvs.size > 0) &&
         (!explicitDiscussionReadiness || currentReadyDiscussionEnvs.size > 0));
 
+  const anyHydratedEnvReconnecting =
+    (explicitThreadReadiness &&
+      [...previous.hydratedThreadEnvironments].some(
+        (envId) => isEnvEnabled(envId) && !currentReadyThreadEnvs.has(envId),
+      )) ||
+    (explicitDiscussionReadiness &&
+      [...previous.hydratedDiscussionEnvironments].some(
+        (envId) => isEnvEnabled(envId) && !currentReadyDiscussionEnvs.has(envId),
+      ));
+
   const activityChanged =
     activitySignature !== previous.lastActivitySignature &&
+    !(topRow === null && anyHydratedEnvReconnecting) &&
     (previous.lastActivitySignature !== null || topRow !== null || initialSnapshotComplete);
 
   const deliveries: Array<LocalAgentActivityDelivery> = [];

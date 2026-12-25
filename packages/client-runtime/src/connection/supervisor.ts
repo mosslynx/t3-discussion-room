@@ -68,6 +68,7 @@ const QUICK_CONNECTION_PROBE_TIMEOUT = "3 seconds";
 // After a long suspension pooled connections are often dead too, so the host
 // check can hang with the socket. A replacement is cheaper than the wait.
 const LONG_RESUME_PROBE_TIMEOUT = "1500 millis";
+const REMOTE_LONG_RESUME_PROBE_TIMEOUT = "6 seconds";
 // A probe still unanswered this long checks the host with a fresh request. If
 // the host answers while the socket stays silent, the socket is dead.
 const SILENT_SOCKET_CHECK_AFTER = "500 millis";
@@ -76,6 +77,9 @@ const SILENT_SOCKET_CHECK_AFTER = "500 millis";
 // is still unanswered this long connects a replacement beside the socket, and
 // whichever answers first wins. A healthy LAN or tailnet socket answers sooner.
 const RESUME_REPLACEMENT_AFTER = "150 millis";
+// Remote/relay links have higher RTT and radio wakeup latency; avoid opening a
+// duplicate socket or tearing down a healthy session before a normal reply lands.
+const REMOTE_RESUME_REPLACEMENT_AFTER = "1500 millis";
 // Pooled HTTP connections usually died with the socket, and a request on one
 // stalls until it times out. Before a replacement connects, host checks start
 // this far apart, each taking one such connection. The first answer drops the
@@ -1215,7 +1219,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         // answer reconnects as quickly as a missing one, even on a remote
         // route where a reconnect takes longer than the wait it replaces.
         if (next.reason === "application-active-long") {
-          return LONG_RESUME_PROBE_TIMEOUT;
+          return answersQuickly(routeKind)
+            ? LONG_RESUME_PROBE_TIMEOUT
+            : REMOTE_LONG_RESUME_PROBE_TIMEOUT;
         }
         if (next.reason !== "application-active-probe" && next.reason !== "network-changed") {
           return undefined;
@@ -1304,7 +1310,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       while ((yield* driver.checkHost(lease.prepared)) !== "answered") {
         yield* Effect.sleep(SILENT_SOCKET_RECHECK_EVERY);
       }
-      if (!answersQuickly(routeKind) && mode !== "long-resume") {
+      if (!answersQuickly(routeKind)) {
         const silentFor = (yield* Clock.monotonicTimeNanos) - startedAt;
         const remaining = Duration.toNanosUnsafe(remoteSilentAfter) - silentFor;
         if (remaining > 0n) yield* Effect.sleep(Duration.nanos(remaining));
@@ -1417,7 +1423,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       const armReplacement = Effect.fnUntraced(function* (signal: ConnectedLeaseSignal) {
         if (replacement !== undefined || replacementDue !== undefined) return;
         if (!isResume(signal)) return;
-        replacementDue = yield* Effect.forkChild(Effect.sleep(RESUME_REPLACEMENT_AFTER));
+        replacementDue = yield* Effect.forkChild(
+          Effect.sleep(
+            answersQuickly(routeKind) ? RESUME_REPLACEMENT_AFTER : REMOTE_RESUME_REPLACEMENT_AFTER,
+          ),
+        );
       });
       yield* armReplacement(next);
       const stopSilentSocketCheck = Effect.suspend(() => {

@@ -91,6 +91,7 @@ function makeDiscussion(overrides: {
   readonly runId?: string;
   readonly title?: string;
   readonly status?: WorkflowRun["status"];
+  readonly detail?: string | null;
   readonly updatedAt?: string;
   readonly tags?: ReadonlyArray<string>;
 }): { readonly environmentId: EnvironmentId; readonly run: WorkflowRun } {
@@ -103,7 +104,7 @@ function makeDiscussion(overrides: {
       version: 1,
       title: overrides.title ?? "游戏特效讨论室",
       status: overrides.status ?? "waiting",
-      detail: null,
+      detail: overrides.detail ?? null,
       result: null,
       pauses: 0,
       retired: false,
@@ -346,6 +347,58 @@ describe("reconcileLocalAgentActivity", () => {
       alert_path: "/discussions/env-1/disc-99",
       alert_title: "Wave 3B 验收讨论",
       alert_body: "Approval needed · Discussion · DESKTOP",
+    });
+
+    // Real workflow engine reports status="waiting" with detail="agent reply-..." while
+    // discussion members are actively replying, then detail="message-<turn>" when done.
+    const agentStepRunning = reconcileLocalAgentActivity(createLocalAgentActivityTrackerState(), {
+      threads: [],
+      projects,
+      discussions: [
+        makeDiscussion({
+          runId: "disc-real",
+          title: "游戏特效讨论室",
+          status: "waiting",
+          detail: "agent reply-11-1-0",
+        }),
+      ],
+      environmentLabels,
+      alertsEnabled: true,
+      notificationsOnlyWhenNeeded: false,
+      ongoingEnabled: true,
+      nowMs: baseNow,
+    });
+    expect(agentStepRunning.deliveries[0]?.data).toMatchObject({
+      active: "true",
+      activity_phase: "running",
+      activity_path: "/discussions/env-1/disc-real",
+      activity_line_0: "Working\t游戏特效讨论室\tDiscussion · DESKTOP",
+    });
+
+    const turnDone = reconcileLocalAgentActivity(agentStepRunning.state, {
+      threads: [],
+      projects,
+      discussions: [
+        makeDiscussion({
+          runId: "disc-real",
+          title: "游戏特效讨论室",
+          status: "waiting",
+          detail: "message-11",
+          updatedAt: "2026-12-25T13:02:00.000Z",
+        }),
+      ],
+      environmentLabels,
+      alertsEnabled: true,
+      notificationsOnlyWhenNeeded: false,
+      ongoingEnabled: true,
+      nowMs: baseNow + 120_000,
+    });
+    expect(turnDone.deliveries[0]?.data).toMatchObject({
+      active: "false",
+      activity_phase: "completed",
+      alert_title: "游戏特效讨论室",
+      alert_body: "Done · Discussion · DESKTOP",
+      alert_path: "/discussions/env-1/disc-real",
     });
   });
 
