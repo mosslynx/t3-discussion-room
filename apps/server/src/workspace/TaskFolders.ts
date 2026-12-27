@@ -53,6 +53,7 @@ import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
@@ -274,6 +275,12 @@ export class TaskFolders extends Context.Service<
       }>;
     }) => Effect.Effect<void, TaskFolderError | GitCommandError>;
     /**
+     * Runs a removal-coupled workflow inside the service's removal scope so client disconnect
+     * does not interrupt rollback while removal continues, and server shutdown unwinds inner
+     * worktree rollback before outer cleanup.
+     */
+    readonly runInRemovalScope: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+    /**
      * Threads using the worktree at `worktreePath`, archived ones included: at it or in a folder
      * inside it, as written or once symbolic links are resolved.
      */
@@ -305,6 +312,11 @@ export class TaskFolders extends Context.Service<
 >()("t3/workspace/TaskFolders") {}
 
 const isTaskFolderError = Schema.is(TaskFolderError);
+
+const ActiveRemovalScope = Context.Reference<Scope.Scope | undefined>(
+  "t3/workspace/TaskFolders/ActiveRemovalScope",
+  { defaultValue: () => undefined },
+);
 
 /** A checkout that is not the thread's worktree sits where one of its worktrees belongs. */
 export class TaskFolderCheckoutBlockedError extends Schema.TaggedError<TaskFolderCheckoutBlockedError>()(
@@ -2790,18 +2802,38 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const runInRemovalScope: TaskFolders["Service"]["runInRemovalScope"] = Effect.fn(
+    "TaskFolders.runInRemovalScope",
+  )(function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
+    if ((yield* ActiveRemovalScope) === removalScope) {
+      return yield* effect;
+    }
+    const fiber = yield* effect.pipe(
+      Effect.provideService(ActiveRemovalScope, removalScope),
+      Effect.forkIn(removalScope),
+    );
+    return yield* Fiber.join(fiber);
+  });
+
   const removeWorktree: TaskFolders["Service"]["removeWorktree"] = Effect.fn(
     "TaskFolders.removeWorktree",
   )(function* (input) {
     const target = path.resolve(input.cwd, input.path);
     const found = yield* store.findContaining(target);
-    // A client that disconnects interrupts its request. The removal goes on with its lease, and
-    // only a stopping server cuts it short.
-    const removal = yield* (
+    const runRemoval =
       found === null
         ? withWorkspaceLease(target, removeWorktreeLocked(input, target, null))
-        : locked(found, removeWorktreeLocked(input, target, found))
-    ).pipe(Effect.forkIn(removalScope));
+        : locked(found, removeWorktreeLocked(input, target, found));
+    // A client that disconnects interrupts its request. The removal goes on with its lease, and
+    // only a stopping server cuts it short. When already inside `runInRemovalScope`, run directly
+    // on this fiber so shutdown unwinds inner worktree rollback before outer cleanup.
+    if ((yield* ActiveRemovalScope) === removalScope) {
+      return yield* runRemoval;
+    }
+    const removal = yield* runRemoval.pipe(
+      Effect.provideService(ActiveRemovalScope, removalScope),
+      Effect.forkIn(removalScope),
+    );
     return yield* Fiber.join(removal);
   });
 
@@ -3038,6 +3070,7 @@ const make = Effect.gen(function* () {
     find: store.findContaining,
     remove,
     removeWorktree,
+    runInRemovalScope,
     worktreeThreadIds,
     renameBranch,
     restore,

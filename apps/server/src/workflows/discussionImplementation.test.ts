@@ -32567,6 +32567,302 @@ it.live(
           ).toBeNull();
           yield* runGit(repoDir, ["worktree", "remove", "--force", realR9NullRepoWt]);
 
+          // P1-1 Race A: Client disconnect after detach (`worktreePath: null`) and BEFORE `.git`
+          // is moved away -> background removal in `removalScope` completes deletion without
+          // triggering `rollbackWorktreePath`, so thread stays `worktreePath: null`.
+          const raceAWtDir = path.join(root, "wt-p1-1-race-a");
+          yield* runGit(repoDir, ["worktree", "add", "-b", "feat/p1-1-race-a", raceAWtDir, "main"]);
+          const realRaceAWt = yield* fs.realPath(raceAWtDir);
+          const raceAThreadId = ThreadId.make("thread:p1-1-race-a");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:p1-1-race-a"),
+            type: "thread.created",
+            threadId: raceAThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: raceAThreadId,
+              projectId: PROJ_ID,
+              title: "P1-1 Race A thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/p1-1-race-a",
+              worktreePath: realRaceAWt,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: raceAThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const enteredRaceABeforeGitMove = yield* Deferred.make<void>();
+          const releaseRaceABeforeGitMove = yield* Deferred.make<void>();
+          const raceAScopedDone = yield* Deferred.make<void>();
+          const raceAGitWorkflow = GitWorkflowService.GitWorkflowService.of({
+            ...gitWorkflow,
+            removeWorktree: (rmInput) =>
+              Deferred.succeed(enteredRaceABeforeGitMove, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseRaceABeforeGitMove)),
+                Effect.andThen(gitWorkflow.removeWorktree(rmInput)),
+              ),
+          });
+          const raceAScope = yield* Scope.make();
+          const raceATf = yield* buildIsolatedTaskFolders({
+            customGitWorkflow: raceAGitWorkflow,
+          }).pipe(Scope.provide(raceAScope));
+          const raceATfWrapped = TaskFolders.TaskFolders.of({
+            ...raceATf,
+            runInRemovalScope: (effect) =>
+              raceATf.runInRemovalScope(
+                effect.pipe(Effect.ensuring(Deferred.succeed(raceAScopedDone, undefined))),
+              ),
+          });
+          const awaitGateOrFail = <A, E>(
+            label: string,
+            gate: Deferred.Deferred<void>,
+            fiber: Fiber.Fiber<A, E>,
+          ) =>
+            Effect.raceFirst(
+              Deferred.await(gate),
+              Fiber.await(fiber).pipe(
+                Effect.flatMap((exit) =>
+                  Effect.die(
+                    new Error(
+                      `${label}: fiber exited before reaching gate: ${JSON.stringify(exit)}`,
+                    ),
+                  ),
+                ),
+              ),
+            );
+          const raceARequestFiber = yield* Effect.forkChild(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realRaceAWt,
+              detachIdleThreadId: raceAThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: knownWorkspaces.contains,
+            }).pipe(Effect.provideService(TaskFolders.TaskFolders, raceATfWrapped)),
+          );
+          yield* awaitGateOrFail("P1-1 Race A", enteredRaceABeforeGitMove, raceARequestFiber);
+          expect((yield* threadManagement.getThreadShell(raceAThreadId))?.worktreePath).toBeNull();
+          expect(yield* fs.exists(path.join(realRaceAWt, ".git"))).toBe(true);
+          // Client disconnects while `.git` is still intact on disk.
+          yield* Fiber.interrupt(raceARequestFiber);
+          yield* Deferred.succeed(releaseRaceABeforeGitMove, undefined);
+          yield* Deferred.await(raceAScopedDone).pipe(
+            Effect.timeoutOrElse({
+              duration: "15 seconds",
+              orElse: () => Effect.die(new Error("P1-1 Race A: raceAScopedDone timed out")),
+            }),
+          );
+          expect(yield* fs.exists(realRaceAWt)).toBe(false);
+          expect((yield* threadManagement.getThreadShell(raceAThreadId))?.worktreePath).toBeNull();
+          yield* Scope.close(raceAScope, Exit.void);
+
+          // P1-1 Race B: Client disconnect AFTER `.git` is staged away, followed by background
+          // removal failure + rollback restoring `.git` -> `rollbackWorktreePath` runs after
+          // worktree rollback and restores `thread.worktreePath = originalWorktreePath`.
+          const raceBPrimaryDir = path.join(root, "tf-p1-1-race-b-p");
+          const raceBCompADir = path.join(root, "tf-p1-1-race-b-a");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/p1-1-race-b-p",
+            raceBPrimaryDir,
+            "main",
+          ]);
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/p1-1-race-b-a",
+            raceBCompADir,
+            "main",
+          ]);
+          const realRaceBPrimary = yield* fs.realPath(raceBPrimaryDir);
+          const realRaceBCompA = yield* fs.realPath(raceBCompADir);
+          yield* taskFolderStore.put({
+            root: realRaceBPrimary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realRaceBPrimary,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realRaceBCompA,
+                name: "companionA",
+              },
+            ],
+          });
+          const raceBThreadId = ThreadId.make("thread:p1-1-race-b");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:p1-1-race-b"),
+            type: "thread.created",
+            threadId: raceBThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: raceBThreadId,
+              projectId: PROJ_ID,
+              title: "P1-1 Race B thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/p1-1-race-b-p",
+              worktreePath: realRaceBPrimary,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: raceBThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const enteredRaceBAfterStaged = yield* Deferred.make<void>();
+          const releaseRaceBAfterStaged = yield* Deferred.make<void>();
+          const raceBScopedDone = yield* Deferred.make<void>();
+          const raceBFailWt0Fs = FileSystem.makeNoop({
+            ...fs,
+            remove: (targetPath, opts) =>
+              targetPath.endsWith(`${path.sep}wt-0`) || targetPath.endsWith("/wt-0")
+                ? Deferred.succeed(enteredRaceBAfterStaged, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseRaceBAfterStaged)),
+                    Effect.andThen(
+                      Effect.fail(
+                        PlatformError.systemError({
+                          _tag: "PermissionDenied",
+                          module: "FileSystem",
+                          method: "remove",
+                          pathOrDescriptor: targetPath,
+                        }),
+                      ),
+                    ),
+                  )
+                : fs.remove(targetPath, opts),
+          });
+          const raceBScope = yield* Scope.make();
+          const raceBTf = yield* buildIsolatedTaskFolders({
+            customFs: raceBFailWt0Fs,
+          }).pipe(Scope.provide(raceBScope));
+          const raceBTfWrapped = TaskFolders.TaskFolders.of({
+            ...raceBTf,
+            runInRemovalScope: (effect) =>
+              raceBTf.runInRemovalScope(
+                effect.pipe(Effect.ensuring(Deferred.succeed(raceBScopedDone, undefined))),
+              ),
+          });
+          const allowRaceBWorkspaces = (candidate: string) =>
+            fs.realPath(path.resolve(candidate)).pipe(
+              Effect.map(
+                (resolved) =>
+                  resolved === realRepo ||
+                  resolved === realCompanionRepoDir ||
+                  resolved === realRaceBPrimary ||
+                  resolved === realRaceBCompA,
+              ),
+              Effect.orElseSucceed(() => false),
+            );
+          const raceBRequestFiber = yield* Effect.forkChild(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realRaceBPrimary,
+              detachIdleThreadId: raceBThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowRaceBWorkspaces,
+            }).pipe(Effect.provideService(TaskFolders.TaskFolders, raceBTfWrapped)),
+          );
+          yield* awaitGateOrFail("P1-1 Race B", enteredRaceBAfterStaged, raceBRequestFiber);
+          expect((yield* threadManagement.getThreadShell(raceBThreadId))?.worktreePath).toBeNull();
+          expect(yield* fs.exists(path.join(realRaceBPrimary, ".git"))).toBe(false);
+          // Client disconnects while `.git` is staged away, before removal fails and restores it.
+          yield* Fiber.interrupt(raceBRequestFiber);
+          yield* Deferred.succeed(releaseRaceBAfterStaged, undefined);
+          yield* Deferred.await(raceBScopedDone).pipe(
+            Effect.timeoutOrElse({
+              duration: "15 seconds",
+              orElse: () => Effect.die(new Error("P1-1 Race B: raceBScopedDone timed out")),
+            }),
+          );
+          expect(yield* fs.exists(path.join(realRaceBPrimary, ".git"))).toBe(true);
+          expect(yield* fs.exists(path.join(realRaceBCompA, ".git"))).toBe(true);
+          expect((yield* threadManagement.getThreadShell(raceBThreadId))?.worktreePath).toBe(
+            realRaceBPrimary,
+          );
+          yield* Scope.close(raceBScope, Exit.void);
+
+          // P1-1 Server Shutdown: Closing `removalScope` while `.git` is staged away unwinds
+          // inner worktree rollback BEFORE outer `rollbackWorktreePath` restores `worktreePath`.
+          const enteredShutdownStaged = yield* Deferred.make<void>();
+          const shutdownScope = yield* Scope.make();
+          const shutdownHoldWt0Fs = FileSystem.makeNoop({
+            ...fs,
+            remove: (targetPath, opts) =>
+              targetPath.endsWith(`${path.sep}wt-0`) || targetPath.endsWith("/wt-0")
+                ? Deferred.succeed(enteredShutdownStaged, undefined).pipe(
+                    Effect.andThen(Effect.never),
+                  )
+                : fs.remove(targetPath, opts),
+          });
+          const shutdownTf = yield* buildIsolatedTaskFolders({
+            customFs: shutdownHoldWt0Fs,
+          }).pipe(Scope.provide(shutdownScope));
+          const shutdownRequestFiber = yield* Effect.forkChild(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realRaceBPrimary,
+              detachIdleThreadId: raceBThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowRaceBWorkspaces,
+            }).pipe(Effect.provideService(TaskFolders.TaskFolders, shutdownTf)),
+          );
+          yield* awaitGateOrFail("P1-1 Shutdown", enteredShutdownStaged, shutdownRequestFiber);
+          expect((yield* threadManagement.getThreadShell(raceBThreadId))?.worktreePath).toBeNull();
+          expect(yield* fs.exists(path.join(realRaceBPrimary, ".git"))).toBe(false);
+          yield* Scope.close(shutdownScope, Exit.void);
+          yield* Fiber.await(shutdownRequestFiber);
+          expect(yield* fs.exists(path.join(realRaceBPrimary, ".git"))).toBe(true);
+          expect(yield* fs.exists(path.join(realRaceBCompA, ".git"))).toBe(true);
+          expect((yield* threadManagement.getThreadShell(raceBThreadId))?.worktreePath).toBe(
+            realRaceBPrimary,
+          );
+          yield* cleanupImplementationWorktree({
+            cwd: repoDir,
+            path: realRaceBPrimary,
+            detachIdleThreadId: raceBThreadId,
+            projectCommands: "request-not-permitted",
+            isKnownWorkspace: allowRaceBWorkspaces,
+          });
+          expect(yield* fs.exists(realRaceBPrimary)).toBe(false);
+          expect(yield* fs.exists(realRaceBCompA)).toBe(false);
+          expect((yield* threadManagement.getThreadShell(raceBThreadId))?.worktreePath).toBeNull();
+
           // Cleanly remove the remaining 2 checkouts (`compB` + `Primary`) + store record!
           yield* realTaskFolders.removeWorktree({
             cwd: realRepo,

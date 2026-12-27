@@ -13,6 +13,7 @@ import "../index.css";
 import { filesystemEnvironment } from "../state/filesystem";
 import { hostRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { setMarkdownTaskChecked } from "@t3tools/shared/markdownTaskEdits";
+import { DiscussionMentionMembersContext } from "./chat/DiscussionMemberMention";
 import { HostImageUrlContext } from "./chat/hostImageUrl";
 import { markdownTree } from "../markdown/wordsHast";
 
@@ -2128,4 +2129,33 @@ it("follows a link to a heading in a separate reply in the same pop-out", async 
   doc.querySelector("a")!.click();
   expect(popoutScroll).toHaveBeenCalledOnce();
   expect(mainScroll).not.toHaveBeenCalled();
+});
+
+it("upgrades cached static markdown blocks to discussion member mention chips when a member is added", async () => {
+  setup();
+  const markdown =
+    "## Ask @Claude\n\nCheck with @Claude on this.\n\n- Follow up with @Claude next.";
+  const initialMembers = [{ name: "Codex" }] as const;
+  const updatedMembers = [{ name: "Codex" }, { name: "Claude" }] as const;
+
+  await using screen = await render(
+    <DiscussionMentionMembersContext value={initialMembers}>
+      <ChatMarkdown cwd={undefined} text={markdown} />
+    </DiscussionMentionMembersContext>,
+  );
+  expect(screen.container.querySelectorAll("[data-discussion-member-mention]")).toHaveLength(0);
+
+  await screen.rerender(
+    <DiscussionMentionMembersContext value={updatedMembers}>
+      <ChatMarkdown cwd={undefined} text={markdown} />
+    </DiscussionMentionMembersContext>,
+  );
+  const chips = [...screen.container.querySelectorAll("[data-discussion-member-mention]")];
+  expect(chips).toHaveLength(3);
+  expect(chips.map((chip) => chip.getAttribute("data-discussion-member-mention"))).toEqual([
+    "1",
+    "1",
+    "1",
+  ]);
+  expect(chips.map((chip) => chip.textContent)).toEqual(["@Claude", "@Claude", "@Claude"]);
 });

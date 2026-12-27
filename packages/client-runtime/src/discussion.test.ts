@@ -457,6 +457,21 @@ describe("client-runtime discussion logic", () => {
       ),
     ).toBe("--force: Skips & runs. Two.");
     expect(discussionPlainSummary('<img src="a.png" alt="A &amp; B">')).toBe("A & B");
+    expect(
+      discussionPlainSummary(
+        "[![build](https://x/b.svg)](https://x/ci)[![coverage](https://x/c.svg)](https://x/cov)![](https://x/e.svg)![license](https://x/l.svg)",
+      ),
+    ).toBe("build coverage license");
+    expect(
+      discussionPlainSummary(
+        '![one](https://x/1.svg)<img src="https://x/2.svg" alt="two">[![three](https://x/3.svg)](https://x/3)',
+      ),
+    ).toBe("one two three");
+    expect(
+      discussionPlainSummary(
+        "[foo ![build](https://x/b.svg)](https://x/ci)![license](https://x/l.svg)",
+      ),
+    ).toBe("foo buildlicense");
 
     // Thread autolinks match Web timelineMinimapItems behavior.
     expect(discussionPlainSummary("See <t3-thread://v1/thread-1>.")).toBe("See a thread.");

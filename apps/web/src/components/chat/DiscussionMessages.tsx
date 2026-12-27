@@ -158,6 +158,7 @@ import {
 import {
   DiscussionMemberMentionText,
   DiscussionMentionMembersContext,
+  type DiscussionMentionMember,
   discussionMemberMentionTextClass,
   findDiscussionMemberIndexByName,
 } from "./DiscussionMemberMention";
@@ -171,6 +172,25 @@ import { DiscussionTurn } from "./DiscussionTurn";
 import { ExpandedImageDialog } from "./ExpandedImageDialog";
 import { expandedImageKey, type ExpandedImagePreview } from "./ExpandedImagePreview";
 import { useThreadFindHighlights } from "./threadFindHighlights";
+
+function useStableDiscussionMentionMembers(
+  members: ReadonlyArray<DiscussionMentionMember>,
+): ReadonlyArray<DiscussionMentionMember> {
+  const signature = JSON.stringify(members.map((member) => member.name));
+  const [state, setState] = useState(() => ({
+    signature,
+    members: members.map(({ name }): DiscussionMentionMember => ({ name })),
+  }));
+  if (state.signature !== signature) {
+    const next = {
+      signature,
+      members: members.map(({ name }): DiscussionMentionMember => ({ name })),
+    };
+    setState(next);
+    return next.members;
+  }
+  return state.members;
+}
 
 export const discussionIcons = {
   single: LockKeyholeIcon,
@@ -1839,6 +1859,7 @@ export function DiscussionMessages({
   useImperativeHandle(jumpToEnd, () => () => scrollToEnd(false));
   const roster = resolveDiscussionRoster(data.discussion!.participants, data.steps);
   const members = roster.participants;
+  const mentionMembers = useStableDiscussionMentionMembers(members);
   const removedMemberSet = new Set(removedMembers ?? roster.removedMembers);
   const audienceHasRemovedMember =
     audience !== null && audience.some((index) => removedMemberSet.has(index));
@@ -2432,7 +2453,7 @@ export function DiscussionMessages({
           }}
         >
           <MarkdownFindContext value={findActive}>
-            <DiscussionMentionMembersContext value={members}>
+            <DiscussionMentionMembersContext value={mentionMembers}>
               <div className="flex min-h-full w-full min-w-0 flex-col gap-6 py-4">
                 {historyView?.hasBoundedHistory &&
                 (historyView.hasMoreEarlier ||

@@ -13492,6 +13492,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           return null;
         }
         const executionId = yield* store.discussionExecutionId(runId);
+        const initialImplStepSeq = nextDiscussionImplementationSeq(steps);
         const title = resolveDiscussionPublicTitle({
           discussion: discussion.value,
           runTitle: row.title,
@@ -13502,6 +13503,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           steps,
           autopilot,
           executionId,
+          initialImplStepSeq,
           title,
           initialPublicRequirement: publicProjection.initialPublicRequirement,
         };
@@ -13915,6 +13917,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               discussionUpdates.withLock(
                 runId,
                 Effect.gen(function* () {
+                  const stopRecord = yield* readAutopilotStop(runId, autopilotId);
+                  if (stopRecord !== undefined) {
+                    return yield* new DiscussionImplementationError({
+                      reason: stopRecord.reason,
+                    });
+                  }
                   const implSteps = yield* store.steps(runId);
                   const existing = resolveDiscussionImplementations(
                     implSteps
@@ -13925,6 +13933,29 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                         result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
                       })),
                   );
+                  if (
+                    hasUnlinkForThreadSince(
+                      implSteps,
+                      link.threadId,
+                      launchContext.initialImplStepSeq,
+                    ) ||
+                    (continueThreadId !== undefined &&
+                      !existing.some((item) => item.threadId === continueThreadId))
+                  ) {
+                    return yield* new DiscussionImplementationError({
+                      reason: "Implementation thread was unlinked while launching autopilot.",
+                    });
+                  }
+                  const currentAutopilot = autopilotOf(implSteps);
+                  if (
+                    currentAutopilot === null ||
+                    currentAutopilot.autopilotId !== autopilotId ||
+                    currentAutopilot.status !== "running"
+                  ) {
+                    return yield* new DiscussionImplementationError({
+                      reason: "Discussion Autopilot is no longer running.",
+                    });
+                  }
                   if (
                     existing.some(
                       (item) => item.threadId === link.threadId && item.turn === link.turn,
@@ -13961,27 +13992,38 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         capturedLaunchThreadId = launched.threadId;
         capturedLaunchRunId = launchedImplRunId;
         if (launchedImplRunId === undefined || launched.linkError !== undefined) {
-          const postLaunchStop = yield* readAutopilotStop(runId, autopilotId);
-          if (postLaunchStop !== undefined) {
-            yield* keyValues
-              .delete(intentKey)
-              .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+          const postLaunchOutcome = yield* discussionUpdates.withLock(
+            runId,
+            Effect.gen(function* () {
+              const postLaunchStop = yield* readAutopilotStop(runId, autopilotId);
+              if (postLaunchStop !== undefined) {
+                yield* keyValues
+                  .delete(intentKey)
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+                return { kind: "stopped" as const, reason: postLaunchStop.reason };
+              }
+              yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
+                reason: `Autopilot paused: ${launched.linkError ?? "implementation run could not be tracked."}`,
+                pausedAtTurn: intent.sourceTurn,
+              });
+              yield* keyValues
+                .delete(intentKey)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+              yield* keyValues
+                .delete(launchDispatchKey)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+              return { kind: "paused" as const };
+            }),
+          );
+          if (postLaunchOutcome.kind === "stopped") {
             yield* interruptRunawayAutopilotRun({
               runId,
               autopilotId,
               threadId: launched.threadId,
               ...(launchedImplRunId === undefined ? {} : { targetRunId: launchedImplRunId }),
-              reason: postLaunchStop.reason,
+              reason: postLaunchOutcome.reason,
             });
-            return { state: "done" as const };
           }
-          yield* discussionUpdates.withLock(
-            runId,
-            pauseAutopilotIfActiveLocked(runId, autopilotId, {
-              reason: `Autopilot paused: ${launched.linkError ?? "implementation run could not be tracked."}`,
-              pausedAtTurn: intent.sourceTurn,
-            }),
-          );
           return { state: "done" as const };
         }
 
@@ -14040,6 +14082,24 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             ) {
               yield* keyValues
                 .delete(intentKey)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+              yield* keyValues
+                .delete(launchDispatchKey)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+              return { kind: "inactive" as const };
+            }
+            if (
+              hasUnlinkForThreadSince(steps, launched.threadId, launchContext.initialImplStepSeq)
+            ) {
+              yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
+                reason: "Implementation thread was unlinked.",
+                pausedAtTurn: intent.sourceTurn,
+              });
+              yield* keyValues
+                .delete(intentKey)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+              yield* keyValues
+                .delete(launchDispatchKey)
                 .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
               return { kind: "inactive" as const };
             }

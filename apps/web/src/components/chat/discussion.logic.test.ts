@@ -818,6 +818,8 @@ describe("multi-agent discussion", () => {
       "\uFEFF<pre><b>a</b><i>b</i></pre>",
       "\uFEFF<https://example.test/a&amp;b>",
       "a~~（https://example.test/a~~",
+      "[![build](https://x/b.svg)](https://x/ci)[![coverage](https://x/c.svg)](https://x/cov)![](https://x/e.svg)![license](https://x/l.svg)",
+      '![one](https://x/1.svg)<img src="https://x/2.svg" alt="two">[![three](https://x/3.svg)](https://x/3)',
     ];
     const uniqueParityCases = Array.from(new Set(parityCases));
     expect(uniqueParityCases.length).toBeGreaterThanOrEqual(220);

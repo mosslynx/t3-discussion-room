@@ -2542,6 +2542,7 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
     // The inline code map only holds spans the resolver below accepts, so it cannot change an island.
     islandInputs: [
       skills,
+      discussionMembers,
       sourceControlContent,
       cwd,
       imageBaseDir ?? cwd,

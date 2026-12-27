@@ -4649,31 +4649,8 @@ export const cleanupImplementationWorktree = Effect.fn("DiscussionImplementation
               return yield* input.isKnownWorkspace!(candidateCwd);
             });
 
-    // Stamp legacy links (including detached-HEAD branch:null links) with workspace:"worktree"
-    // BEFORE detaching worktreePath:null so neither in-flight deletion nor rejected rollback can
-    // ever fall back to project root for Review or Continue.
-    yield* workflows.markImplementationWorktreeCleanedUp(input.detachIdleThreadId);
-
     const originalWorktreePath = thread.worktreePath;
     const detachCommandId = CommandId.make(`worktree-cleanup:detach:${yield* randomUuidV4}`);
-    yield* threads
-      .dispatch({
-        type: "thread.metadata.update",
-        commandId: detachCommandId,
-        threadId: input.detachIdleThreadId,
-        worktreePath: null,
-        expectedWorktreePath: originalWorktreePath,
-        requireIdle: true,
-      })
-      .pipe(
-        Effect.provideService(SqlClient.SafeIntegers, false),
-        Effect.mapError((cause) =>
-          failCleanup(
-            "Could not detach worktree from the implementation thread. Try refreshing and retrying.",
-            cause,
-          ),
-        ),
-      );
 
     const rollbackWorktreePath = Effect.gen(function* () {
       const gitDriverOption = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
@@ -4723,39 +4700,72 @@ export const cleanupImplementationWorktree = Effect.fn("DiscussionImplementation
         );
     });
 
-    // Re-check idle, workflow ownership, and every checkout (including multi-repo companions) right
-    // before removal; roll back worktreePath atomically (requireIdle) if removal fails.
-    yield* Effect.gen(function* () {
-      yield* assertThreadIdleForCleanup;
-      yield* taskFolders
-        .removeWorktree({
-          cwd: verified.repoTopLevel,
-          path: verified.worktreeTopLevel,
-          force: false,
-          requireHeadReachableFromBranch: true,
-          projectCommands: input.projectCommands,
-          inspect: (checkout) =>
-            gitWorkflow
-              .verifyCleanLinkedWorktreeForRemoval({
-                cwd: checkout.repositoryPath,
-                path: checkout.worktreePath,
-                ...(isKnownWorkspaceForRemoval === undefined
-                  ? {}
-                  : { isKnownWorkspace: isKnownWorkspaceForRemoval }),
+    // Keep detach, removal, and rollback in TaskFolders' removal scope so client disconnect
+    // cannot desync thread metadata from background removal, and server shutdown unwinds inner
+    // worktree rollback before deciding whether to restore worktreePath.
+    yield* taskFolders.runInRemovalScope(
+      Effect.acquireUseRelease(
+        Effect.gen(function* () {
+          // Stamp legacy links (including detached-HEAD branch:null links) with workspace:"worktree"
+          // BEFORE detaching worktreePath:null so neither in-flight deletion nor rejected rollback
+          // can ever fall back to project root for Review or Continue.
+          yield* workflows.markImplementationWorktreeCleanedUp(input.detachIdleThreadId);
+          yield* threads
+            .dispatch({
+              type: "thread.metadata.update",
+              commandId: detachCommandId,
+              threadId: input.detachIdleThreadId,
+              worktreePath: null,
+              expectedWorktreePath: originalWorktreePath,
+              requireIdle: true,
+            })
+            .pipe(
+              Effect.provideService(SqlClient.SafeIntegers, false),
+              Effect.mapError((cause) =>
+                failCleanup(
+                  "Could not detach worktree from the implementation thread. Try refreshing and retrying.",
+                  cause,
+                ),
+              ),
+            );
+        }),
+        () =>
+          // Re-check idle, workflow ownership, and every checkout (including multi-repo companions)
+          // right before removal; roll back worktreePath atomically (requireIdle) if removal fails.
+          Effect.gen(function* () {
+            yield* assertThreadIdleForCleanup;
+            yield* taskFolders
+              .removeWorktree({
+                cwd: verified.repoTopLevel,
+                path: verified.worktreeTopLevel,
+                force: false,
+                requireHeadReachableFromBranch: true,
+                projectCommands: input.projectCommands,
+                inspect: (checkout) =>
+                  gitWorkflow
+                    .verifyCleanLinkedWorktreeForRemoval({
+                      cwd: checkout.repositoryPath,
+                      path: checkout.worktreePath,
+                      ...(isKnownWorkspaceForRemoval === undefined
+                        ? {}
+                        : { isKnownWorkspace: isKnownWorkspaceForRemoval }),
+                    })
+                    .pipe(
+                      Effect.map((verdict) => ({
+                        keep: verdict.ok ? null : verdict.detail,
+                        force: false,
+                        allowUntracked: false,
+                      })),
+                    ),
               })
               .pipe(
-                Effect.map((verdict) => ({
-                  keep: verdict.ok ? null : verdict.detail,
-                  force: false,
-                  allowUntracked: false,
-                })),
-              ),
-        })
-        .pipe(
-          Effect.mapError((cause) =>
-            cause._tag === "TaskFolderError" ? failCleanup(cause.detail, cause) : cause,
-          ),
-        );
-    }).pipe(Effect.onError(() => rollbackWorktreePath));
+                Effect.mapError((cause) =>
+                  cause._tag === "TaskFolderError" ? failCleanup(cause.detail, cause) : cause,
+                ),
+              );
+          }),
+        (_, exit) => (Exit.isFailure(exit) ? rollbackWorktreePath : Effect.void),
+      ),
+    );
   },
 );

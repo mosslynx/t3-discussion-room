@@ -447,6 +447,8 @@ interface InlineSlot {
   readonly leftBoundary: string;
   readonly rightBoundary: string;
   readonly rawSource?: string;
+  readonly inlineImage?: boolean;
+  readonly directImage?: boolean;
 }
 
 type ScannedHtmlToken =
@@ -743,6 +745,7 @@ function findOpenParagraphIndex(stack: readonly HtmlTreeContainer[]): number {
 
 type HtmlStreamItem =
   | { readonly kind: "text"; readonly value: string }
+  | { readonly kind: "image"; readonly alt: string }
   | { readonly kind: "token"; readonly token: ScannedHtmlToken };
 
 function extractHtmlTreeText(
@@ -786,6 +789,15 @@ function extractHtmlTreeText(
   for (const item of items) {
     if (item.kind === "text") {
       pushText(item.value);
+      continue;
+    }
+    if (item.kind === "image") {
+      stack[stack.length - 1]!.children.push({
+        type: "element",
+        tagName: "img",
+        alt: item.alt,
+        children: [],
+      });
       continue;
     }
     const { token } = item;
@@ -2364,9 +2376,15 @@ export function discussionPlainSummary(text: string): string {
     `${escapeRegexLiteral(sentinelOpen)}(\\d+)${escapeRegexLiteral(sentinelClose)}`,
     "g",
   );
+  const singleSlotPattern = new RegExp(
+    `^${escapeRegexLiteral(sentinelOpen)}(\\d+)${escapeRegexLiteral(sentinelClose)}$`,
+  );
   const htmlSentinelPattern = new RegExp(
     `${escapeRegexLiteral(sentinelOpen)}h(\\d+)${escapeRegexLiteral(sentinelClose)}`,
     "g",
+  );
+  const singleHtmlPattern = new RegExp(
+    `^${escapeRegexLiteral(sentinelOpen)}h(\\d+)${escapeRegexLiteral(sentinelClose)}$`,
   );
 
   const renderRawHtml = (rawSource: string): string => {
@@ -2405,6 +2423,8 @@ export function discussionPlainSummary(text: string): string {
       leftBoundary = "<",
       rightBoundary = ">",
       rawSource?: string,
+      inlineImage?: boolean,
+      directImage?: boolean,
     ) => {
       const idx =
         slots.push({
@@ -2412,16 +2432,76 @@ export function discussionPlainSummary(text: string): string {
           leftBoundary,
           rightBoundary,
           ...(rawSource !== undefined ? { rawSource } : {}),
+          ...(inlineImage ? { inlineImage: true } : {}),
+          ...(directImage ? { directImage: true } : {}),
         }) - 1;
       return `${sentinelOpen}${idx}${sentinelClose}`;
     };
-    const restoreSlots = (value: string) =>
-      slots.length === 0
-        ? value
-        : value.replace(
-            restorePattern,
-            (match, index: string) => slots[Number(index)]?.value ?? match,
-          );
+    const restoreInlineSlots = (value: string) => {
+      if (slots.length === 0) return value;
+      let out = "";
+      let cursor = 0;
+      let afterLabeledImage = false;
+      restorePattern.lastIndex = 0;
+      for (
+        let match = restorePattern.exec(value);
+        match !== null;
+        match = restorePattern.exec(value)
+      ) {
+        if (match.index > cursor) {
+          out += value.slice(cursor, match.index);
+          afterLabeledImage = false;
+        }
+        const slot = slots[Number(match[1])];
+        if (slot === undefined) {
+          out += match[0];
+          afterLabeledImage = false;
+        } else if (slot.inlineImage) {
+          if (slot.value !== "") {
+            out += afterLabeledImage ? ` ${slot.value}` : slot.value;
+            afterLabeledImage = true;
+          }
+        } else {
+          out += slot.value;
+          afterLabeledImage = false;
+        }
+        cursor = match.index + match[0].length;
+      }
+      if (cursor < value.length) {
+        out += value.slice(cursor);
+      }
+      return out;
+    };
+    const pushInlineHtmlItems = (items: HtmlStreamItem[], segment: string) => {
+      if (segment.length === 0) return;
+      if (slots.length === 0) {
+        items.push({ kind: "text", value: segment });
+        return;
+      }
+      let cursor = 0;
+      restorePattern.lastIndex = 0;
+      for (
+        let match = restorePattern.exec(segment);
+        match !== null;
+        match = restorePattern.exec(segment)
+      ) {
+        if (match.index > cursor) {
+          items.push({ kind: "text", value: segment.slice(cursor, match.index) });
+        }
+        const slot = slots[Number(match[1])];
+        if (slot === undefined) {
+          items.push({ kind: "text", value: match[0] });
+        } else if (slot.inlineImage) {
+          items.push({ kind: "image", alt: slot.value });
+        } else if (slot.value.length > 0) {
+          items.push({ kind: "text", value: slot.value });
+        }
+        cursor = match.index + match[0].length;
+      }
+      if (cursor < segment.length) {
+        items.push({ kind: "text", value: segment.slice(cursor) });
+      }
+    };
     const restoreRawSource = (value: string) =>
       slots.length === 0
         ? value
@@ -2434,13 +2514,22 @@ export function discussionPlainSummary(text: string): string {
       fragment: string,
       inImage = false,
       inLink = false,
-    ): string => {
+    ): { readonly text: string; readonly singleDirectImage: boolean } => {
       const renderLinkLabel = (rawLabel: string, image: boolean) => {
-        const rendered = stripInlineWithoutCodeSpans(rawLabel, inImage || image, inLink || !image);
-        if (!inImage && !image && parseThreadLinkHref(rendered) !== null) {
-          return storeSlot("a thread", "[", ")");
+        const child = stripInlineWithoutCodeSpans(rawLabel, inImage || image, inLink || !image);
+        const isDirectImage = !inImage && image;
+        const isInlineImage = isDirectImage || (!inImage && !image && child.singleDirectImage);
+        if (!inImage && !image && parseThreadLinkHref(child.text) !== null) {
+          return storeSlot("a thread", "[", ")", undefined, isInlineImage, false);
         }
-        return storeSlot(rendered, image ? "!" : "[", ")");
+        return storeSlot(
+          child.text,
+          image ? "!" : "[",
+          ")",
+          undefined,
+          isInlineImage,
+          isDirectImage,
+        );
       };
 
       let plain = stripMarkdownLinks(fragment, referenceLabels, renderLinkLabel, restoreRawSource);
@@ -2507,6 +2596,17 @@ export function discussionPlainSummary(text: string): string {
         plain = out;
       }
 
+      const trimmedBeforeEmphasis = plain.trim();
+      let singleDirectImage = false;
+      if (htmlTags.length === 0) {
+        const slotMatch = singleSlotPattern.exec(trimmedBeforeEmphasis);
+        singleDirectImage = slotMatch !== null && slots[Number(slotMatch[1])]?.directImage === true;
+      } else {
+        const htmlMatch = singleHtmlPattern.exec(trimmedBeforeEmphasis);
+        const tag = htmlMatch ? htmlTags[Number(htmlMatch[1])] : undefined;
+        singleDirectImage = tag?.kind === "tag" && !tag.closing && tag.tagName === "img";
+      }
+
       if (!inLink && !inImage) {
         plain = replaceBareAutolinks(plain, storeSlot, boundary, true);
       }
@@ -2514,7 +2614,7 @@ export function discussionPlainSummary(text: string): string {
       plain = decodeMarkdownEscapesAndEntities(plain);
 
       if (htmlTags.length === 0) {
-        return restoreSlots(plain);
+        return { text: restoreInlineSlots(plain), singleDirectImage };
       }
       const items: HtmlStreamItem[] = [];
       let cursor = 0;
@@ -2525,16 +2625,19 @@ export function discussionPlainSummary(text: string): string {
         match = htmlSentinelPattern.exec(plain)
       ) {
         if (match.index > cursor) {
-          items.push({ kind: "text", value: restoreSlots(plain.slice(cursor, match.index)) });
+          pushInlineHtmlItems(items, plain.slice(cursor, match.index));
         }
         const token = htmlTags[Number(match[1])];
         if (token) items.push({ kind: "token", token });
         cursor = match.index + match[0].length;
       }
       if (cursor < plain.length) {
-        items.push({ kind: "text", value: restoreSlots(plain.slice(cursor)) });
+        pushInlineHtmlItems(items, plain.slice(cursor));
       }
-      return extractHtmlTreeText(items, { rootTag: "p", convertThreadLinks: !inImage });
+      return {
+        text: extractHtmlTreeText(items, { rootTag: "p", convertThreadLinks: !inImage }),
+        singleDirectImage,
+      };
     };
 
     const withHardBreaks = inlineSource.replace(
@@ -2544,7 +2647,7 @@ export function discussionPlainSummary(text: string): string {
     const withCodeSlots = replaceInlineCodeSpans(withHardBreaks, (code, rawSource) =>
       storeSlot(code, "`", "`", rawSource),
     );
-    return stripInlineWithoutCodeSpans(withCodeSlots);
+    return stripInlineWithoutCodeSpans(withCodeSlots).text;
   };
 
   const parts: string[] = [];

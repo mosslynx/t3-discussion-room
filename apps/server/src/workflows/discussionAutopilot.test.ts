@@ -19,6 +19,8 @@ import {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DISCUSSION_WORKFLOW,
+  resolveDiscussionImplementations,
+  resolveDiscussionStageReviews,
   type DiscussionAutopilotRecord,
   type DiscussionMessage,
   type DiscussionStageReport,
@@ -46,6 +48,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 
 import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
@@ -96,6 +99,11 @@ import {
   discussionReviewCoverage,
   parseStageReviewSummaryResult,
 } from "./discussionSummary.ts";
+import {
+  DISCUSSION_AUTOPILOT_DISPATCH_KEY_PREFIX,
+  KeyValues,
+  layerKeyValues,
+} from "./stepServices.ts";
 import { type AgentResult, WorkflowAgents } from "./WorkflowAgents.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
 import * as Workflows from "./Workflows.ts";
@@ -1027,7 +1035,9 @@ describe("prompts, coverage, and cohort tracking", () => {
   });
 });
 
-const makeDiscussionTestRuntime = Effect.fn("makeDiscussionTestRuntime")(function* () {
+const makeDiscussionTestRuntime = Effect.fn("makeDiscussionTestRuntime")(function* (
+  extraLayers: Layer.Layer<never> = Layer.empty,
+) {
   type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
   const starts = yield* Queue.unbounded<Started>();
   const turns = new Map<string, Deferred.Deferred<AgentResult>>();
@@ -1137,6 +1147,7 @@ const makeDiscussionTestRuntime = Effect.fn("makeDiscussionTestRuntime")(functio
     plan: () => Effect.succeed(null),
   } as unknown as TaskFolders.TaskFolders["Service"]);
   const runtime = WorkflowEngine.layer([discussion]).pipe(
+    Layer.provide(extraLayers),
     Layer.provide(Layer.succeed(WorkflowAgents, agents)),
     Layer.provide(mockAuthSessions),
     Layer.provide(mockProjects),
@@ -1151,7 +1162,7 @@ const makeDiscussionTestRuntime = Effect.fn("makeDiscussionTestRuntime")(functio
     );
   const end = (input: Started, reply: string, ending: AgentResult["ending"] = "completed") =>
     Deferred.succeed(turns.get(input.key)!, { ending, detail: ending, reply });
-  return { runtime, starts, take, end, stopImmediately, callerAuth };
+  return { runtime, database, home, starts, take, end, stopImmediately, callerAuth };
 });
 
 const fourMembers = [
@@ -2777,6 +2788,309 @@ it.effect(
           evaluatedPauseRule: "Ask before touching billing",
         });
         yield* workflows.cancel(runId);
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 seconds"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "P1-2 autopilot linkImplementation fails closed and does not resurrect a thread unlinked mid-dispatch or on idempotent retry",
+  () =>
+    Effect.gen(function* () {
+      const baseSha = "f".repeat(40);
+      const projectId = ProjectId.make("proj-1");
+      const modelSelection = { instanceId: PROVIDER_A, model: "gpt-5.4" } as const;
+      const midDispatchThreadId = ThreadId.make("thread:ap-unlink-mid-dispatch");
+      const retryThreadId = ThreadId.make("thread:ap-unlink-retry");
+
+      const enteredMidSend = yield* Deferred.make<void>();
+      const releaseMidSend = yield* Deferred.make<void>();
+      const enteredRetryLookup = yield* Deferred.make<void>();
+      const releaseRetryLookup = yield* Deferred.make<void>();
+      let sendCountForRetryThread = 0;
+
+      const makeThreadShell = (id: ThreadId, worktreePath: string) => ({
+        id,
+        projectId,
+        title: `Impl ${id}`,
+        worktreePath,
+        branch: "feat/impl",
+        modelSelection,
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        archivedAt: null,
+        deletedAt: null,
+        settledOverride: null,
+        workflowRun: null,
+        forkedFrom: null,
+      });
+      const shells = new Map<ThreadId, ReturnType<typeof makeThreadShell>>([
+        [midDispatchThreadId, makeThreadShell(midDispatchThreadId, "/repo/wt-mid")],
+        [retryThreadId, makeThreadShell(retryThreadId, "/repo/wt-retry")],
+      ]);
+      const priorRunFor = (id: ThreadId) => ({
+        id: RunId.make(`run:prior:${id}`),
+        status: "completed" as const,
+        userMessageId: MessageId.make(`msg:prior:${id}`),
+        boundWorktreePath: shells.get(id)!.worktreePath,
+        contextHandoffId: null,
+      });
+      const landedMidRuns: Array<{
+        readonly id: RunId;
+        readonly status: "running";
+        readonly userMessageId: MessageId;
+        readonly boundWorktreePath: string;
+        readonly contextHandoffId: null;
+      }> = [];
+
+      const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+        getThreadShell: (threadId: ThreadId) => Effect.succeed(shells.get(threadId) ?? null),
+        getThreadRecords: (
+          threadId: ThreadId,
+          _parts: ReadonlyArray<string>,
+          options?: { readonly messageIds?: ReadonlyArray<MessageId> },
+        ) =>
+          Effect.gen(function* () {
+            const thread = shells.get(threadId)!;
+            if (
+              threadId === retryThreadId &&
+              options?.messageIds &&
+              options.messageIds.length > 0
+            ) {
+              yield* Deferred.succeed(enteredRetryLookup, undefined);
+              yield* Deferred.await(releaseRetryLookup);
+              return {
+                thread,
+                runs: [
+                  priorRunFor(threadId),
+                  {
+                    id: RunId.make("run:ap-retry-already-landed"),
+                    status: "running" as const,
+                    userMessageId: options.messageIds[0]!,
+                    boundWorktreePath: thread.worktreePath,
+                    contextHandoffId: null,
+                  },
+                ],
+                messages: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              };
+            }
+            return {
+              thread,
+              runs: [
+                priorRunFor(threadId),
+                ...(threadId === midDispatchThreadId ? landedMidRuns : []),
+              ],
+              messages: [],
+              contextTransfers: [],
+              contextHandoffs: [],
+            };
+          }),
+        sendToThread: (input: { readonly threadId: ThreadId; readonly messageId: MessageId }) =>
+          Effect.gen(function* () {
+            if (input.threadId === retryThreadId) {
+              sendCountForRetryThread += 1;
+            }
+            yield* Deferred.succeed(enteredMidSend, undefined);
+            yield* Deferred.await(releaseMidSend);
+            const run = {
+              id: RunId.make("run:ap-mid-dispatch"),
+              status: "running" as const,
+              userMessageId: input.messageId,
+              boundWorktreePath: shells.get(input.threadId)!.worktreePath,
+              contextHandoffId: null,
+            };
+            if (input.threadId === midDispatchThreadId) {
+              landedMidRuns.push(run);
+            }
+            return { run };
+          }),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+      const mockLaunches = Layer.succeed(
+        ThreadLaunch.ThreadLaunchService,
+        {} as unknown as ThreadLaunch.ThreadLaunchService["Service"],
+      );
+      const mockGitDriver = Layer.succeed(GitVcsDriver.GitVcsDriver, {
+        execute: () => Effect.succeed({ exitCode: 0, stdout: `${baseSha}\n`, stderr: "" }),
+      } as unknown as GitVcsDriver.GitVcsDriver["Service"]);
+
+      const { runtime, database, starts, take, end, callerAuth } = yield* makeDiscussionTestRuntime(
+        Layer.mergeAll(mockThreads, mockLaunches, mockGitDriver),
+      );
+      const keyValuesLayer = layerKeyValues.pipe(Layer.provide(database));
+      const waitForNoPendingDispatch = (runId: string) =>
+        Effect.gen(function* () {
+          const kv = yield* KeyValues;
+          yield* Effect.repeat(
+            Effect.yieldNow.pipe(
+              Effect.andThen(kv.list(`${DISCUSSION_AUTOPILOT_DISPATCH_KEY_PREFIX}${runId}:`)),
+            ),
+            { until: (entries) => entries.length === 0 },
+          );
+        }).pipe(Effect.provide(keyValuesLayer));
+
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+
+        // Subcase 1: User unlinks the continued thread while Autopilot's `sendToThread` is
+        // mid-flight -> late `linkImplementation` callback fails closed without resurrecting it.
+        const { runId: midRunId } = yield* workflows.start(
+          DISCUSSION_WORKFLOW,
+          {
+            project: "proj-1",
+            baseRef: baseSha,
+            question: "Autopilot mid-dispatch unlink guard",
+            mode: "chat",
+            participants: fourMembers.slice(0, 2),
+            chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+          },
+          { idempotencyKey: "ap-p1-2-mid-dispatch-unlink" },
+        );
+        for (const item of yield* take(2)) {
+          yield* end(item, `reply ${item.origin.step}`);
+        }
+        yield* workflows.waitFor(midRunId, (row) => row.detail === "message-1");
+        yield* workflows.updateDiscussion({
+          runId: midRunId,
+          turn: 0,
+          action: {
+            _tag: "linkImplementation",
+            threadId: midDispatchThreadId,
+            turn: 0,
+            workspace: "worktree",
+          },
+        });
+        yield* workflows.updateDiscussion(
+          {
+            runId: midRunId,
+            turn: 0,
+            action: {
+              _tag: "startAutopilot",
+              idempotencyKey: "ap-p1-2-mid-start",
+              implementer: {
+                continueThreadId: midDispatchThreadId,
+                modelSelection,
+                workspace: "worktree",
+                runtimeMode: "full-access",
+                inheritMemberMemory: false,
+                followUps: 0,
+              },
+            },
+          },
+          callerAuth,
+        );
+        const midSummary = yield* Queue.take(starts);
+        assert.equal(midSummary.origin.step, "summary-0");
+        yield* end(
+          midSummary,
+          [
+            "Plan ready.",
+            "",
+            "```plan-verdict",
+            JSON.stringify({ decision: "ready", reason: "Ready to implement.", openPoints: [] }),
+            "```",
+          ].join("\n"),
+        );
+        yield* Deferred.await(enteredMidSend);
+        yield* workflows.updateDiscussion({
+          runId: midRunId,
+          turn: 0,
+          action: { _tag: "unlinkImplementation", threadId: midDispatchThreadId },
+        });
+        yield* Deferred.succeed(releaseMidSend, undefined);
+        yield* waitForNoPendingDispatch(midRunId);
+
+        const midDetail = yield* workflows.get(midRunId);
+        expect(resolveDiscussionImplementations(midDetail.steps)).toEqual([]);
+        expect(resolveDiscussionStageReviews(midDetail.steps)).toEqual([]);
+        const midApSteps = midDetail.steps
+          .filter((step) => step.name.startsWith("autopilot-"))
+          .map((step) => step.result as DiscussionAutopilotRecord);
+        expect(midApSteps.at(-1)?.status).toBe("paused");
+        yield* workflows.cancel(midRunId);
+
+        // Subcase 2: Idempotent retry where deterministic messageId already landed
+        // (`existingContinuedRun !== undefined` skips pre-send unlink check) and user unlinks
+        // before `linkImplementation` -> callback MUST still fail closed without resurrecting it.
+        const { runId: retryRunId } = yield* workflows.start(
+          DISCUSSION_WORKFLOW,
+          {
+            project: "proj-1",
+            baseRef: baseSha,
+            question: "Autopilot idempotent retry unlink guard",
+            mode: "chat",
+            participants: fourMembers.slice(0, 2),
+            chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+          },
+          { idempotencyKey: "ap-p1-2-retry-unlink" },
+        );
+        for (const item of yield* take(2)) {
+          yield* end(item, `reply ${item.origin.step}`);
+        }
+        yield* workflows.waitFor(retryRunId, (row) => row.detail === "message-1");
+        yield* workflows.updateDiscussion({
+          runId: retryRunId,
+          turn: 0,
+          action: {
+            _tag: "linkImplementation",
+            threadId: retryThreadId,
+            turn: 0,
+            workspace: "worktree",
+          },
+        });
+        yield* workflows.updateDiscussion(
+          {
+            runId: retryRunId,
+            turn: 0,
+            action: {
+              _tag: "startAutopilot",
+              idempotencyKey: "ap-p1-2-retry-start",
+              implementer: {
+                continueThreadId: retryThreadId,
+                modelSelection,
+                workspace: "worktree",
+                runtimeMode: "full-access",
+                inheritMemberMemory: false,
+                followUps: 0,
+              },
+            },
+          },
+          callerAuth,
+        );
+        const retrySummary = yield* Queue.take(starts);
+        assert.equal(retrySummary.origin.step, "summary-0");
+        yield* end(
+          retrySummary,
+          [
+            "Plan ready.",
+            "",
+            "```plan-verdict",
+            JSON.stringify({ decision: "ready", reason: "Ready to implement.", openPoints: [] }),
+            "```",
+          ].join("\n"),
+        );
+        yield* Deferred.await(enteredRetryLookup);
+        yield* workflows.updateDiscussion({
+          runId: retryRunId,
+          turn: 0,
+          action: { _tag: "unlinkImplementation", threadId: retryThreadId },
+        });
+        yield* Deferred.succeed(releaseRetryLookup, undefined);
+        yield* waitForNoPendingDispatch(retryRunId);
+
+        expect(sendCountForRetryThread).toBe(0);
+        const retryDetail = yield* workflows.get(retryRunId);
+        expect(resolveDiscussionImplementations(retryDetail.steps)).toEqual([]);
+        expect(resolveDiscussionStageReviews(retryDetail.steps)).toEqual([]);
+        const retryApSteps = retryDetail.steps
+          .filter((step) => step.name.startsWith("autopilot-"))
+          .map((step) => step.result as DiscussionAutopilotRecord);
+        expect(retryApSteps.at(-1)?.status).toBe("paused");
+        yield* workflows.cancel(retryRunId);
       }).pipe(
         Effect.provide(runtime),
         Effect.scoped,
