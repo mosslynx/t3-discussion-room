@@ -2557,18 +2557,6 @@ export function discussionPlainSummary(text: string): string {
 
       let plain = stripMarkdownLinks(fragment, referenceLabels, renderLinkLabel, restoreRawSource);
 
-      if (footnoteLabels.size > 0 && plain.includes("[^")) {
-        const footnoteBreak =
-          hasInlineImageSlot || plain.includes("<") ? storeSlot("", "", "") : "";
-        plain = plain.replace(
-          /\[\^((?:\\[\\[\]]|[^\s\\[\]]){1,999})\]/g,
-          (match, label: string, offset: number, source: string) =>
-            !isEscapedAt(source, offset) && footnoteLabels.has(label.toLowerCase())
-              ? footnoteBreak
-              : match,
-        );
-      }
-
       const htmlTags: ScannedHtmlToken[] = [];
       if (plain.includes("<")) {
         let out = "";
@@ -2623,6 +2611,20 @@ export function discussionPlainSummary(text: string): string {
         plain = out;
       }
 
+      const hasImage =
+        hasInlineImageSlot ||
+        htmlTags.some((token) => token.kind === "tag" && !token.closing && token.tagName === "img");
+      if (footnoteLabels.size > 0 && plain.includes("[^")) {
+        const footnoteBreak = hasImage ? storeSlot("", "", "") : "";
+        plain = plain.replace(
+          /\[\^((?:\\[\\[\]]|[^\s\\[\]]){1,999})\]/g,
+          (match, label: string, offset: number, source: string) =>
+            !isEscapedAt(source, offset) && footnoteLabels.has(label.toLowerCase())
+              ? footnoteBreak
+              : match,
+        );
+      }
+
       const trimmedBeforeEmphasis = plain.trim();
       let singleDirectImage = false;
       if (htmlTags.length === 0) {
@@ -2637,9 +2639,6 @@ export function discussionPlainSummary(text: string): string {
       if (!inLink && !inImage) {
         plain = replaceBareAutolinks(plain, storeSlot, boundary, true);
       }
-      const hasImage =
-        hasInlineImageSlot ||
-        htmlTags.some((token) => token.kind === "tag" && !token.closing && token.tagName === "img");
       const emphasisBreak = hasImage ? storeSlot("", "", "") : "";
       plain = stripMarkdownEmphasis(plain, boundary, emphasisBreak);
       plain = decodeMarkdownEscapesAndEntities(plain);
