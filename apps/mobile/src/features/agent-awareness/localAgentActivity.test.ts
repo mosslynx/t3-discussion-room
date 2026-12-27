@@ -2,15 +2,13 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_WORKFLOW,
-  EnvironmentId,
-  ProjectId,
-  ProviderInstanceId,
-  ThreadId,
   type WorkflowRun,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

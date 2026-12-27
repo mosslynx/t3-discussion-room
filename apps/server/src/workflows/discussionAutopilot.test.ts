@@ -1,26 +1,30 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationOperateScope,
   AuthSessionId,
-  ChatAttachmentId,
-  DISCUSSION_WORKFLOW,
   EnvironmentId,
   MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  ChatAttachmentId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
+} from "@t3tools/contracts/chatAttachment";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  DISCUSSION_WORKFLOW,
   type DiscussionAutopilotRecord,
   type DiscussionMessage,
   type DiscussionStageReport,
   type DiscussionStageReviewRecord,
   type DiscussionStageVerdict,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   collectImplementationRunCohort,
@@ -53,6 +57,7 @@ import WorkflowRunSubjectMigration from "../persistence/Migrations/119_WorkflowR
 import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_WorkflowOpenedRunReceipts.ts";
 import WorkflowRunTagIndexMigration from "../persistence/Migrations/123_WorkflowRunTagIndex.ts";
 import WorkflowRunResultPreviewsMigration from "../persistence/Migrations/131_WorkflowRunResultPreviews.ts";
+import WorkflowStepMessageMigration from "../persistence/Migrations/182_WorkflowStepMessage.ts";
 import { ServerConfig } from "../config.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -1040,6 +1045,7 @@ const makeDiscussionTestRuntime = Effect.fn("makeDiscussionTestRuntime")(functio
       Effect.andThen(WorkflowOpenedRunReceiptsMigration),
       Effect.andThen(WorkflowRunTagIndexMigration),
       Effect.andThen(WorkflowRunResultPreviewsMigration),
+      Effect.andThen(WorkflowStepMessageMigration),
     ),
     database,
   );

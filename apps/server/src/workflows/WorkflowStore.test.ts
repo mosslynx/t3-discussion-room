@@ -3,7 +3,7 @@ import {
   DISCUSSION_WORKFLOW,
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PINNED_TAG,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -29,6 +29,7 @@ import WorkflowRunResultPreviewsMigration from "../persistence/Migrations/131_Wo
 import WorkflowRunsByWorkflowIndexMigration from "../persistence/Migrations/154_WorkflowRunsByWorkflowIndex.ts";
 import WorkflowExpiryIndexesMigration from "../persistence/Migrations/155_WorkflowExpiryIndexes.ts";
 import WorkflowRunsParentWaitIndexMigration from "../persistence/Migrations/158_WorkflowRunsParentWaitIndex.ts";
+import WorkflowStepMessageMigration from "../persistence/Migrations/182_WorkflowStepMessage.ts";
 import * as MilestoneHub from "../milestones/MilestoneHub.ts";
 import * as WorkflowStore from "./WorkflowStore.ts";
 
@@ -59,6 +60,7 @@ const withStore = <A, E>(
         Effect.andThen(WorkflowRunsByWorkflowIndexMigration),
         Effect.andThen(WorkflowExpiryIndexesMigration),
         Effect.andThen(WorkflowRunsParentWaitIndexMigration),
+        Effect.andThen(WorkflowStepMessageMigration),
       ),
     );
     return yield* Effect.provide(
@@ -793,6 +795,29 @@ it.effect("the cancel recovery sweep starts from running steps, not from every c
   ),
 );
 
+it.effect("the orphan sweep starts from unfinished runs, not from every cancelled run", () =>
+  withStore(
+    Effect.gen(function* () {
+      const store = yield* WorkflowStore.WorkflowStore;
+      const sql = yield* SqlClient.SqlClient;
+      const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      yield* store.orphans.pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          statements.push(statement.compile());
+          return Effect.succeed(statement);
+        }),
+      );
+      const plan = (yield* Effect.forEach(statements, ([query, params]) =>
+        sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params),
+      )).flatMap((rows) => rows.map((row) => row.detail));
+      assert.isFalse(
+        plan.some((detail) => /^(SCAN|SEARCH) (workflow_runs|p)\b.*\(status=\?\)/.test(detail)),
+        JSON.stringify(plan),
+      );
+    }),
+  ),
+);
+
 it.effect("a page of one workflow's runs comes in index order, with no sort of all its runs", () =>
   withStore(
     Effect.gen(function* () {
@@ -1166,3 +1191,29 @@ it("cuts a long detail between grapheme clusters", () => {
   assert.strictEqual(WorkflowStore.detailCut(`${"a".repeat(1999)}\u1000\u102b`), "a".repeat(1999));
   assert.strictEqual(WorkflowStore.detailCut("a".repeat(2001)), "a".repeat(2000));
 });
+
+it.effect("keeps new runs in start order when the list and watch share a timestamp", () =>
+  withStore(
+    Effect.gen(function* () {
+      const store = yield* WorkflowStore.WorkflowStore;
+      for (const runId of ["run-a", "run-c", "run-b"]) {
+        yield* store.runStarted({
+          runId,
+          workflow: "batch",
+          version: 1,
+          engineTag: "batch@1",
+          idempotencyKey: runId,
+          input: {},
+        });
+      }
+      for (const mode of [undefined, "preview"] as const) {
+        const listed = yield* store.runs(undefined, mode);
+        assert.strictEqual(new Set(listed.map((run) => run.started_at)).size, 1);
+        assert.deepStrictEqual(
+          listed.map((run) => run.run_id),
+          ["run-b", "run-c", "run-a"],
+        );
+      }
+    }),
+  ),
+);

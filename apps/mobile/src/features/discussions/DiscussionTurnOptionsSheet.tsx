@@ -4,13 +4,10 @@ import {
   isDiscussionFollowUpPreset,
   parseDiscussionFollowUpsInput,
 } from "@t3tools/client-runtime/discussion";
-import {
-  MAX_DISCUSSION_FOLLOW_UPS,
-  MIN_DISCUSSION_FOLLOW_UPS,
-  type ModelSelection,
-  type RuntimeMode,
-  type ServerConfig,
-} from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import { MAX_DISCUSSION_FOLLOW_UPS, MIN_DISCUSSION_FOLLOW_UPS } from "@t3tools/contracts/workflow";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";

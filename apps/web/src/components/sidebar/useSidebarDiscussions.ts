@@ -1,8 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
-import { type EnvironmentId, type WorkflowRun } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { WorkflowRun } from "@t3tools/contracts/workflow";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import { environmentIdsKey } from "../../state/environmentAtomList";
 import { serverEnvironment } from "../../state/server";

@@ -6,12 +6,9 @@ import {
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { PROJECT_FOLDER_PREVIEW_COUNT } from "@t3tools/client-runtime/state/thread-list";
-import type {
-  ContextMenuSource,
-  EnvironmentId,
-  EnvironmentMachineKind,
-  ScopedProjectRef,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentMachineKind, ScopedProjectRef } from "@t3tools/contracts/environment";
+import type { ContextMenuSource } from "@t3tools/contracts/ipc";
 import { part, plural, T, useGT } from "gt-react";
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, type ReactNode, useState } from "react";

@@ -1,20 +1,15 @@
 // Agent steps as threads: a step's turn is an ordinary thread turn that was asked for a result.
-import {
-  CommandId,
-  DISCUSSION_WORKFLOW,
-  MessageId,
-  type ModelSelection,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DISCUSSION_WORKFLOW } from "@t3tools/contracts/workflow";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   finalAssistantTextForRun,
   subagentResultForRun,
 } from "@t3tools/provider-core/server/subagentProjection";
+import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
@@ -25,14 +20,13 @@ import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
 import * as AttachmentClaims from "../orchestration-v2/AttachmentClaims.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
-import * as Digest from "effect/crypto/Digest";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -56,6 +50,7 @@ import {
 } from "./discussionImplementation.ts";
 import * as WorkflowAgentLinks from "./WorkflowAgentLinks.ts";
 import {
+  agentMessageId,
   discussionTranscript,
   isProjectPath,
   launchOnContinue,
@@ -98,7 +93,6 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
-  const digest = yield* Digest.Digest;
   const linked = yield* WorkflowAgentLinks.make;
   const forge = yield* WorkflowForge;
   const threadIssues = yield* ThreadIssueService.ThreadIssueService;
@@ -161,15 +155,6 @@ const make = Effect.gen(function* () {
   const elsewhere = (environment: string | undefined) =>
     environment === here ? undefined : environment;
 
-  // Thread, message and command ids all derive from the step's key, so a start that is asked for
-  // again after a crash finds the turn it already started.
-  const idOf = Effect.fn("WorkflowAgentThreads.idOf")(function* (key: string) {
-    const hash = yield* digest
-      .digest(Digest.sha256, new TextEncoder().encode(key))
-      .pipe(Effect.mapError(failed("Could not derive the turn's id")));
-    return `workflow:${Hex.encode(hash)}`;
-  });
-
   const projectDefaults = Effect.fn("WorkflowAgentThreads.projectDefaults")(function* (
     projectId: ProjectId,
   ) {
@@ -200,7 +185,7 @@ const make = Effect.gen(function* () {
 
   const agents = WorkflowAgents.of({
     findStartedTurn: Effect.fn("WorkflowAgentThreads.findStartedTurn")(function* (input) {
-      const id = yield* idOf(input.key);
+      const id = agentMessageId(input.key);
       const environment = elsewhere(input.environment);
       if (environment !== undefined) return undefined;
       const targetThreadId = ThreadId.make(input.thread ?? id);
@@ -231,7 +216,7 @@ const make = Effect.gen(function* () {
       return { threadId: targetThreadId, turnId: existing.id };
     }),
     start: Effect.fn("WorkflowAgentThreads.start")(function* (input) {
-      const id = yield* idOf(input.key);
+      const id = agentMessageId(input.key);
       const environment = elsewhere(input.environment);
       if (environment !== undefined && input.launch?.discussion) {
         return yield* new WorkflowAgentError({
@@ -525,15 +510,22 @@ const make = Effect.gen(function* () {
               turnItemRunId: run.id,
               turnItemTypes: ["error"],
             })
-            .pipe(Effect.option);
-          const error = Option.getOrUndefined(records)?.turnItems.findLast(
-            (item) => item.type === "error",
-          )?.failure;
+            .pipe(Effect.mapError(failed("Could not read the turn's failure")), Effect.result);
+          if (Result.isFailure(records)) {
+            // A stopped turn only needs the detail for display. A failed turn needs it to decide
+            // whether to start another turn.
+            if (ending === "stopped") return { ending, detail: run.status, reply: "" };
+            return { ending: "unreadable" as const, detail: records.failure.reason, reply: "" };
+          }
+          const items = records.success.turnItems;
+          const failure = items.findLast((item) => item.type === "error")?.failure;
+          const limited = latestRootProviderFailure(run, items)?.class === "usage_limit";
           return {
             ending,
-            ...(error ? { failureClass: error.class } : {}),
-            detail: error ? `${run.status}: ${error.message}` : run.status,
+            ...(failure ? { failureClass: failure.class } : {}),
+            detail: failure ? `${run.status}: ${failure.message}` : run.status,
             reply: "",
+            ...(limited ? { usageLimited: true } : {}),
           };
         }
         const records = yield* threads
@@ -630,8 +622,8 @@ const make = Effect.gen(function* () {
               ),
             );
         }
-        const prefixes = yield* Effect.forEach([idempotencyKey, runId], (key) =>
-          Effect.map(idOf(key), (id) => `${toSafeThreadAttachmentSegment(id)}-`),
+        const prefixes = [idempotencyKey, runId].map(
+          (key) => `${toSafeThreadAttachmentSegment(agentMessageId(key))}-`,
         );
         yield* Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
@@ -682,7 +674,7 @@ const make = Effect.gen(function* () {
           });
         // The meeting owns the files, including for listeners who may first speak after uploads expire.
         const claimed = yield* AttachmentClaims.claimPendingAttachments({
-          threadId: yield* idOf(runId),
+          threadId: agentMessageId(runId),
           attachments,
         }).pipe(
           Effect.provideContext(files),

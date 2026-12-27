@@ -2,7 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
-import type { CustomSyncRelayState } from "@t3tools/contracts";
+import type { CustomSyncRelayState } from "@t3tools/contracts/customSyncRelay";
 import * as DateTime from "effect/DateTime";
 import WebSocket, { type RawData } from "ws";
 

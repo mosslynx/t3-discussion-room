@@ -1,20 +1,22 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import {
-  WS_METHODS,
   discussionSummaryStep,
   type DiscussionHistoryMeta,
   type DiscussionHistoryWindow,
   type DiscussionTurnIndexEntry,
-  type EnvironmentId,
   type WorkflowRunDetail,
   type WorkflowRunsSnapshot,
   type WorkflowStep,
   type WorkflowStepStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { request } from "../rpc/client.ts";

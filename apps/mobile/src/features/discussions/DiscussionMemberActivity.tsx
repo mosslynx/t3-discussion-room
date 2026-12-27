@@ -27,7 +27,8 @@ import {
   getQuestionAnswerHistory,
   userInputRequestQuestions,
 } from "@t3tools/client-runtime/work-log/user-input";
-import { ThreadId, type EnvironmentId, type ToolActivityIcon } from "@t3tools/contracts";
+import { ThreadId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ToolActivityIcon } from "@t3tools/contracts/providerRuntime";
 import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";

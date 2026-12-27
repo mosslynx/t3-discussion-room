@@ -1,4 +1,4 @@
-import type { DiscussionInput } from "@t3tools/contracts";
+import type { DiscussionInput } from "@t3tools/contracts/workflow";
 import { T, useGT } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon, LockKeyholeIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";

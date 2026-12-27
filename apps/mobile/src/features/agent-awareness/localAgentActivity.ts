@@ -3,12 +3,12 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   DISCUSSION_WORKFLOW,
   isDiscussionArchived,
-  type EnvironmentId,
   type WorkflowRun,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { mSource, msg } from "gt-react-native";
 
 import type { MessageResolver } from "../../i18n/messages";

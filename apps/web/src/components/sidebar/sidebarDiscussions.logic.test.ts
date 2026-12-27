@@ -1,12 +1,11 @@
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PINNED_TAG,
   DISCUSSION_WORKFLOW,
-  EnvironmentId,
-  ProjectId,
   discussionProjectTag,
   type WorkflowRun,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { describe, expect, it } from "vite-plus/test";
 
 import { sidebarDiscussionKey, type SidebarDiscussionItem } from "../chat/discussion.logic";

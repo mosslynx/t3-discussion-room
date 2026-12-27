@@ -1,6 +1,5 @@
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type EnvironmentId,
-  type ThreadId,
   VCS_IMPLEMENTATION_STATUS_MAX_BATCH,
   type VcsImplementationStatusItem,
   type VcsImplementationStatusesInput,
@@ -9,8 +8,9 @@ import {
   type VcsRefreshStatusResponse,
   type VcsStatusResult,
   type VcsStatusSubscriptionInput,
-  WS_METHODS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/git";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -19,7 +19,8 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import {
   createEnvironmentRpcCommand,
@@ -538,6 +539,11 @@ export function createVcsEnvironmentAtoms<R, E>(
       concurrency: vcsCommandConcurrency,
       onSettled: invalidateRefsAndImplementationStatuses,
     }),
+    createWorktreeAhead: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:vcs:create-worktree-ahead",
+      tag: WS_METHODS.vcsCreateWorktree,
+      concurrency: { mode: "singleFlight", key: (target) => JSON.stringify(target) },
+    }),
     worktreeSetup: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:vcs:worktree-setup",
       subscribe: ({ threadId }: { readonly threadId: ThreadId }) =>
@@ -660,4 +666,21 @@ export async function readRefExists<E>(
     cursor = page.value.nextCursor ?? undefined;
   } while (cursor !== undefined);
   return false;
+}
+
+/** Call on each edit of a draft that will start in a new worktree, so it is ready on send. */
+export function createWorktreeWhileTyping(
+  registry: AtomRegistry.AtomRegistry,
+  vcs: Pick<ReturnType<typeof createVcsEnvironmentAtoms>, "createWorktreeAhead">,
+  config: Pick<ServerConfig, "environment" | "settings"> | null | undefined,
+  project: { environmentId: EnvironmentId; workspaceRoot: string } | null | undefined,
+  refName: string | null | undefined,
+  startFromOrigin: boolean,
+): void {
+  const on =
+    config?.settings.fastWorktreeCheckout && config.environment.capabilities.createWorktreeAhead;
+  if (!on || !project || !refName) return;
+  const input = { cwd: project.workspaceRoot, refName, startFromOrigin, path: null, ahead: true };
+  const target = { environmentId: project.environmentId, input };
+  void runAtomCommand(registry, vcs.createWorktreeAhead, target, { reportFailure: false });
 }

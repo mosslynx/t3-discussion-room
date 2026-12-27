@@ -5,36 +5,33 @@ import {
   decodeComposerContextFragment,
 } from "@t3tools/shared/composerContextClipboard";
 import appCss from "../../index.css?inline";
+import { AuthFilesystemReadScope, AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ComposerContextId } from "@t3tools/contracts/composerContext";
+import type { VcsImplementationStatusItem } from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import {
-  AuthFilesystemReadScope,
-  AuthOrchestrationOperateScope,
-  ComposerContextId,
-  DEFAULT_SERVER_SETTINGS,
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PINNED_TAG,
   DISCUSSION_WORKFLOW,
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
   discussionAutopilotStep,
   discussionDeliveryStep,
   discussionStageReviewStep,
   type DiscussionAutopilotRecord,
   type DiscussionInput,
   type DiscussionStageReviewRecord,
-  type ModelSelection,
-  type ServerProviderModel,
-  type VcsImplementationStatusItem,
   type WorkflowRunDetail,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { useRef, useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
@@ -1076,8 +1073,8 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps w
       ],
     }),
   );
-  await expect.element(screen.getByText("GPT-5.4 Mini")).toBeVisible();
-  await expect.element(screen.getByText("Extra High")).toBeVisible();
+  await expect.element(codexMemberButton.getByText("GPT-5.4 Mini")).toBeVisible();
+  await expect.element(codexMemberButton.getByText("Extra High")).toBeVisible();
 
   // Switching away from Members tab closes the anchored picker and keeps it closed on return.
   await channelsTab.click();

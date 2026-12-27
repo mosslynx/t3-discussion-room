@@ -1,11 +1,11 @@
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   type DiscussionInput,
   type DiscussionRoundSummary,
   discussionSummaryStep,
-  type ModelSelection,
-  type ProviderInstanceId,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { T, useGT, useMessages } from "gt-react";
 import {
   AlertCircleIcon,

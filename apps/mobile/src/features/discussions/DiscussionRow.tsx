@@ -6,7 +6,7 @@ import {
   type SidebarDiscussionMenuId,
 } from "@t3tools/client-runtime/discussion";
 import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
-import { isDiscussionPinned } from "@t3tools/contracts";
+import { isDiscussionPinned } from "@t3tools/contracts/workflow";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useGT, useMessages } from "gt-react-native";
 import { Pressable, View } from "react-native";
@@ -23,6 +23,7 @@ import { copyThreadReference } from "../../lib/copyThreadReference";
 const MENU_ICON_BY_ID: Readonly<Record<SidebarDiscussionMenuId, Extract<AppSymbolName, string>>> = {
   "open-discussion": "bubble.left.and.bubble.right",
   "open-run": "arrow.up.right",
+  "add-to-chat": "plus.bubble",
   "copy-link": "link",
   copy: "doc.on.doc",
   "copy-id": "doc.on.doc",

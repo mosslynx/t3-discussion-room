@@ -4,14 +4,11 @@ import {
   discussionSendActionMode,
   formatDiscussionQueuedScope,
 } from "@t3tools/client-runtime/discussion";
-import type {
-  ComposerContextId,
-  DiscussionInput,
-  DiscussionMessage,
-  ProviderDriverKind,
-  RuntimeMode,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ComposerContextId } from "@t3tools/contracts/composerContext";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { DiscussionInput, DiscussionMessage } from "@t3tools/contracts/workflow";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
 import { useState, type RefObject } from "react";

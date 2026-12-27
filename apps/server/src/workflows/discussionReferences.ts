@@ -3,14 +3,18 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import {
   type ChatFileAttachment,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+} from "@t3tools/contracts/chatAttachment";
+import type {
+  DiscussionContextRecord,
+  ThreadContextRecord,
+} from "@t3tools/contracts/composerContext";
+import {
   DISCUSSION_WORKFLOW,
   DiscussionInput,
   type DiscussionMaterials,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-  type DiscussionContextRecord,
-  type ThreadContextRecord,
   type WorkflowRunDetail,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import {
   assistantCitationsToPlainText,
   splitsSurrogatePair,

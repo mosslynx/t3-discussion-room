@@ -5,7 +5,8 @@ import {
   sidebarDiscussionKey,
   type SidebarDiscussionItem,
 } from "@t3tools/client-runtime/discussion";
-import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { LegendList } from "@legendapp/list/react-native";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";

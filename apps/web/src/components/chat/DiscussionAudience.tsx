@@ -1,4 +1,4 @@
-import type { ModelSelection } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { T, useGT } from "gt-react";
 import { AtSignIcon, CheckIcon, ChevronDownIcon, XIcon } from "lucide-react";
 import { useState } from "react";

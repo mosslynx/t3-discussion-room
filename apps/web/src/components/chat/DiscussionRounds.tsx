@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { workflowRunState } from "@t3tools/client-runtime/workflows";
-import type { EnvironmentId, WorkflowRunDetail } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { WorkflowRunDetail } from "@t3tools/contracts/workflow";
 import { T, useGT, useMessages } from "gt-react";
 import { CheckIcon } from "lucide-react";
 import { useState } from "react";

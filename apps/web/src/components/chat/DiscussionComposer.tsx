@@ -6,33 +6,34 @@ import {
   type DiscussionLoadEarlierOptions,
 } from "@t3tools/client-runtime/state/discussion-history";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { type EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthOrchestrationOperateScope,
-  clampManagedRuntimeMode,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  type ChatAttachment,
+} from "@t3tools/contracts/chatAttachment";
+import { clampManagedRuntimeMode } from "@t3tools/contracts/managedPolicy";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import {
   discussionScope,
   indexDiscussionStageReviews,
   isDiscussionArchived,
-  type EnvironmentId,
-  PROVIDER_DISPLAY_NAMES,
-  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
-  ThreadId,
-  type ChatAttachment,
   discussionMessageStep,
   type DiscussionMessage,
   type DiscussionRoundSummary,
   type DiscussionStageReviewRecord,
-  type ModelSelection,
-  type ProviderInstanceId,
-  type RuntimeMode,
   type WorkflowRunDetail,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import {
   deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,

@@ -1,10 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import {
-  isDiscussionPinned,
-  type ContextMenuSource,
-  type EnvironmentMachineKind,
-} from "@t3tools/contracts";
+import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
+import type { ContextMenuSource } from "@t3tools/contracts/ipc";
+import { isDiscussionPinned } from "@t3tools/contracts/workflow";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { T, useGT } from "gt-react";
 import {

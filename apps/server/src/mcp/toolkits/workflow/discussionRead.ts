@@ -1,3 +1,5 @@
+import { NonNegativeInt, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
   DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
@@ -7,8 +9,6 @@ import {
   DiscussionImplementationUnlink,
   DiscussionMessage,
   DiscussionRoundSummary,
-  NonNegativeInt,
-  OrchestratorMcpFailure,
   WorkflowRunStatus,
   discussionMessageStep,
   discussionScope,
@@ -19,9 +19,8 @@ import {
   type DiscussionReviewTarget,
   type DiscussionStageReport,
   type DiscussionStageVerdict,
-  type ThreadId,
   type WorkflowRunDetail,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

@@ -3,11 +3,11 @@ import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import { assert, it } from "@effect/vitest";
 import {
-  DEFAULT_SERVER_SETTINGS,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderInstanceConfigMap,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import { makeProviderProxyBindings } from "./ProviderProxy.ts";
 

@@ -4,17 +4,15 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   isDiscussionArchived,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
   WorkflowRequestError,
-  type EnvironmentId,
-  type ModelSelection,
-  type ProjectId,
-  type ProviderInstanceId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { useRouter } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { useGT, useMessages } from "gt-react";

@@ -1,4 +1,13 @@
 import {
+  getProviderAttachmentLimitError,
+  isProviderSendTurnSupportedImageMimeType,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  type ChatAttachment,
+  type ChatFileAttachment,
+} from "@t3tools/contracts/chatAttachment";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import {
   DISCUSSION_FOLLOW_UPS,
   DISCUSSION_PASS,
   discussionAudienceOf,
@@ -7,8 +16,6 @@ import {
   DISCUSSION_WORKFLOW,
   DiscussionInput,
   DiscussionMaterials,
-  getProviderAttachmentLimitError,
-  isProviderSendTurnSupportedImageMimeType,
   DiscussionMessage,
   discussionMessageStep,
   discussionProjectTag,
@@ -18,25 +25,20 @@ import {
   discussionSummaryStep,
   DiscussionSummaryModel,
   DiscussionTurnDelivery,
-  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   resolveDiscussionAutopilot,
   resolveDiscussionImplementations,
   resolveDiscussionMemberDelivery,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviews,
-  type ChatAttachment,
-  type ChatFileAttachment,
   type DiscussionDeliveryFailureReasonCode,
   type DiscussionDeliveryMemberRecord,
   type DiscussionReviewSnapshot,
-  type RuntimeMode,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { Activity } from "effect/workflow";
+import * as Activity from "effect/workflow/Activity";
 import {
   buildBudgetedDiscussionCatchUpPrompt,
   DiscussionRoundSummarySnapshotSchema,

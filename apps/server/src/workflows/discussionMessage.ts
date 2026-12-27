@@ -1,15 +1,19 @@
 import {
   ChatFileAttachment as ChatFileAttachmentSchema,
-  type DiscussionContextRecord,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  getProviderAttachmentLimitError,
+} from "@t3tools/contracts/chatAttachment";
+import type {
+  DiscussionContextRecord,
+  ThreadContextRecord,
+} from "@t3tools/contracts/composerContext";
+import {
   type DiscussionMaterials,
   type DiscussionMessage,
   MAX_DISCUSSION_FOLLOW_UPS,
   MIN_DISCUSSION_FOLLOW_UPS,
-  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  type ThreadContextRecord,
   discussionAudienceOf,
-  getProviderAttachmentLimitError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import * as Option from "effect/Option";

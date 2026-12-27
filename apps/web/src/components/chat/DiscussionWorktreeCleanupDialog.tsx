@@ -10,7 +10,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { isSameOrInsideProjectPath } from "@t3tools/shared/path";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { AlertTriangleIcon, FolderMinusIcon, InfoIcon, RefreshCwIcon } from "lucide-react";

@@ -17,26 +17,25 @@ import {
 } from "@t3tools/client-runtime/state/context-window";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { EditorId } from "@t3tools/contracts/editor";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProjectScript } from "@t3tools/contracts/project";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import {
-  AuthOrchestrationOperateScope,
   indexDiscussionStageReviews,
-  resolveEnvironmentMachineKind,
   type DiscussionHistoryMeta,
   type DiscussionInput,
   type DiscussionStageReviewRecord,
-  type EditorId,
-  type EnvironmentId,
-  type ModelSelection,
-  type ProjectScript,
-  type ProviderInstanceId,
-  type ResolvedKeybindingsConfig,
-  type ScopedThreadRef,
-  type ThreadId,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import type { EffortDisplay } from "@t3tools/contracts/settings";
 import { Link } from "@tanstack/react-router";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { part, plural, T, useGT, useMessages } from "gt-react";
 import {
   ArchiveIcon,

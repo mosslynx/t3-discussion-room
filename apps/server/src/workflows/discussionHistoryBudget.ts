@@ -1,17 +1,19 @@
 // oxlint-disable effecttsgo/node-builtin-import -- sha256 attachment id derivation and atomic file write for frozen history attachments
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import { NonNegativeInt } from "@t3tools/contracts/baseSchemas";
 import {
   type ChatAttachment,
   ChatFileAttachment,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+} from "@t3tools/contracts/chatAttachment";
+import {
   DISCUSSION_PASS,
   type DiscussionDeliveryFailureReasonCode,
   type DiscussionMaterials,
   DiscussionStageVerdictDecision,
-  NonNegativeInt,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import {
   expandAssistantCitationsForProvider,
   splitsSurrogatePair,

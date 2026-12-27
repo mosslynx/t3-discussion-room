@@ -1,6 +1,6 @@
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
 import {
   DISCUSSION_PASS,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   discussionAudienceOf,
   type DiscussionMessage,
   type DiscussionParticipant,
@@ -8,7 +8,7 @@ import {
   type DiscussionStageReportStatus,
   type DiscussionStageVerdict,
   type DiscussionSummaryModel,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import {
   assistantCitationsToPlainText,
   splitsSurrogatePair,
@@ -17,7 +17,7 @@ import { replaceComposerContextReferences } from "@t3tools/shared/composerContex
 import { formatAutopilotPauseRuleBlock } from "@t3tools/shared/discussionAutopilotPrompt";
 import { searchableMessageSegments } from "@t3tools/shared/threadFindText";
 
-import { graphemePrefix } from "../utils/graphemePrefix.ts";
+import { graphemePrefix } from "@t3tools/shared/graphemes";
 import { estimateFinalProviderInputChars } from "./discussionHistoryBudget.ts";
 
 export interface DiscussionSummaryReply {

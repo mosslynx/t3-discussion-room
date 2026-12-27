@@ -1,5 +1,9 @@
 import { isDefaultDiscussionStageReviewStage } from "@t3tools/client-runtime/discussion";
-import { discussionSummaryStep, type DiscussionInput, type WorkflowStep } from "@t3tools/contracts";
+import {
+  discussionSummaryStep,
+  type DiscussionInput,
+  type WorkflowStep,
+} from "@t3tools/contracts/workflow";
 import { T, useGT, useMessages } from "gt-react";
 import {
   ChevronDownIcon,

@@ -72,12 +72,16 @@ import {
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/state/threads";
 import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { ThreadId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { VcsImplementationStatusItem } from "@t3tools/contracts/git";
+import type { ProviderOptionSelection } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
-  AuthOrchestrationOperateScope,
   DISCUSSION_PASS,
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_WORKFLOW,
-  ThreadId,
   discussionMessageStep,
   discussionScope,
   indexDiscussionStageReviews,
@@ -88,14 +92,9 @@ import {
   resolveDiscussionSummaryModel,
   type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
-  type EnvironmentId,
-  type ModelSelection,
-  type ProviderOptionSelection,
-  type RuntimeMode,
-  type VcsImplementationStatusItem,
   type WorkflowRunDetail,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import {
   StackActions,
@@ -103,7 +102,8 @@ import {
   useNavigation,
   type StaticScreenProps,
 } from "@react-navigation/native";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import * as Haptics from "expo-haptics";
 import { part, plural, T, useGT, useMessages } from "gt-react-native";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";

@@ -13,13 +13,13 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { threadErrorText } from "@t3tools/client-runtime/state/threads";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationOperateScope,
   ThreadId,
   type EnvironmentId,
-  type ProviderApprovalDecision,
   type RuntimeRequestId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 import * as Haptics from "expo-haptics";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import { useState, useSyncExternalStore } from "react";

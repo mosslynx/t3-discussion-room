@@ -21,19 +21,17 @@ import {
   serverProvidersToDiscussionAccountEntries,
 } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { VcsImplementationStatusItem, VcsMergeBranchResult } from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import type {
   DiscussionAutopilotRecord,
   DiscussionHistoryMeta,
   DiscussionInput,
-  EnvironmentId,
-  ModelSelection,
-  ServerConfig,
-  ThreadId,
-  VcsImplementationStatusItem,
-  VcsMergeBranchResult,
   WorkflowStep,
-} from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+} from "@t3tools/contracts/workflow";
+import * as Atom from "effect/reactivity/Atom";
 import * as Haptics from "expo-haptics";
 import { part, plural, T, useGT, useMessages } from "gt-react-native";
 import { useState } from "react";

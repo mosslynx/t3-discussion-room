@@ -10,8 +10,8 @@ import {
   ThreadId,
   type EnvironmentId,
   type RuntimeRequestId,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { T, useGT, useMessages } from "gt-react";
 import { useRef, useState } from "react";
 
@@ -213,12 +213,15 @@ function MemberActivity({
     respondingRequestIds: EMPTY_RESPONDING_REQUEST_IDS,
     canOperateThread: false,
     onRespondToApproval: undefined,
+    onCiteAssistantText: undefined,
+    onAskAssistantTextInSideChat: undefined,
     citationRequest: null,
     onReplyToResponse: undefined,
     listRef,
     timestampFormat,
     routeThreadKey,
     threadRef,
+    readAloudEnabled: false,
     markdownCwd: cwd,
     resolvedTheme,
     workspaceRoot: cwd,

@@ -2,7 +2,9 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import { useNavigation, useNavigationState } from "@react-navigation/native";
 import { use } from "react";
 
@@ -18,6 +20,7 @@ import { DiscussionModeSwitch } from "../../discussions/DiscussionModeSwitch";
 import { DiscussionSidebarPane } from "../../discussions/DiscussionSidebarPane";
 import { useDiscussionListMode } from "../../discussions/discussionState";
 import { useSelectWorkspaceDetail } from "./useSelectWorkspaceDetail";
+import { readNewThreadProject } from "../../../state/new-thread-project";
 
 type Route = { readonly name: string; readonly params?: object };
 
@@ -85,7 +88,18 @@ export function WorkspaceThreadSidebar() {
       selectedThreadKey={selectedThread}
       onOpenSettings={() => openWorkspaceTab("settings")}
       onOpenEnvironmentSettings={() => openSettings(navigation, "SettingsEnvironments")}
-      onNewThreadInProject={(project: EnvironmentProject) =>
+      onNewThreadInGroup={(group: ThreadGroup, projectRef: ScopedProjectRef) =>
+        selectThreadRoute({
+          draft: {
+            requestId: uuidv4(),
+            environmentId: String(projectRef.environmentId),
+            projectId: String(projectRef.projectId),
+            group,
+          },
+        })
+      }
+      onNewThreadInProject={(folderProject: EnvironmentProject) => {
+        const project = readNewThreadProject(folderProject);
         selectThreadRoute({
           draft: {
             requestId: uuidv4(),
@@ -93,8 +107,8 @@ export function WorkspaceThreadSidebar() {
             projectId: String(project.id),
             title: project.title,
           },
-        })
-      }
+        });
+      }}
       onNewThreadOnBranch={(thread: EnvironmentThreadShell) =>
         selectThreadRoute({
           draft: {

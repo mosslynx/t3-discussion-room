@@ -1,10 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  ProviderProxyRouteId,
-  type ProviderProxyRoute,
-  type EnvironmentId,
-  type UnifiedSettings,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderProxyRouteId } from "@t3tools/contracts/providerInstance";
+import type { ProviderProxyRoute, UnifiedSettings } from "@t3tools/contracts/settings";
 import { isPublicIpv4Host } from "@t3tools/shared/hostClassification";
 import { PlusIcon, Trash2Icon } from "lucide-react";
 import { T, useGT } from "gt-react";
@@ -193,11 +190,8 @@ function ProxyTest({
         disabled={checking || !validPort(port)}
         onClick={async () => {
           setChecking(true);
-          try {
-            setResult(await test(route));
-          } finally {
-            setChecking(false);
-          }
+          setResult(await test(route));
+          setChecking(false);
         }}
       >
         <T>Test</T>

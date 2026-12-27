@@ -1,10 +1,8 @@
 import { discussionDisplayTitle, discussionRunProjectId } from "@t3tools/client-runtime/discussion";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import {
-  DISCUSSION_WORKFLOW,
-  type DiscussionContextRecord,
-  type ProjectId,
-} from "@t3tools/contracts";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { DiscussionContextRecord } from "@t3tools/contracts/composerContext";
+import { DISCUSSION_WORKFLOW } from "@t3tools/contracts/workflow";
 import { Link } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { MessagesSquareIcon } from "lucide-react";

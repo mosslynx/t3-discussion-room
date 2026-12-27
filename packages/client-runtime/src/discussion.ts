@@ -2,6 +2,41 @@ import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  ComposerContextRecord,
+  DiscussionContextRecord,
+  OrchestrationMessageContext,
+  ResponseContextRecord,
+} from "@t3tools/contracts/composerContext";
+import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
+import {
+  VCS_IMPLEMENTATION_STATUS_MAX_BATCH,
+  VCS_MERGE_CONFLICT_MAX_PATHS,
+  type VcsAbortMergeInput,
+  type VcsAbortMergeResult,
+  type VcsImplementationCompareTarget,
+  type VcsImplementationCompareTargetSource,
+  type VcsImplementationMergeConfidence,
+  type VcsImplementationMergeState,
+  type VcsImplementationStatusItem,
+  type VcsImplementationStatusQueryItem,
+  type VcsImplementationStatusesInput,
+  type VcsImplementationStatusesResult,
+  type VcsMergeBranchFailureReason,
+  type VcsMergeBranchInput,
+  type VcsMergeBranchResult,
+  type VcsMergeBranchStrategy,
+} from "@t3tools/contracts/git";
+import type { ContextMenuItem } from "@t3tools/contracts/ipc";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type {
+  ServerProvider,
+  ServerProviderModel,
+  ServerProviderState,
+} from "@t3tools/contracts/server";
 import {
   DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS,
   DISCUSSION_FOLLOW_UPS,
@@ -23,15 +58,9 @@ import {
   DiscussionRoundSummary,
   DiscussionStageReviewActionKind,
   DiscussionStageReviewRecord,
-  EnvironmentId,
   MAX_DISCUSSION_FOLLOW_UPS,
   MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS,
   MIN_DISCUSSION_FOLLOW_UPS,
-  ProjectId,
-  RunId,
-  ThreadId,
-  VCS_IMPLEMENTATION_STATUS_MAX_BATCH,
-  VCS_MERGE_CONFLICT_MAX_PATHS,
   discussionAudienceOf,
   discussionAutopilotStep,
   discussionDeliveryStep,
@@ -47,6 +76,7 @@ import {
   isDiscussionAutopilotTerminal,
   isDiscussionPinned,
   isDiscussionStageReviewActive,
+  isDiscussionStageReviewSuperseded,
   isDiscussionValidReplyText,
   nextDiscussionAutopilotSeq,
   resolveActiveDiscussionStageReview,
@@ -54,16 +84,12 @@ import {
   resolveDiscussionAutopilotWithSeq,
   resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
+  resolveDiscussionMemberDelivery,
   resolveDiscussionRoster,
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviewForThread,
   resolveDiscussionStageReviews,
-  isDiscussionStageReviewSuperseded,
-  resolveDiscussionMemberDelivery,
   resolveDiscussionTurnDeliveries,
-  type ComposerContextRecord,
-  type ContextMenuItem,
-  type DiscussionContextRecord,
   type DiscussionAutopilotBindingChangeField,
   type DiscussionAutopilotResumePreflightResult,
   type DiscussionAutopilotResumeUnrecoverableReason,
@@ -87,36 +113,10 @@ import {
   type DiscussionStageVerdict,
   type DiscussionStageVerdictDecision,
   type DiscussionTurnDelivery,
-  type ModelSelection,
-  type OrchestrationMessageContext,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type ProviderInteractionMode,
-  type ResponseContextRecord,
-  type RuntimeMode,
-  type ScopedProjectRef,
-  type ScopedThreadRef,
-  type ServerProvider,
-  type ServerProviderModel,
-  type ServerProviderState,
-  type VcsAbortMergeInput,
-  type VcsAbortMergeResult,
-  type VcsImplementationCompareTarget,
-  type VcsImplementationCompareTargetSource,
-  type VcsImplementationMergeConfidence,
-  type VcsImplementationMergeState,
-  type VcsImplementationStatusItem,
-  type VcsImplementationStatusQueryItem,
-  type VcsImplementationStatusesInput,
-  type VcsImplementationStatusesResult,
-  type VcsMergeBranchFailureReason,
-  type VcsMergeBranchInput,
-  type VcsMergeBranchResult,
-  type VcsMergeBranchStrategy,
   type WorkflowRun,
   type WorkflowRunDetail,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { renderCodexDirectivesForCopy } from "@t3tools/shared/codexMarkdownDirectives";
 import {
   collectComposerContextReferences,
@@ -148,7 +148,7 @@ import {
   type ThreadRunSummary,
   type ThreadStructureRuntime,
 } from "./state/models.ts";
-import { SCRATCH_PROJECT_TITLE } from "./state/projectGrouping.ts";
+import { SCRATCH_PROJECT_TITLE } from "./state/scratchProjectTitle.ts";
 import { isScratchProject } from "./state/projects.ts";
 import { workflowAnswer } from "./workflows.ts";
 
@@ -955,19 +955,42 @@ function extractHtmlTreeText(
     }
   }
 
+  const isInlineImage = (node: HtmlTreeNode | undefined): boolean => {
+    if (node?.type !== "element") return false;
+    if (node.tagName === "img") return true;
+    if (node.tagName !== "a") return false;
+    const children = node.children.filter(
+      (child) => child.type !== "text" || child.value.trim() !== "",
+    );
+    const child = children[0];
+    return children.length === 1 && child?.type === "element" && child.tagName === "img";
+  };
+
+  const inlineChildrenText = (children: ReadonlyArray<HtmlTreeNode>): string => {
+    let text = "";
+    let afterLabeledImage = false;
+    for (const child of children) {
+      const value = walk(child);
+      if (child.type === "element" && BLOCK_HTML_CHILDREN.has(child.tagName)) {
+        text += ` ${value} `;
+        afterLabeledImage = false;
+        continue;
+      }
+      const image = isInlineImage(child);
+      if (image && value === "") continue;
+      text += image && afterLabeledImage ? ` ${value}` : value;
+      afterLabeledImage = image;
+    }
+    return text;
+  };
+
   const walk = (node: HtmlTreeRootNode | HtmlTreeNode): string => {
     if (node.type === "text") return node.value;
     if (node.type === "element" && node.tagName === "br") return " ";
     if (node.type === "element" && node.tagName === "img") return node.alt ?? "";
     const text =
       node.type === "element" && INLINE_HTML_PARENTS.has(node.tagName)
-        ? node.children
-            .map((child) =>
-              child.type === "element" && BLOCK_HTML_CHILDREN.has(child.tagName)
-                ? ` ${walk(child)} `
-                : walk(child),
-            )
-            .join("")
+        ? inlineChildrenText(node.children)
         : node.children.map(walk).join(" ");
     return options.convertThreadLinks &&
       node.type === "element" &&
@@ -1198,7 +1221,7 @@ const FENCE_OPENER_LINE = /^(`{3,}|~{3,})([^\n]*)$/;
 const FENCE_CLOSER_LINE = /^(`{3,}|~{3,})[ \t]*$/;
 const ATX_HEADING_PREFIX = /^#{1,6}(?:[ \t]+|$)/;
 const LIST_ITEM_PREFIX = /^([-*+]|(\d{1,9})[.)])([ \t]+|$)/;
-const TASK_LIST_PREFIX = /^\[[ xX]\][ \t]+/;
+const TASK_LIST_PREFIX = /^\[([ xX])\]([ \t]+)/;
 const FOOTNOTE_DEFINITION_LINE = /^\[\^((?:\\[\\[\]]|[^\s\\[\]]){1,999})\]:(?:[ \t]|$)/;
 const TABLE_DELIMITER_CELLS = /^[ \t]*\|?(?:[ \t]*:?-+:?[ \t]*\|)*[ \t]*:?-+:?[ \t]*\|?[ \t]*$/;
 const HTML_TYPE1_BLOCK_OPEN = /^<(pre|script|style|textarea)(?:[\t >]|$)/i;
@@ -2327,7 +2350,11 @@ export function discussionPlainSummary(text: string): string {
     }
 
     table = null;
-    const lineContent = openedListOnLine ? content.replace(TASK_LIST_PREFIX, "") : content;
+    const lineContent = openedListOnLine
+      ? content.replace(TASK_LIST_PREFIX, (_, check: string, ws: string) =>
+          check === " " ? `[ ]${ws}` : `[x]${ws}`,
+        )
+      : content;
     paragraphLines.push(lineContent);
   }
   flushHtmlBlock();

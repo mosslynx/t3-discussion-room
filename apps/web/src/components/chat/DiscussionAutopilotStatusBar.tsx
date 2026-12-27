@@ -8,15 +8,14 @@ import {
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   DiscussionAutopilotBindingChangeField,
   DiscussionAutopilotRecord,
   DiscussionAutopilotResumePreflightResult,
-  EnvironmentId,
-  ProviderInstanceId,
-  ThreadId,
-} from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+} from "@t3tools/contracts/workflow";
+import * as Atom from "effect/reactivity/Atom";
 import { type M, part, plural, T, useGT, useMessages } from "gt-react";
 import {
   AlertTriangleIcon,

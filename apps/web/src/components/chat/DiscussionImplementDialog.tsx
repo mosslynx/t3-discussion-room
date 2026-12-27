@@ -10,26 +10,24 @@ import {
 } from "@t3tools/client-runtime/discussion";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
+import { clampManagedRuntimeMode } from "@t3tools/contracts/managedPolicy";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
-  clampManagedRuntimeMode,
   resolveActiveDiscussionStageReview,
   type DiscussionHistoryMeta,
   type DiscussionInput,
   type DiscussionStageReviewFollowUps,
   type DiscussionStageReviewMaxAutoRevisions,
   type DiscussionStageReviewRequest,
-  type EnvironmentId,
-  type ModelSelection,
-  type OrchestrationMessageContext,
-  type ProjectId,
-  type ProviderInstanceId,
-  type RuntimeMode,
-  type ThreadId,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { createModelSelection } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useRouter } from "@tanstack/react-router";

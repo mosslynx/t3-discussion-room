@@ -13,7 +13,7 @@ import {
   isDiscussionPinned,
   resolveDiscussionRoster,
   type DiscussionAction,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { T, useGT, useMessages } from "gt-react";
 import {

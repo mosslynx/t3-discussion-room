@@ -49,9 +49,13 @@ import {
   MARKDOWN_SOURCE_MARK,
   parseInlineMarkdown,
   RICH_TEXT_DELIMITERS,
+  RULE_LINE,
   type RichTextMark,
 } from "./richText.ts";
-import { collectInlineContextIds } from "./inlineContextReferences.ts";
+import {
+  collectComposerContextReferences,
+  type ComposerContextReferenceOccurrence,
+} from "@t3tools/shared/composerContextReferences";
 import { composerMathRanges } from "@t3tools/shared/composerInlineTokens";
 import { markdownMathRanges } from "./markdownMath.ts";
 
@@ -1059,7 +1063,7 @@ export function buildTiptapContent(
     }
     const opening = blockSyntax ? parseOpeningFence(line) : null;
     if (!opening) {
-      if (blockSyntax && /^([-*_])(?:[ \t]*\1){2,}[ \t]*\r?$/.test(line)) {
+      if (blockSyntax && RULE_LINE.test(line)) {
         entries.push({ rule: line });
         continue;
       }
@@ -1264,6 +1268,8 @@ export interface RichDocMap {
   readonly runs: ReadonlyArray<Readonly<RichRun>>;
   readonly docLength: number;
   readonly contextIds: ReadonlyArray<string>;
+  // Collected once from `value`, so cursor mapping can skip reparsing fenced drafts.
+  readonly contextReferences: ReadonlyArray<ComposerContextReferenceOccurrence>;
 }
 
 function readAtomSource(node: ProseMirrorNode): string {
@@ -1637,6 +1643,21 @@ function leadingCheckboxLength(paragraph: ProseMirrorNode): number {
   return /^\[[ xX]\](?:[ \t]+|$)/.exec(first.text ?? "")?.[0].length ?? 0;
 }
 
+function renumberAdoptedOrderedList(tr: Transaction, before: ResolvedPos): void {
+  const after = tr.selection.$from;
+  if (before.depth < 3 || after.depth < 3 || before.node(-2).type.name !== "orderedList") return;
+  if (before.index(-2) + 1 >= before.node(-2).childCount) return;
+  if (before.node(-1).lastChild?.type.name === "orderedList") return;
+  const item = after.node(-1);
+  const last = item.lastChild;
+  if (last?.type.name !== "orderedList" || last.childCount === 0) return;
+  const delimiter = String(last.child(0).attrs.marker).slice(-1);
+  if (delimiter !== "." && delimiter !== ")") return;
+  const listPos = after.before(-1) + item.nodeSize - 1 - last.nodeSize;
+  if (last.attrs.start !== 1) tr.setNodeMarkup(listPos, undefined, { ...last.attrs, start: 1 });
+  renumberFollowingItems(tr, listPos, -1, `0${delimiter}`);
+}
+
 /** `prepare` runs first in the same transaction, which the split then reads. */
 export function splitOrLiftListItem(editor: Editor, prepare: Command): boolean {
   const $from = editor.state.selection.$from;
@@ -1650,6 +1671,7 @@ export function splitOrLiftListItem(editor: Editor, prepare: Command): boolean {
     const emptyTask = task && checkbox === $pos.parent.content.size;
     const empty = emptyItem || emptyTask;
     // Lift before clearing the checkbox: liftListItem reads positions through tr.mapping.
+    const before = empty && $pos.sameParent(tr.selection.$to) ? $pos : null;
     const moved =
       (!emptyTask &&
         commands.splitListItem(
@@ -1660,6 +1682,7 @@ export function splitOrLiftListItem(editor: Editor, prepare: Command): boolean {
     if (!moved) return false;
     if (emptyTask) tr.delete(tr.selection.$from.start(), tr.selection.$from.end());
     alignListItemWithSiblings(tr, itemType);
+    if (before && before.depth > tr.selection.$from.depth) renumberAdoptedOrderedList(tr, before);
     if (task && !empty) tr.insertText("[ ] ", tr.selection.from);
     return true;
   };
@@ -1949,11 +1972,13 @@ function serializeDoc(doc: ProseMirrorNode): RichDocMap {
     pmBlockStart += block.nodeSize;
   });
 
+  const contextReferences = collectComposerContextReferences(acc.value);
   return {
     value: acc.value,
     runs: acc.runs,
     docLength: acc.flat,
-    contextIds: Array.from(new Set(collectInlineContextIds(acc.value))),
+    contextIds: Array.from(new Set(contextReferences.map((reference) => reference.contextId))),
+    contextReferences,
   };
 }
 
@@ -1993,7 +2018,6 @@ export function skillChipReplacements(
   ignoredBareMentions?: ReadonlySet<string> | undefined,
 ): SkillChipReplacement[] {
   const chips = { skill: skillLabelFor, model: isKnownModel, ignoredBareMentions };
-  const tokenOptions = ignoredBareMentions ? { ignoredBareMentions } : undefined;
   const schema = doc.type.schema;
   const replacements: SkillChipReplacement[] = [];
   doc.descendants((node, pos) => {
@@ -2006,22 +2030,34 @@ export function skillChipReplacements(
   });
   const map = serializeEditorDoc(doc);
   let end = 0;
-  for (const segment of splitPromptIntoComposerSegments(map.value, tokenOptions)) {
+  let runIndex = 0;
+  for (const segment of splitPromptIntoComposerSegments(map.value, {
+    references: map.contextReferences,
+    ignoredBareMentions,
+  })) {
     const start = end;
     end += segment.type === "text" ? segment.text.length : segment.source.length;
     if (segment.type !== "skill" && segment.type !== "model") continue;
     const atom = atomJsonForSegment(segment, chips);
     const type = atom && schema.nodes[atom.type];
     if (!atom || !type) continue;
+    // Segments and runs are both contiguous in Markdown order, so only this run can hold the token.
+    while (runIndex < map.runs.length) {
+      const { mdStart, mdLen } = map.runs[runIndex]!;
+      if (mdStart + mdLen > start) break;
+      runIndex += 1;
+    }
+    const run = map.runs[runIndex];
     // Only text needs converting; an existing chip is a token run.
-    const run = map.runs.find(
-      (candidate) =>
-        candidate.kind === "text" &&
-        candidate.nodeName !== "codeBlock" &&
-        start >= candidate.mdStart + candidate.openLen &&
-        end <= candidate.mdStart + candidate.openLen + candidate.docLen,
-    );
-    if (!run) continue;
+    if (
+      !run ||
+      run.kind !== "text" ||
+      run.nodeName === "codeBlock" ||
+      start < run.mdStart + run.openLen ||
+      end > run.mdStart + run.openLen + run.docLen
+    ) {
+      continue;
+    }
     const from = run.pmPos + (start - run.mdStart - run.openLen);
     replacements.push({
       from,

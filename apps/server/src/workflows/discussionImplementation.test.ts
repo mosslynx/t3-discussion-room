@@ -5,33 +5,49 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationOperateScope,
   AuthSessionId,
-  CommandId,
   CheckpointRef,
-  ComposerContextId,
-  DEFAULT_SERVER_SETTINGS,
-  DISCUSSION_PASS,
-  DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
-  DISCUSSION_WORKFLOW,
-  DiscussionRoundSummary,
+  CommandId,
   EnvironmentId,
   EventId,
-  GitCommandError,
   MessageId,
-  type ModelSelection,
-  type OrchestrationMessageContext,
   NodeId,
-  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProjectId,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   RunId,
   ThreadId,
   TurnId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  type ChatAttachment,
+} from "@t3tools/contracts/chatAttachment";
+import {
+  ComposerContextId,
+  type OrchestrationMessageContext,
+} from "@t3tools/contracts/composerContext";
+import { GitCommandError } from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2Run,
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import type { Project } from "@t3tools/contracts/project";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import type { VcsError } from "@t3tools/contracts/vcs";
+import {
+  DISCUSSION_PASS,
+  DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
+  DISCUSSION_WORKFLOW,
+  DiscussionRoundSummary,
+  DiscussionStageReviewRecord,
   discussionAutopilotStep,
   discussionDeliveryStep,
   discussionImplStep,
@@ -51,17 +67,9 @@ import {
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviews,
   resolveDiscussionTurnDeliveries,
-  type ChatAttachment,
   type DiscussionMessage,
   type DiscussionStageReport,
-  DiscussionStageReviewRecord,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2Run,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadShell,
-  type Project,
-  type VcsError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import {
   collectAssistantCitations,
   createAssistantTextSelector,
@@ -84,6 +92,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -93,6 +102,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -134,6 +144,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_WorkflowOpenedRunReceipts.ts";
 import WorkflowRunResultPreviewsMigration from "../persistence/Migrations/131_WorkflowRunResultPreviews.ts";
+import WorkflowStepMessageMigration from "../persistence/Migrations/182_WorkflowStepMessage.ts";
 import WorkflowRunTagIndexMigration from "../persistence/Migrations/123_WorkflowRunTagIndex.ts";
 import WorkflowMailSenderMigration from "../persistence/Migrations/117_WorkflowMailSender.ts";
 import WorkflowPoolsMigration from "../persistence/Migrations/118_WorkflowPools.ts";
@@ -1217,6 +1228,7 @@ it.layer(layerGitEnv)("discussionImplementation", (it) => {
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -2002,6 +2014,7 @@ it.live(
           Effect.andThen(WorkflowOpenedRunReceiptsMigration),
           Effect.andThen(WorkflowRunTagIndexMigration),
           Effect.andThen(WorkflowRunResultPreviewsMigration),
+          Effect.andThen(WorkflowStepMessageMigration),
         ),
         database,
       );
@@ -2185,6 +2198,7 @@ it.live(
           Effect.andThen(WorkflowOpenedRunReceiptsMigration),
           Effect.andThen(WorkflowRunTagIndexMigration),
           Effect.andThen(WorkflowRunResultPreviewsMigration),
+          Effect.andThen(WorkflowStepMessageMigration),
         ),
         database,
       );
@@ -4714,6 +4728,7 @@ it.live(
           Effect.andThen(WorkflowOpenedRunReceiptsMigration),
           Effect.andThen(WorkflowRunTagIndexMigration),
           Effect.andThen(WorkflowRunResultPreviewsMigration),
+          Effect.andThen(WorkflowStepMessageMigration),
         ),
         database,
       );
@@ -5808,6 +5823,7 @@ it.live(
           Effect.andThen(WorkflowOpenedRunReceiptsMigration),
           Effect.andThen(WorkflowRunTagIndexMigration),
           Effect.andThen(WorkflowRunResultPreviewsMigration),
+          Effect.andThen(WorkflowStepMessageMigration),
         ),
         database,
       );
@@ -7485,6 +7501,7 @@ it.live(
           Effect.andThen(WorkflowOpenedRunReceiptsMigration),
           Effect.andThen(WorkflowRunTagIndexMigration),
           Effect.andThen(WorkflowRunResultPreviewsMigration),
+          Effect.andThen(WorkflowStepMessageMigration),
         ),
         adapterDb,
       );
@@ -7639,6 +7656,7 @@ it.effect(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
         ).pipe(Layer.provideMerge(db));
         const engineLayer = WorkflowEngine.layer([discussion]).pipe(
@@ -7755,6 +7773,7 @@ it.effect(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
         ).pipe(Layer.provideMerge(db));
         const engineLayer = WorkflowEngine.layer([discussion]).pipe(
@@ -8262,6 +8281,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -10137,6 +10157,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -11144,6 +11165,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -11941,6 +11963,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -12460,6 +12483,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -14602,6 +14626,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -15197,6 +15222,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -15996,6 +16022,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -16804,6 +16831,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -17635,6 +17663,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -18794,6 +18823,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -20340,6 +20370,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -23059,6 +23090,7 @@ it.effect(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -25181,6 +25213,7 @@ it.effect(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           replayDb,
         );
@@ -28298,6 +28331,7 @@ it.live(
             Effect.andThen(WorkflowOpenedRunReceiptsMigration),
             Effect.andThen(WorkflowRunTagIndexMigration),
             Effect.andThen(WorkflowRunResultPreviewsMigration),
+            Effect.andThen(WorkflowStepMessageMigration),
           ),
           database,
         );
@@ -31006,9 +31040,10 @@ it.live(
               return fs.remove(targetPath, opts);
             },
           });
+          const interruptPhase2BScope = yield* Scope.make();
           const interruptPhase2BTf = yield* buildIsolatedTaskFolders({
             customFs: interruptAtWt1Fs,
-          });
+          }).pipe(Scope.provide(interruptPhase2BScope));
           const intFiber = yield* Effect.forkChild(
             interruptPhase2BTf.removeWorktree({
               cwd: realRepo,
@@ -31020,6 +31055,7 @@ it.live(
             }),
           );
           yield* Deferred.await(enteredPhase2BWt1);
+          yield* Scope.close(interruptPhase2BScope, Exit.void);
           yield* Fiber.interrupt(intFiber);
           expect(yield* fs.exists(realR8IntCompA)).toBe(false);
           expect(yield* fs.exists(realR8IntCompB)).toBe(true);
@@ -31313,10 +31349,11 @@ it.live(
                   )
                 : gitDriverForRace.execute(execInput),
           });
+          const r9UnintScope = yield* Scope.make();
           const r9UnintTf = yield* buildIsolatedTaskFolders({
             customFs: r9DenyWt1Fs,
             customGitDriver: r9GateVerifyDiffDriver,
-          });
+          }).pipe(Scope.provide(r9UnintScope));
           const r9RmFiber = yield* Effect.forkChild(
             r9UnintTf.removeWorktree({
               cwd: realRepo,
@@ -31328,7 +31365,9 @@ it.live(
             }),
           );
           yield* Deferred.await(enteredR9VerifyDiff);
-          const r9InterruptFiber = yield* Effect.forkChild(Fiber.interrupt(r9RmFiber));
+          const r9InterruptFiber = yield* Effect.forkChild(
+            Scope.close(r9UnintScope, Exit.void).pipe(Effect.andThen(Fiber.interrupt(r9RmFiber))),
+          );
           yield* Effect.yieldNow;
           yield* Deferred.succeed(releaseR9VerifyDiff, undefined);
           yield* Fiber.await(r9InterruptFiber);
@@ -31801,9 +31840,10 @@ it.live(
                 ),
               ),
           });
+          const r10IntStoreRmScope = yield* Scope.make();
           const r10IntStoreRmTf = yield* buildIsolatedTaskFolders({
             customTaskFolderStore: gatedRemoveStore,
-          });
+          }).pipe(Scope.provide(r10IntStoreRmScope));
           const r10IntStoreRmFiber = yield* Effect.forkChild(
             r10IntStoreRmTf.removeWorktree({
               cwd: realRepo,
@@ -31816,7 +31856,9 @@ it.live(
           yield* Deferred.await(enteredStoreRemove);
           expect(yield* fs.exists(realR10IntRmRoot)).toBe(false);
           const r10IntStoreRmCancelFiber = yield* Effect.forkChild(
-            Fiber.interrupt(r10IntStoreRmFiber),
+            Scope.close(r10IntStoreRmScope, Exit.void).pipe(
+              Effect.andThen(Fiber.interrupt(r10IntStoreRmFiber)),
+            ),
           );
           yield* Effect.yieldNow;
           yield* Deferred.succeed(releaseStoreRemove, undefined);
@@ -31963,10 +32005,11 @@ it.live(
                   )
                 : fs.remove(targetPath, opts),
           });
+          const r11P21Scope = yield* Scope.make();
           const r11P21Tf = yield* buildIsolatedTaskFolders({
             customFs: r11P21IntAdmin0Fs,
             customTaskFolderStore: r11P21Store,
-          });
+          }).pipe(Scope.provide(r11P21Scope));
           const r11P21Fiber = yield* Effect.forkChild(
             r11P21Tf.removeWorktree({
               cwd: realRepo,
@@ -31979,6 +32022,7 @@ it.live(
           );
           yield* Deferred.await(enteredR11Admin0Remove);
           expect(yield* fs.exists(realR11P21Primary)).toBe(false);
+          yield* Scope.close(r11P21Scope, Exit.void);
           yield* Fiber.interrupt(r11P21Fiber);
           expect(r11P21RemoveCalls).toBe(1);
           expect(r11P21PutCalls).toBe(0);
@@ -32297,10 +32341,11 @@ it.live(
               return fs.remove(targetPath, opts);
             },
           });
+          const r12P21Scope = yield* Scope.make();
           const r12P21Tf = yield* buildIsolatedTaskFolders({
             customFs: r12P21Fs,
             customTaskFolderStore: r12P21Store,
-          });
+          }).pipe(Scope.provide(r12P21Scope));
           const r12P21Fiber = yield* Effect.forkChild(
             r12P21Tf.removeWorktree({
               cwd: realRepo,
@@ -32312,6 +32357,7 @@ it.live(
             }),
           );
           yield* Deferred.await(enteredR12Admin0Remove);
+          yield* Scope.close(r12P21Scope, Exit.void);
           yield* Fiber.interrupt(r12P21Fiber);
           expect(r12P21RemoveCalls).toBe(1);
           expect(r12P21PutCalls).toBe(0);
@@ -33638,6 +33684,7 @@ it.effect(
           Effect.andThen(WorkflowOpenedRunReceiptsMigration),
           Effect.andThen(WorkflowRunTagIndexMigration),
           Effect.andThen(WorkflowRunResultPreviewsMigration),
+          Effect.andThen(WorkflowStepMessageMigration),
         ),
       ).pipe(Layer.provideMerge(database));
 
@@ -34209,6 +34256,7 @@ it.effect(
           Effect.andThen(WorkflowOpenedRunReceiptsMigration),
           Effect.andThen(WorkflowRunTagIndexMigration),
           Effect.andThen(WorkflowRunResultPreviewsMigration),
+          Effect.andThen(WorkflowStepMessageMigration),
         ),
       ).pipe(Layer.provideMerge(database));
 

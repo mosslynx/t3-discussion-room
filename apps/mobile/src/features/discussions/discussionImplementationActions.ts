@@ -9,18 +9,21 @@ import {
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
-  clampManagedRuntimeMode,
-  type DiscussionAutopilotBindingSnapshot,
-  type DiscussionAutopilotImplementerConfig,
-  type DiscussionAutopilotResumePreflightResult,
-  type DiscussionImplementationInheritedFrom,
-  type EnvironmentId,
-  type ThreadId,
-  type VcsAbortMergeResult,
-  type VcsImplementationStatusItem,
-  type VcsImplementationStatusQueryItem,
-  type VcsMergeBranchResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  VcsAbortMergeResult,
+  VcsImplementationStatusItem,
+  VcsImplementationStatusQueryItem,
+  VcsMergeBranchResult,
+} from "@t3tools/contracts/git";
+import { clampManagedRuntimeMode } from "@t3tools/contracts/managedPolicy";
+import type {
+  DiscussionAutopilotBindingSnapshot,
+  DiscussionAutopilotImplementerConfig,
+  DiscussionAutopilotResumePreflightResult,
+  DiscussionImplementationInheritedFrom,
+} from "@t3tools/contracts/workflow";
 import { msg, type M } from "gt-react-native";
 
 import * as Dialog from "../../components/ui/Dialog";

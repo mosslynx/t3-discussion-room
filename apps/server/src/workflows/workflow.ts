@@ -1,6 +1,6 @@
 // The author-facing primitives. A workflow body is replayed after a restart, so anything that
 // touches the world goes through `step`; these are all a body may use.
-import { DISCUSSION_WORKFLOW } from "@t3tools/contracts";
+import { DISCUSSION_WORKFLOW } from "@t3tools/contracts/workflow";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -13,7 +13,11 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 import * as SqlClient from "effect/sql/SqlClient";
-import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow";
+import * as Activity from "effect/workflow/Activity";
+import * as DurableClock from "effect/workflow/DurableClock";
+import * as DurableDeferred from "effect/workflow/DurableDeferred";
+import * as Workflow from "effect/workflow/Workflow";
+import * as WorkflowEngine from "effect/workflow/WorkflowEngine";
 
 import { checkOptions, durationOf } from "./options.ts";
 import {
@@ -36,6 +40,7 @@ import type { WorkflowAgents } from "./WorkflowAgents.ts";
 import {
   type SubjectInput,
   subjectReference,
+  plainForge,
   unavailable,
   WorkflowForge,
 } from "./WorkflowForge.ts";
@@ -1124,7 +1129,10 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
       const store = yield* WorkflowStore.WorkflowStore;
       const guardedKeyValues = guardStepKeyValues(yield* KeyValues);
       const link = yield* EngineLink;
-      const forge = Option.getOrElse(yield* Effect.serviceOption(WorkflowForge), () => unavailable);
+      // The body runs on the engine's fiber, which reads BigInts; its forge calls must not.
+      const forge = plainForge(
+        Option.getOrElse(yield* Effect.serviceOption(WorkflowForge), () => unavailable),
+      );
       if (!payload.discussionRunId)
         yield* Activity.make({
           name: "run/begin",
@@ -1196,6 +1204,7 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
               ),
         ),
         Effect.provideService(KeyValues, guardedKeyValues),
+        Effect.provideService(WorkflowForge, forge),
         Effect.provideService(
           RunContext,
           RunContext.of({

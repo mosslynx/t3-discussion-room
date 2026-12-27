@@ -5,7 +5,8 @@ import {
   workEntryHiddenByToolCallVisibility,
   type ViewedImage,
 } from "@t3tools/client-runtime/work-log/presentation";
-import type { OrchestrationV2Run, RunId } from "@t3tools/contracts";
+import type { RunId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 
 import {

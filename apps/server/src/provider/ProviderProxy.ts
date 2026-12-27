@@ -7,9 +7,8 @@ import {
   isProviderProxyVariable,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
-  type ProviderProxyRoute,
-  type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import type { ProviderProxyRoute, ServerSettings } from "@t3tools/contracts/settings";
 import { isPrivateNetworkHost, isPublicIpv4Host } from "@t3tools/shared/hostClassification";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

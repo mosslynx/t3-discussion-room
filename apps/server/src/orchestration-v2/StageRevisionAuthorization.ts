@@ -1,4 +1,5 @@
-import { AuthOrchestrationOperateScope, type OrchestrationV2Run } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import type * as DateTime from "effect/DateTime";
 import { REUSABLE_DEV_SESSION_PREFIX, resolveReusableDevAuth } from "../auth/ReusableDevAuth.ts";
 import type { ServerConfig } from "../config.ts";

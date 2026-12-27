@@ -1,6 +1,7 @@
 import { discussionRunProjectId } from "@t3tools/client-runtime/discussion";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { DISCUSSION_WORKFLOW, EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { DISCUSSION_WORKFLOW } from "@t3tools/contracts/workflow";
 import { Link, createFileRoute, redirect, useRouter } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { useEffect, useRef, useState } from "react";

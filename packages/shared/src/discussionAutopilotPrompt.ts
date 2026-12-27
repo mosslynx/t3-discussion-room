@@ -1,8 +1,8 @@
-import {
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-  type DiscussionContextRecord,
-  type OrchestrationMessageContext,
-} from "@t3tools/contracts";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
+import type {
+  DiscussionContextRecord,
+  OrchestrationMessageContext,
+} from "@t3tools/contracts/composerContext";
 
 import {
   collectComposerContextReferences,

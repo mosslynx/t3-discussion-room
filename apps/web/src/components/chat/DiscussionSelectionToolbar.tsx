@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { ASSISTANT_CITATION_MAX_TEXT_LENGTH } from "@t3tools/contracts";
+import { ASSISTANT_CITATION_MAX_TEXT_LENGTH } from "@t3tools/contracts/assistantCitations";
 import { useGT } from "gt-react";
 import { QuoteIcon, ReplyIcon } from "lucide-react";
 import { use, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";

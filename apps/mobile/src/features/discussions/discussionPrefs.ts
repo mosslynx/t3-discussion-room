@@ -1,9 +1,8 @@
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   ModelSelection as ModelSelectionSchema,
-  type EnvironmentId,
   type ModelSelection,
-  type ProjectId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/modelSelection";
 import { normalizeSelectionOptions } from "@t3tools/shared/model";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

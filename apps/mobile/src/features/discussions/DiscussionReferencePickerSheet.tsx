@@ -4,7 +4,7 @@ import {
   type ComposerDiscussionCandidate,
 } from "@t3tools/client-runtime/composerThreadItems";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   discussionContextRecord,
   threadContextRecord,

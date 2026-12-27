@@ -11,19 +11,18 @@ import {
   type DiscussionTimeline,
 } from "@t3tools/client-runtime/discussion";
 import { parseDiscussionPerTurnStepNumber } from "@t3tools/client-runtime/state/discussion-history";
+import { ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   DISCUSSION_WORKFLOW,
-  ProjectId,
   resolveDiscussionImplementationThreads,
   resolveDiscussionReviewSnapshot,
   type DiscussionHistoryMeta,
   type DiscussionImplementationInheritedFrom,
   type DiscussionInput,
   type DiscussionReviewSnapshot,
-  type ThreadId,
   type WorkflowRunDetail,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { DETAILS_CARD_CLEARANCE } from "./chatCanvasLayout";
 
 export * from "@t3tools/client-runtime/discussion";

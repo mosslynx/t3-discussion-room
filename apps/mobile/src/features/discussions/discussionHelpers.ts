@@ -73,63 +73,70 @@ import {
   type ThreadFeedActivity,
 } from "@t3tools/client-runtime/work-log/thread-feed";
 import {
-  clampManagedRuntimeMode,
   CommandId,
+  MessageId,
+  ThreadId,
+  type RunId,
+  type EnvironmentId,
+  type ProjectId,
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  ComposerContextRecord,
+  DiscussionContextRecord,
+  ThreadContextRecord,
+} from "@t3tools/contracts/composerContext";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type {
+  VcsImplementationStatusItem,
+  VcsImplementationStatusQueryItem,
+  VcsMergeBranchFailureReason,
+  VcsMergeBranchResult,
+  VcsRef,
+} from "@t3tools/contracts/git";
+import { clampManagedRuntimeMode } from "@t3tools/contracts/managedPolicy";
+import { PROVIDER_DISPLAY_NAMES, type ProviderOptionSelection } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2Run,
+  OrchestrationV2RuntimeRequest,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { isRuntimeModeAbove, type RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type {
+  ProviderRuntimeModeLimit,
+  ServerConfig,
+  ServerProvider,
+} from "@t3tools/contracts/server";
+import type { SidebarProjectGroupingMode } from "@t3tools/contracts/settings";
+import {
   DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
   discussionAudienceOf,
   discussionSummaryStep,
   indexDiscussionStageReviews,
   isDiscussionArchived,
-  isRuntimeModeAbove,
-  MessageId,
-  PROVIDER_DISPLAY_NAMES,
   resolveDiscussionImplementationThreads,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
-  ThreadId,
-  type ComposerContextRecord,
-  type DiscussionContextRecord,
   type DiscussionHistoryMeta,
   type DiscussionImplementationInheritanceMode,
   type DiscussionImplementationInheritedFrom,
   type DiscussionImplementationStartPointResult,
   type DiscussionInput,
   type DiscussionMaterials,
-  type RunId,
   type DiscussionMemberSyncStatus,
   type DiscussionMessage,
-  type ThreadContextRecord,
   type DiscussionReviewSnapshot,
   type DiscussionReviewTarget,
   type DiscussionStageReviewRequest,
-  type EnvironmentId,
-  type ModelSelection,
-  type OrchestrationV2ExecutionNode,
-  type OrchestrationV2ProjectedTurnItem,
-  type OrchestrationV2Run,
-  type OrchestrationV2RuntimeRequest,
-  type ProjectId,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type ProviderOptionSelection,
-  type ProviderRuntimeModeLimit,
-  type RuntimeMode,
-  type ScopedThreadRef,
-  type ServerConfig,
-  type ServerProvider,
-  type SidebarProjectGroupingMode,
-  type VcsImplementationStatusItem,
-  type VcsImplementationStatusQueryItem,
-  type VcsMergeBranchFailureReason,
-  type VcsMergeBranchResult,
-  type VcsRef,
   type WorkflowRun,
   type WorkflowRunDetail,
   type WorkflowStartDiscussionImplementationInput,
   type WorkflowStartDiscussionImplementationResult,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { msg, type M } from "gt-react-native";
 
 import { buildModelOptions, findSelectedModel, type ModelOption } from "../../lib/modelOptions";

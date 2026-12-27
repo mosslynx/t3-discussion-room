@@ -24,22 +24,23 @@ import {
   resolveDiscussionAccountDisplay,
   serverProvidersToDiscussionAccountEntries,
 } from "@t3tools/client-runtime/state/provider-instance-display";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type {
+  DiscussionContextRecord,
+  ThreadContextRecord,
+} from "@t3tools/contracts/composerContext";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import {
   DISCUSSION_PASS,
   resolveDiscussionReviewSnapshot,
-  type ChatAttachment,
-  type DiscussionContextRecord,
   type DiscussionHistoryMeta,
   type DiscussionInput,
   type DiscussionMessage,
-  type EnvironmentId,
-  type ModelSelection,
-  type ServerConfig,
-  type ThreadContextRecord,
-  type ThreadId,
   type WorkflowRun,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import type { MenuAction } from "@react-native-menu/menu";
 import * as Haptics from "expo-haptics";

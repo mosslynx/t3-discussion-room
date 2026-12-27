@@ -5,18 +5,20 @@ import {
   toKindScopedComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
 import {
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import {
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PASS,
   DISCUSSION_PINNED_TAG,
   DISCUSSION_WORKFLOW,
-  EnvironmentId,
-  MessageId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  SourceControlProviderKind,
-  ThreadId,
   discussionDeliveryStep,
   discussionImplStep,
   discussionMemberStep,
@@ -30,11 +32,10 @@ import {
   type DiscussionInput,
   type DiscussionMessage,
   type DiscussionTurnIndexEntry,
-  type ServerProvider,
   type WorkflowRun,
   type WorkflowRunDetail,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { mSource } from "gt-i18n";
 import type { M } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";

@@ -1,5 +1,5 @@
 import { parseDiscussionSearchParam } from "@t3tools/client-runtime/discussion";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { NavigationState, PartialState } from "@react-navigation/native";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

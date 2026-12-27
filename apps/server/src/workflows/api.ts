@@ -1,7 +1,7 @@
 // Everything a definitions module is handed. A workflow file imports nothing: an installed server
 // is one bundle, with no package for it to import these from, and its own copy of `effect` would
 // not be the one the engine runs.
-export { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts";
+export { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
 export { discussion } from "./discussion.ts";
 export * as Duration from "effect/Duration";
 export * as Effect from "effect/Effect";

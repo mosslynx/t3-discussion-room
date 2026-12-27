@@ -1,3 +1,4 @@
+import type { RunId } from "@t3tools/contracts/baseSchemas";
 import type {
   DiscussionAutopilotRecord,
   DiscussionPlanVerdict,
@@ -6,8 +7,7 @@ import type {
   DiscussionStageReviewAutoStopReason,
   DiscussionStageReviewRecord,
   DiscussionStageVerdict,
-  RunId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import {
   buildDiscussionAutopilotAdvancePrompt,
   buildDiscussionAutopilotCollectReportPrompt,
@@ -21,7 +21,7 @@ import {
   type BuiltDiscussionAutopilotPrompt,
 } from "@t3tools/shared/discussionAutopilotPrompt";
 
-import { graphemePrefix } from "../utils/graphemePrefix.ts";
+import { graphemePrefix } from "@t3tools/shared/graphemes";
 import {
   extractSummaryHeadline,
   extractTrailingTaggedVerdictBlock,

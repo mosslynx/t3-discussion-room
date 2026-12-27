@@ -4,25 +4,26 @@ import * as NodeOS from "node:os";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- path containment checks for screenshot ingestion.
 import * as NodePath from "node:path";
 
+import { CheckpointRef, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CheckpointRef,
-  DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS,
   getProviderAttachmentLimitError,
   type ChatAttachment,
+} from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2Run,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import {
+  DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS,
   type DiscussionReviewTarget,
   type DiscussionStageReport,
   type DiscussionStageReviewAutoStopReason,
   type DiscussionStageReviewReasonCode,
   type DiscussionStageVerdict,
-  type ModelSelection,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2Run,
-  type OrchestrationV2TurnItem,
-  type ProviderInteractionMode,
-  type RunId,
-  type RuntimeMode,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { hasIndependentRunOrUserSteerSinceAnchor } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";

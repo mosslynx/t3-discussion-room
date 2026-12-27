@@ -13,9 +13,9 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
   AlertTriangleIcon,
@@ -421,20 +421,16 @@ export function DiscussionImplementationMergeDialog(
     setRefreshingManual(true);
     vcsEnvironment.invalidateImplementationStatuses(appAtomRegistry, props.environmentId);
     statusQuery.refresh();
-    let refreshed: Awaited<ReturnType<typeof readImplementationStatuses>>;
-    try {
-      refreshed = await readImplementationStatuses({
-        environmentId: props.environmentId,
-        input: {
-          items: [statusQueryItem],
-          refresh: true,
-        },
-      });
-    } finally {
-      if (activeRefreshGenerationRef.current === requestGeneration) {
-        refreshingManualRef.current = false;
-        setRefreshingManual(false);
-      }
+    const refreshed = await readImplementationStatuses({
+      environmentId: props.environmentId,
+      input: {
+        items: [statusQueryItem],
+        refresh: true,
+      },
+    });
+    if (activeRefreshGenerationRef.current === requestGeneration) {
+      refreshingManualRef.current = false;
+      setRefreshingManual(false);
     }
     if (requestGenerationRef.current !== requestGeneration) {
       return;
@@ -527,26 +523,22 @@ export function DiscussionImplementationMergeDialog(
     setBlockedOutcome(null);
 
     const operationId = randomUUID();
-    let result: Awaited<ReturnType<typeof runMergeBranch>>;
-    try {
-      result = await runMergeBranch({
-        environmentId: props.environmentId,
-        input: {
-          cwd: readiness.targetCheckoutPath,
-          ...(effectiveStatus?.worktreePresent === true && props.target.worktreePath !== null
-            ? { sourceWorktreePath: props.target.worktreePath }
-            : {}),
-          sourceRef: readiness.sourceRef,
-          targetRef: readiness.targetRef,
-          expectedSourceOid: readiness.sourceOid,
-          expectedTargetOid: readiness.targetOid,
-          operationId,
-        },
-      });
-    } finally {
-      mutatingRef.current = false;
-      setSubmitting(false);
-    }
+    const result = await runMergeBranch({
+      environmentId: props.environmentId,
+      input: {
+        cwd: readiness.targetCheckoutPath,
+        ...(effectiveStatus?.worktreePresent === true && props.target.worktreePath !== null
+          ? { sourceWorktreePath: props.target.worktreePath }
+          : {}),
+        sourceRef: readiness.sourceRef,
+        targetRef: readiness.targetRef,
+        expectedSourceOid: readiness.sourceOid,
+        expectedTargetOid: readiness.targetOid,
+        operationId,
+      },
+    });
+    mutatingRef.current = false;
+    setSubmitting(false);
 
     if (result._tag === "Failure") {
       if (!isAtomCommandInterrupted(result)) {
@@ -621,19 +613,15 @@ export function DiscussionImplementationMergeDialog(
     requestGenerationRef.current += 1;
     setAborting(true);
     setErrorMessage(null);
-    let result: Awaited<ReturnType<typeof runAbortMerge>>;
-    try {
-      result = await runAbortMerge({
-        environmentId: props.environmentId,
-        input: {
-          cwd: confirmed.targetCheckoutPath,
-          operationId: confirmed.operationId,
-        },
-      });
-    } finally {
-      mutatingRef.current = false;
-      setAborting(false);
-    }
+    const result = await runAbortMerge({
+      environmentId: props.environmentId,
+      input: {
+        cwd: confirmed.targetCheckoutPath,
+        operationId: confirmed.operationId,
+      },
+    });
+    mutatingRef.current = false;
+    setAborting(false);
 
     if (result._tag === "Failure") {
       if (!isAtomCommandInterrupted(result)) {

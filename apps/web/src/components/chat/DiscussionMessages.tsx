@@ -1,10 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
+import { type EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ComposerContextId, ComposerContextRecord } from "@t3tools/contracts/composerContext";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DISCUSSION_PASS,
   discussionAudienceOf,
-  type ChatAttachment,
-  type ComposerContextId,
-  type ComposerContextRecord,
   type DiscussionInput,
   type DiscussionMessage,
   type DiscussionReviewSnapshot,
@@ -16,14 +18,9 @@ import {
   isDiscussionValidReplyText,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
-  type EnvironmentId,
-  MessageId,
-  type ModelSelection,
-  type ProviderInstanceId,
-  ThreadId,
   type WorkflowStep,
   type WorkflowRunDetail,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import {
   appendMissingStageVerdictBlockers,
   deriveDiscussionStageReviewDisplay,

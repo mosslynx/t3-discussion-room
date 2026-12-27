@@ -8,6 +8,9 @@ import {
   resolveDiscussionAccountDisplay,
   serverProvidersToDiscussionAccountEntries,
 } from "@t3tools/client-runtime/state/provider-instance-display";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import {
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
@@ -15,10 +18,7 @@ import {
   type DiscussionStageReviewFollowUps,
   type DiscussionStageReviewMaxAutoRevisions,
   type DiscussionInput,
-  type ModelSelection,
-  type ServerConfig,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import * as Haptics from "expo-haptics";
 import { useGT } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";

@@ -16,27 +16,26 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ComposerContextRecord } from "@t3tools/contracts/composerContext";
+import type { SidebarProjectGroupingMode } from "@t3tools/contracts/settings";
 import {
-  AuthOrchestrationOperateScope,
   DISCUSSION_WORKFLOW,
   isDiscussionArchived,
   isDiscussionPinned,
   resolveDiscussionImplementationThreads,
-  type ComposerContextRecord,
   type DiscussionAction,
   type DiscussionInput,
-  type EnvironmentId,
-  type ProjectId,
-  type SidebarProjectGroupingMode,
-  type ThreadId,
   type WorkflowRun,
   type WorkflowRunDetail,
   type WorkflowRunsSnapshot,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { CommonActions, StackActions, useNavigation } from "@react-navigation/native";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import * as Haptics from "expo-haptics";
 import { msg, useGT, useMessages, type M } from "gt-react-native";
 import { useContext, useState } from "react";

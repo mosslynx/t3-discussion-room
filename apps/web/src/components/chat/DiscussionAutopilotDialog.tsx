@@ -11,24 +11,23 @@ import {
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { clampManagedRuntimeMode } from "@t3tools/contracts/managedPolicy";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
   DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS,
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
-  clampManagedRuntimeMode,
   type DiscussionAutopilotImplementerConfig,
   type DiscussionAutopilotRecord,
   type DiscussionAutopilotResumePreflightResult,
   type DiscussionHistoryMeta,
   type DiscussionInput,
   type DiscussionStageReviewFollowUps,
-  type EnvironmentId,
-  type ModelSelection,
-  type ProviderInstanceId,
-  type RuntimeMode,
-  type ThreadId,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import { createModelSelection } from "@t3tools/shared/model";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {

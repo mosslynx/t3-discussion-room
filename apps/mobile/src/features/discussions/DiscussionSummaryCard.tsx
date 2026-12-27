@@ -6,12 +6,10 @@ import {
   resolveDiscussionSummaryAttribution,
   type DiscussionTurnSummaryState,
 } from "@t3tools/client-runtime/discussion";
-import type {
-  DiscussionInput,
-  EnvironmentId,
-  ModelSelection,
-  ServerProvider,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { DiscussionInput } from "@t3tools/contracts/workflow";
 import type { MenuAction } from "@react-native-menu/menu";
 import * as Haptics from "expo-haptics";
 import { T, useGT } from "gt-react-native";

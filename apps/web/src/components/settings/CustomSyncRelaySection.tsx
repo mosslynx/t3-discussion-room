@@ -4,13 +4,13 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { AuthRelayReadScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthRelayReadScope,
   type CustomSyncRelayConfigureInput,
   type CustomSyncRelayStatus,
-  type EnvironmentId,
   normalizeCustomSyncRelayUrl,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/customSyncRelay";
 import { T, Var, useGT, useMessages } from "gt-react";
 import { ChevronRightIcon, RefreshCwIcon } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";

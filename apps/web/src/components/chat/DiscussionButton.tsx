@@ -1,4 +1,5 @@
-import type { EnvironmentId, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { useGT } from "gt-react";
 import { MessagesSquareIcon } from "lucide-react";
 import type { ComponentProps, ReactNode, RefObject } from "react";

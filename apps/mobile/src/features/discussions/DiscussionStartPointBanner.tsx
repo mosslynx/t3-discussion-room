@@ -1,4 +1,4 @@
-import type { DiscussionImplementationStartPointResult } from "@t3tools/contracts";
+import type { DiscussionImplementationStartPointResult } from "@t3tools/contracts/workflow";
 import * as Haptics from "expo-haptics";
 import { T, useGT, Var } from "gt-react-native";
 import { useState } from "react";

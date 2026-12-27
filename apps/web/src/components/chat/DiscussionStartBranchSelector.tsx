@@ -1,4 +1,5 @@
-import type { EnvironmentId, VcsRef } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { VcsRef } from "@t3tools/contracts/git";
 import { part, plural, T, useGT } from "gt-react";
 import { CheckIcon, ChevronDownIcon, GitBranchIcon, SearchIcon } from "lucide-react";
 import { useId, useState } from "react";

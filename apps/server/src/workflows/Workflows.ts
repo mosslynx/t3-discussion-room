@@ -1,24 +1,23 @@
+import type { AuthEnvironmentScope } from "@t3tools/contracts/auth";
+import type { AuthSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type AuthEnvironmentScope,
-  type AuthSessionId,
   type DiscussionAction,
   type DiscussionAutopilotResumePreflightInput,
   type DiscussionAutopilotResumePreflightResult,
   type DiscussionHistoryWindow,
   type DiscussionImplementationStartPointInput,
   type DiscussionImplementationStartPointResult,
-  type ThreadId,
   type WorkflowCounts,
   type WorkflowHook,
   WorkflowQuestion,
   type WorkflowRunDetail,
   type WorkflowRunsAboutInput,
-  applyWorkflowRunsUpdate,
   type WorkflowRunsSnapshot,
   type WorkflowRunsUpdate,
   type WorkflowStartDiscussionImplementationInput,
   type WorkflowStartDiscussionImplementationResult,
-} from "@t3tools/contracts";
+  applyWorkflowRunsUpdate,
+} from "@t3tools/contracts/workflow";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

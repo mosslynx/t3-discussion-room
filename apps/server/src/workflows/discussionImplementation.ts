@@ -5,26 +5,39 @@ import {
   AuthSessionId,
   CheckpointRef,
   CommandId,
+  type EnvironmentId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
+import type {
+  DiscussionContextRecord,
+  OrchestrationMessageContext,
+} from "@t3tools/contracts/composerContext";
+import { GitCommandError } from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  isCompactionCommandMessage,
+  type OrchestrationV2HistoricalMessage,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import type { Project } from "@t3tools/contracts/project";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import {
   DISCUSSION_PASS,
   DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
   DISCUSSION_WORKFLOW,
   DiscussionMessage,
   DiscussionReviewSnapshot,
   DiscussionRoundSummary,
-  GitCommandError,
-  MessageId,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-  ProjectId,
-  RunId,
-  ThreadId,
-  TurnItemId,
   discussionMessageStep,
   discussionScope,
-  isCompactionCommandMessage,
   resolveDiscussionImplementations,
-  resolveDiscussionStageReviews,
-  type DiscussionContextRecord,
   resolveDiscussionRoster,
+  resolveDiscussionStageReviews,
   type DiscussionImplementationInheritanceMode,
   type DiscussionImplementationLink,
   type DiscussionImplementationStartPointResult,
@@ -35,17 +48,9 @@ import {
   type DiscussionStageReport,
   type DiscussionStageReviewAutoStopReason,
   type DiscussionStageReviewRequest,
-  type EnvironmentId,
-  type ModelSelection,
-  type OrchestrationMessageContext,
-  type OrchestrationV2HistoricalMessage,
-  type OrchestrationV2ThreadShell,
-  type Project,
-  type ProviderInteractionMode,
-  type RuntimeMode,
   type WorkflowStartDiscussionImplementationInput,
   type WorkflowStartDiscussionImplementationResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import {
   collectComposerContextReferences,
   discussionContextRecord,
@@ -3801,117 +3806,6 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         discussionProject: discussion.project,
         threadId: continueThreadId,
       });
-      if (validatedTarget.thread.archivedAt !== null) {
-        return yield* new DiscussionImplementationError({
-          reason: "Archived implementation thread cannot be continued.",
-        });
-      }
-      const wasLinkedBeforeContinue =
-        existingLink !== undefined || params.continueWasLinked === true;
-      const staleHadWorktree = inspectRawImplStepsForThread(
-        decodedSteps,
-        continueThreadId,
-      ).hadHistoricalWorktree;
-      if (wasLinkedBeforeContinue || validatedTarget.thread.worktreePath === null) {
-        const freshContinue = yield* resolveFreshLinkedWorkspace({
-          threadId: continueThreadId,
-          currentWorkspace: staleHadWorktree ? "worktree" : existingLink?.workspace,
-          runId: input.runId,
-          readFreshImplSteps: params.readFreshImplSteps,
-        });
-        if (freshContinue._tag === "unverified") {
-          return yield* new DiscussionImplementationError({
-            reason:
-              "Could not verify whether this implementation thread is still linked to the discussion.",
-            retryable: true,
-          });
-        }
-        if (freshContinue._tag === "unlinked") {
-          if (
-            wasLinkedBeforeContinue ||
-            freshContinue.hadHistoricalLinkOrUnlink ||
-            freshContinue.hadHistoricalWorktree
-          ) {
-            return yield* new DiscussionImplementationError({
-              reason: "This implementation thread is no longer linked to the discussion.",
-            });
-          }
-        }
-        if (validatedTarget.thread.worktreePath === null) {
-          if (
-            staleHadWorktree ||
-            (freshContinue._tag === "linked" && freshContinue.workspace === "worktree")
-          ) {
-            return yield* new DiscussionImplementationError({
-              reason:
-                "This implementation thread's worktree was removed. Start a new implementation thread instead of continuing in the project root.",
-            });
-          }
-          const targetBranch = validatedTarget.thread.branch?.trim() || null;
-          if (targetBranch !== null && validatedTarget.project?.workspaceRoot) {
-            const gitOption = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
-            if (Option.isSome(gitOption)) {
-              const rootBranch = yield* readCheckedOutBranch(
-                gitOption.value,
-                validatedTarget.project.workspaceRoot,
-              );
-              if (rootBranch !== targetBranch) {
-                return yield* new DiscussionImplementationError({
-                  reason:
-                    "This implementation thread's worktree was removed and its branch is not checked out in the project workspace. Start a new implementation thread instead.",
-                });
-              }
-            }
-          }
-        }
-      }
-      const autoContinueGuard = params.autoContinueGuard;
-      if (autoContinueGuard !== undefined || params.automatedOrigin === true) {
-        if (validatedTarget.thread.settledOverride === "settled") {
-          return yield* new DiscussionImplementationError({
-            reason: "Implementation thread was settled by the user.",
-          });
-        }
-        if (autoContinueGuard !== undefined) {
-          if (
-            validatedTarget.thread.projectId !== autoContinueGuard.expectedProjectId ||
-            validatedTarget.thread.worktreePath !== autoContinueGuard.expectedWorktreePath ||
-            validatedTarget.project?.workspaceRoot !== autoContinueGuard.expectedWorkspaceRoot ||
-            !modelSelectionsEqual(
-              validatedTarget.thread.modelSelection,
-              autoContinueGuard.expectedModelSelection,
-            )
-          ) {
-            return yield* new DiscussionImplementationError({
-              reason: "Implementation thread workspace or model selection changed.",
-            });
-          }
-          if (
-            validatedTarget.thread.runtimeMode !== autoContinueGuard.expectedRuntimeMode ||
-            validatedTarget.thread.interactionMode !== autoContinueGuard.expectedInteractionMode
-          ) {
-            return yield* new DiscussionImplementationError({
-              reason: "Implementation thread execution mode changed.",
-            });
-          }
-        } else {
-          if (
-            !modelSelectionsEqual(validatedTarget.thread.modelSelection, input.modelSelection) ||
-            (input.workspace === "root"
-              ? validatedTarget.thread.worktreePath !== null
-              : validatedTarget.thread.worktreePath === null)
-          ) {
-            return yield* new DiscussionImplementationError({
-              reason: "Implementation thread workspace or model selection changed.",
-            });
-          }
-          if (validatedTarget.thread.runtimeMode !== input.runtimeMode) {
-            return yield* new DiscussionImplementationError({
-              reason: "Implementation thread execution mode changed.",
-            });
-          }
-        }
-      }
       const targetRecords = yield* threads
         .getThreadRecords(
           continueThreadId,
@@ -3946,6 +3840,117 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         }
         implementationRunId = existingContinuedRun.id;
       } else {
+        if (validatedTarget.thread.archivedAt !== null) {
+          return yield* new DiscussionImplementationError({
+            reason: "Archived implementation thread cannot be continued.",
+          });
+        }
+        const wasLinkedBeforeContinue =
+          existingLink !== undefined || params.continueWasLinked === true;
+        const staleHadWorktree = inspectRawImplStepsForThread(
+          decodedSteps,
+          continueThreadId,
+        ).hadHistoricalWorktree;
+        if (wasLinkedBeforeContinue || validatedTarget.thread.worktreePath === null) {
+          const freshContinue = yield* resolveFreshLinkedWorkspace({
+            threadId: continueThreadId,
+            currentWorkspace: staleHadWorktree ? "worktree" : existingLink?.workspace,
+            runId: input.runId,
+            readFreshImplSteps: params.readFreshImplSteps,
+          });
+          if (freshContinue._tag === "unverified") {
+            return yield* new DiscussionImplementationError({
+              reason:
+                "Could not verify whether this implementation thread is still linked to the discussion.",
+              retryable: true,
+            });
+          }
+          if (freshContinue._tag === "unlinked") {
+            if (
+              wasLinkedBeforeContinue ||
+              freshContinue.hadHistoricalLinkOrUnlink ||
+              freshContinue.hadHistoricalWorktree
+            ) {
+              return yield* new DiscussionImplementationError({
+                reason: "This implementation thread is no longer linked to the discussion.",
+              });
+            }
+          }
+          if (validatedTarget.thread.worktreePath === null) {
+            if (
+              staleHadWorktree ||
+              (freshContinue._tag === "linked" && freshContinue.workspace === "worktree")
+            ) {
+              return yield* new DiscussionImplementationError({
+                reason:
+                  "This implementation thread's worktree was removed. Start a new implementation thread instead of continuing in the project root.",
+              });
+            }
+            const targetBranch = validatedTarget.thread.branch?.trim() || null;
+            if (targetBranch !== null && validatedTarget.project?.workspaceRoot) {
+              const gitOption = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+              if (Option.isSome(gitOption)) {
+                const rootBranch = yield* readCheckedOutBranch(
+                  gitOption.value,
+                  validatedTarget.project.workspaceRoot,
+                );
+                if (rootBranch !== targetBranch) {
+                  return yield* new DiscussionImplementationError({
+                    reason:
+                      "This implementation thread's worktree was removed and its branch is not checked out in the project workspace. Start a new implementation thread instead.",
+                  });
+                }
+              }
+            }
+          }
+        }
+        const autoContinueGuard = params.autoContinueGuard;
+        if (autoContinueGuard !== undefined || params.automatedOrigin === true) {
+          if (validatedTarget.thread.settledOverride === "settled") {
+            return yield* new DiscussionImplementationError({
+              reason: "Implementation thread was settled by the user.",
+            });
+          }
+          if (autoContinueGuard !== undefined) {
+            if (
+              validatedTarget.thread.projectId !== autoContinueGuard.expectedProjectId ||
+              validatedTarget.thread.worktreePath !== autoContinueGuard.expectedWorktreePath ||
+              validatedTarget.project?.workspaceRoot !== autoContinueGuard.expectedWorkspaceRoot ||
+              !modelSelectionsEqual(
+                validatedTarget.thread.modelSelection,
+                autoContinueGuard.expectedModelSelection,
+              )
+            ) {
+              return yield* new DiscussionImplementationError({
+                reason: "Implementation thread workspace or model selection changed.",
+              });
+            }
+            if (
+              validatedTarget.thread.runtimeMode !== autoContinueGuard.expectedRuntimeMode ||
+              validatedTarget.thread.interactionMode !== autoContinueGuard.expectedInteractionMode
+            ) {
+              return yield* new DiscussionImplementationError({
+                reason: "Implementation thread execution mode changed.",
+              });
+            }
+          } else {
+            if (
+              !modelSelectionsEqual(validatedTarget.thread.modelSelection, input.modelSelection) ||
+              (input.workspace === "root"
+                ? validatedTarget.thread.worktreePath !== null
+                : validatedTarget.thread.worktreePath === null)
+            ) {
+              return yield* new DiscussionImplementationError({
+                reason: "Implementation thread workspace or model selection changed.",
+              });
+            }
+            if (validatedTarget.thread.runtimeMode !== input.runtimeMode) {
+              return yield* new DiscussionImplementationError({
+                reason: "Implementation thread execution mode changed.",
+              });
+            }
+          }
+        }
         if (params.idempotencyStore !== undefined) {
           yield* params.idempotencyStore.write(idempotencyRecordKey, requestFingerprint);
         }

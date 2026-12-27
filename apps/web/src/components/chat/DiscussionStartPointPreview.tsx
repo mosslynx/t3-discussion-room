@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { T, Var } from "gt-react";
 import { AlertTriangleIcon, GitBranchIcon, RefreshCwIcon } from "lucide-react";
 

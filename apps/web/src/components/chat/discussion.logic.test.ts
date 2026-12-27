@@ -2,15 +2,12 @@ import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   toKindScopedComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
+import { EnvironmentId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   DISCUSSION_WORKFLOW,
   DiscussionStartInput,
-  EnvironmentId,
-  MessageId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ThreadId,
   discussionMemberStep,
   discussionProjectTag,
   discussionReviewStep,
@@ -18,11 +15,10 @@ import {
   resolveDiscussionRoster,
   type DiscussionMessage,
   type DiscussionReviewSnapshot,
-  type ServerProvider,
   type WorkflowRun,
   type WorkflowRunDetail,
   type WorkflowStep,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/workflow";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 import { formatInlineContextReference } from "@t3tools/client-runtime/composer-editor/inline-context-references";
