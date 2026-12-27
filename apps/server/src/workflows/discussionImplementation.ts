@@ -4077,6 +4077,23 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
           reason: "Idempotency key belongs to a different project.",
         });
       }
+      const freshExisting = yield* resolveFreshLinkedWorkspace({
+        threadId: implThreadId,
+        runId: input.runId,
+        readFreshImplSteps: params.readFreshImplSteps,
+      });
+      if (freshExisting._tag === "unverified") {
+        return yield* new DiscussionImplementationError({
+          reason:
+            "Could not verify whether this implementation thread is still linked to the discussion.",
+          retryable: true,
+        });
+      }
+      if (freshExisting._tag === "unlinked" && freshExisting.hadHistoricalLinkOrUnlink) {
+        return yield* new DiscussionImplementationError({
+          reason: "This implementation thread is no longer linked to the discussion.",
+        });
+      }
       const existingRecords = yield* threads
         .getThreadRecords(
           implThreadId,
@@ -4089,6 +4106,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             (cause) =>
               new DiscussionImplementationError({
                 reason: `Could not read implementation thread ${implThreadId}.`,
+                retryable: !isProjectionThreadNotFoundCause(cause),
                 cause,
               }),
           ),

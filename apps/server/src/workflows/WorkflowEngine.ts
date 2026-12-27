@@ -4999,6 +4999,25 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       Effect.gen(function* () {
         const stop = yield* readAutopilotStop(runId, autopilotId);
         if (stop === undefined) {
+          const raw = yield* keyValues
+            .get(key)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          const decoded = raw === undefined ? Option.none() : decodeAutopilotPendingDispatch(raw);
+          if (Option.isSome(decoded)) {
+            const landing = yield* resolveAutopilotPendingDispatch({
+              ...decoded.value,
+              phase: "rejected",
+            });
+            const settled =
+              landing.kind === "never_accepted" ||
+              (landing.kind === "landed" &&
+                landing.run.status !== "preparing" &&
+                landing.run.status !== "starting" &&
+                landing.run.status !== "running" &&
+                landing.run.status !== "queued" &&
+                landing.run.status !== "waiting");
+            if (!settled) return;
+          }
           yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
           return;
         }
@@ -13494,7 +13513,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
         const executionId = yield* store.discussionExecutionId(runId);
         const initialImplStepSeq =
-          intent.initialImplStepSeq ?? nextDiscussionImplementationSeq(steps);
+          intent.initialImplStepSeq ??
+          (autopilot.implementer.continueThreadId === undefined
+            ? 0
+            : nextDiscussionImplementationSeq(steps));
         if (intent.initialImplStepSeq === undefined) {
           yield* keyValues
             .set(

@@ -477,6 +477,8 @@ describe("client-runtime discussion logic", () => {
     expect(discussionPlainSummary("**![a](x)![b](y)**")).toBe("a b");
     expect(discussionPlainSummary("![a](x)[](z)![b](y)<i>z</i>")).toBe("abz");
     expect(discussionPlainSummary('<img alt="a">*<img alt="b">*')).toBe("ab");
+    expect(discussionPlainSummary("![a](x)[^1]![b](y)\n\n[^1]: foo")).toBe("ab");
+    expect(discussionPlainSummary('<img alt="a">[^1]<img alt="b">\n\n[^1]: foo')).toBe("ab");
 
     // Thread autolinks match Web timelineMinimapItems behavior.
     expect(discussionPlainSummary("See <t3-thread://v1/thread-1>.")).toBe("See a thread.");

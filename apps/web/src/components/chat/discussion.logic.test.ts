@@ -825,6 +825,8 @@ describe("multi-agent discussion", () => {
       "**![a](x)![b](y)**",
       "![a](x)[](z)![b](y)<i>z</i>",
       '<img alt="a">*<img alt="b">*',
+      "![a](x)[^1]![b](y)\n\n[^1]: foo",
+      '<img alt="a">[^1]<img alt="b">\n\n[^1]: foo',
     ];
     const uniqueParityCases = Array.from(new Set(parityCases));
     expect(uniqueParityCases.length).toBeGreaterThanOrEqual(220);

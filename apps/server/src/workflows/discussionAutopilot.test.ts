@@ -100,6 +100,7 @@ import {
   parseStageReviewSummaryResult,
 } from "./discussionSummary.ts";
 import { DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX } from "./stepServices.ts";
+import * as WorkflowStore from "./WorkflowStore.ts";
 import {
   DISCUSSION_AUTOPILOT_DISPATCH_KEY_PREFIX,
   KeyValues,
@@ -2815,12 +2816,16 @@ it.effect(
       const releaseFreshPostLink = yield* Deferred.make<void>();
       let sendCountForRetryThread = 0;
       let startThreadCount = 0;
+      let retryPreparationCount = 0;
+      let failFreshGetRecordsOnce = false;
       const interruptedCalls: Array<{ readonly threadId: ThreadId; readonly runId?: RunId }> = [];
       let freshThreadId: ThreadId | undefined;
       let freshLandedRun:
         | {
             readonly id: RunId;
-            readonly status: "running";
+            readonly status: "running" | "cancelled";
+            readonly startedAt?: string | null;
+            readonly workspacePreparation?: { readonly type: "worktree" };
             readonly userMessageId: MessageId;
             readonly boundWorktreePath: string;
             readonly contextHandoffId: null;
@@ -2897,6 +2902,17 @@ it.effect(
             if (
               freshThreadId !== undefined &&
               threadId === freshThreadId &&
+              failFreshGetRecordsOnce
+            ) {
+              failFreshGetRecordsOnce = false;
+              return yield* Effect.fail({
+                _tag: "TransientProjectionReadError" as const,
+                message: "transient projection read failure",
+              });
+            }
+            if (
+              freshThreadId !== undefined &&
+              threadId === freshThreadId &&
               (options?.messageIds === undefined || options.messageIds.length === 0)
             ) {
               yield* Deferred.succeed(enteredFreshPostLink, undefined);
@@ -2943,6 +2959,10 @@ it.effect(
       } as unknown as ThreadManagement.ThreadManagementService["Service"]);
       const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
         checkWorktreeBase: () => Effect.void,
+        retryPreparation: () =>
+          Effect.sync(() => {
+            retryPreparationCount += 1;
+          }),
         launch: (input: {
           readonly threadId?: ThreadId;
           readonly initialMessage?: { readonly messageId?: MessageId };
@@ -3256,13 +3276,23 @@ it.effect(
         Effect.raceFirst(Effect.forever(TestClock.adjust("10 seconds"))),
       );
 
-      // Restart engine on the same DB: persisted intent retries with same idempotencyKey and MUST
-      // reuse persisted `initialImplStepSeq` without re-linking or arming stage review.
+      // Restart with a legacy intent (no persisted `initialImplStepSeq`) and a `getThreadRecords`
+      // failure during `settleRejectedAutopilotDispatch` while the launched run is still running.
+      yield* Effect.gen(function* () {
+        const kv = yield* KeyValues;
+        const [entry] = yield* kv.list(`${DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX}${freshRunId}:`);
+        const parsed = JSON.parse(entry!.valueJson) as Record<string, unknown>;
+        delete parsed.initialImplStepSeq;
+        yield* kv.set(entry!.key, JSON.stringify(parsed));
+      }).pipe(Effect.provide(keyValuesLayer));
+      failFreshGetRecordsOnce = true;
       yield* Deferred.succeed(releaseFreshPostLink, undefined);
       yield* Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
         yield* waitForNoPendingIntent(freshRunId);
         expect(startThreadCount).toBe(1);
+        expect(retryPreparationCount).toBe(0);
+        expect(failFreshGetRecordsOnce).toBe(false);
         const restartedDetail = yield* workflows.get(freshRunId);
         expect(resolveDiscussionImplementations(restartedDetail.steps)).toEqual([]);
         expect(resolveDiscussionStageReviews(restartedDetail.steps)).toEqual([]);
@@ -3270,6 +3300,68 @@ it.effect(
           .filter((step) => step.name.startsWith("autopilot-"))
           .map((step) => step.result as DiscussionAutopilotRecord);
         expect(restartedAp.at(-1)?.status).toBe("paused");
+        expect((yield* listPendingDispatches(freshRunId)).length).toBe(1);
+
+        yield* workflows.updateDiscussion({
+          runId: freshRunId,
+          turn: 0,
+          action: { _tag: "stopAutopilot" },
+        });
+        expect(interruptedCalls).toMatchObject([
+          { threadId: midDispatchThreadId, runId: RunId.make("run:ap-mid-dispatch") },
+          { threadId: freshThreadId!, runId: RunId.make("run:ap-fresh-1") },
+        ]);
+
+        // Also verify a cancelled/unstarted worktree thread that was unlinked fails BEFORE
+        // `retryPreparation` when `launchDiscussionImplementation` retries with the same key.
+        freshLandedRun = {
+          ...freshLandedRun!,
+          status: "cancelled",
+          startedAt: null,
+          workspacePreparation: { type: "worktree" },
+        };
+        const rawSteps = yield* WorkflowStore.WorkflowStore.use((store) =>
+          store.steps(freshRunId),
+        ).pipe(Effect.provide(WorkflowStore.layer.pipe(Layer.provide(database))));
+        const unlinkedCancelledErr = yield* launchDiscussionImplementation({
+          input: {
+            runId: freshRunId,
+            turn: 0,
+            idempotencyKey: `autopilot:${restartedAp.at(-1)!.autopilotId}:stage:1`,
+            titleSeed: "Unlinked cancelled worktree retry",
+            text: "Must fail before retryPreparation",
+            modelSelection,
+            workspace: "worktree",
+            baseRef: baseSha,
+            runtimeMode: "full-access",
+          },
+          discussion: {
+            project: "proj-1",
+            baseRef: baseSha,
+            question: "Autopilot cross-retry fresh unlink guard",
+            mode: "chat",
+            participants: fourMembers.slice(0, 2),
+            chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+          },
+          discussionTitle: "Unlinked cancelled worktree retry",
+          steps: rawSteps,
+          readFreshImplSteps: () =>
+            Effect.succeed(
+              restartedDetail.steps
+                .filter((step) => step.name.startsWith("impl-"))
+                .map(({ name, status, result }) => ({ name, status, result })),
+            ),
+          linkImplementation: () => Effect.void,
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(mockThreads, mockLaunches, mockGitDriver, NodeCrypto.layer),
+          ),
+          Effect.flip,
+        );
+        expect(unlinkedCancelledErr.reason).toBe(
+          "This implementation thread is no longer linked to the discussion.",
+        );
+        expect(retryPreparationCount).toBe(0);
         yield* workflows.cancel(freshRunId);
       }).pipe(
         Effect.provide(runtime),

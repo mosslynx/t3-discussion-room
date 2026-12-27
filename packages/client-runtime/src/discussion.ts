@@ -2436,6 +2436,7 @@ export function discussionPlainSummary(text: string): string {
 
   const renderInline = (inlineSource: string): string => {
     const slots: InlineSlot[] = [];
+    let hasInlineImageSlot = false;
     const boundary = createSentinelBoundaryResolver(sentinelOpen, sentinelClose, slots);
     const storeSlot = (
       value: string,
@@ -2445,6 +2446,7 @@ export function discussionPlainSummary(text: string): string {
       inlineImage?: boolean,
       directImage?: boolean,
     ) => {
+      if (inlineImage) hasInlineImageSlot = true;
       const idx =
         slots.push({
           value,
@@ -2556,10 +2558,14 @@ export function discussionPlainSummary(text: string): string {
       let plain = stripMarkdownLinks(fragment, referenceLabels, renderLinkLabel, restoreRawSource);
 
       if (footnoteLabels.size > 0 && plain.includes("[^")) {
+        const footnoteBreak =
+          hasInlineImageSlot || plain.includes("<") ? storeSlot("", "", "") : "";
         plain = plain.replace(
           /\[\^((?:\\[\\[\]]|[^\s\\[\]]){1,999})\]/g,
           (match, label: string, offset: number, source: string) =>
-            !isEscapedAt(source, offset) && footnoteLabels.has(label.toLowerCase()) ? "" : match,
+            !isEscapedAt(source, offset) && footnoteLabels.has(label.toLowerCase())
+              ? footnoteBreak
+              : match,
         );
       }
 
@@ -2632,7 +2638,7 @@ export function discussionPlainSummary(text: string): string {
         plain = replaceBareAutolinks(plain, storeSlot, boundary, true);
       }
       const hasImage =
-        slots.some((slot) => slot.inlineImage) ||
+        hasInlineImageSlot ||
         htmlTags.some((token) => token.kind === "tag" && !token.closing && token.tagName === "img");
       const emphasisBreak = hasImage ? storeSlot("", "", "") : "";
       plain = stripMarkdownEmphasis(plain, boundary, emphasisBreak);
