@@ -504,6 +504,7 @@ const AutopilotPendingIntent = Schema.Struct({
   sourceTurn: Schema.Number,
   parentReviewId: Schema.optionalKey(Schema.String),
   stageNumber: Schema.optionalKey(Schema.Number),
+  initialImplStepSeq: Schema.optionalKey(Schema.Number),
   openPoints: Schema.optionalKey(Schema.Array(Schema.String)),
   planSummaryMarkdown: Schema.optionalKey(Schema.String),
   expectedPauseRule: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -13492,7 +13493,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           return null;
         }
         const executionId = yield* store.discussionExecutionId(runId);
-        const initialImplStepSeq = nextDiscussionImplementationSeq(steps);
+        const initialImplStepSeq =
+          intent.initialImplStepSeq ?? nextDiscussionImplementationSeq(steps);
+        if (intent.initialImplStepSeq === undefined) {
+          yield* keyValues
+            .set(
+              intentKey,
+              WorkflowStore.jsonText(
+                encodeAutopilotPendingIntent({ ...intent, initialImplStepSeq }),
+              ),
+            )
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+        }
         const title = resolveDiscussionPublicTitle({
           discussion: discussion.value,
           runTitle: row.title,
@@ -14009,9 +14021,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               yield* keyValues
                 .delete(intentKey)
                 .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
-              yield* keyValues
-                .delete(launchDispatchKey)
-                .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
               return { kind: "paused" as const };
             }),
           );
@@ -14083,9 +14092,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               yield* keyValues
                 .delete(intentKey)
                 .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
-              yield* keyValues
-                .delete(launchDispatchKey)
-                .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
               return { kind: "inactive" as const };
             }
             if (
@@ -14097,9 +14103,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               });
               yield* keyValues
                 .delete(intentKey)
-                .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
-              yield* keyValues
-                .delete(launchDispatchKey)
                 .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
               return { kind: "inactive" as const };
             }
@@ -15473,10 +15476,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           clearAutopilotPlanSummaryAttempts(runId, autopilotId);
           return "stale" as const;
         }
+        const persistedIntent: AutopilotPendingIntent =
+          pendingIntent.kind === "launch_implementation"
+            ? { ...pendingIntent, initialImplStepSeq: nextDiscussionImplementationSeq(latestSteps) }
+            : pendingIntent;
         yield* keyValues
           .set(
             autopilotIntentKey(runId, autopilotId),
-            WorkflowStore.jsonText(encodeAutopilotPendingIntent(pendingIntent)),
+            WorkflowStore.jsonText(encodeAutopilotPendingIntent(persistedIntent)),
           )
           .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
         return "persisted" as const;

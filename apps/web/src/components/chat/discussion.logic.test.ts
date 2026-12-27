@@ -820,6 +820,11 @@ describe("multi-agent discussion", () => {
       "a~~（https://example.test/a~~",
       "[![build](https://x/b.svg)](https://x/ci)[![coverage](https://x/c.svg)](https://x/cov)![](https://x/e.svg)![license](https://x/l.svg)",
       '![one](https://x/1.svg)<img src="https://x/2.svg" alt="two">[![three](https://x/3.svg)](https://x/3)',
+      "![a](x)*![b](y)*",
+      "**![a](x)**![b](y)",
+      "**![a](x)![b](y)**",
+      "![a](x)[](z)![b](y)<i>z</i>",
+      '<img alt="a">*<img alt="b">*',
     ];
     const uniqueParityCases = Array.from(new Set(parityCases));
     expect(uniqueParityCases.length).toBeGreaterThanOrEqual(220);

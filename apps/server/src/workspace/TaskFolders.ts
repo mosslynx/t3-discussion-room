@@ -1615,8 +1615,16 @@ const make = Effect.gen(function* () {
           const entry = resolvedMeta[index]!;
           const stagedPath = path.join(stagingDir, `wt-${index}`);
           const adminBackupPath = path.join(stagingDir, `admin-${index}`);
-          const renamed = yield* Effect.result(
-            fileSystem.rename(entry.checkout.worktreePath, stagedPath),
+          const renamed = yield* Effect.uninterruptible(
+            Effect.result(fileSystem.rename(entry.checkout.worktreePath, stagedPath)).pipe(
+              Effect.tap((result) =>
+                Result.isSuccess(result)
+                  ? Effect.sync(() => {
+                      staged.push({ ...entry, stagedPath, adminBackupPath });
+                    })
+                  : Effect.void,
+              ),
+            ),
           );
           if (Result.isFailure(renamed)) {
             kept.push({
@@ -1625,7 +1633,6 @@ const make = Effect.gen(function* () {
             });
             return false;
           }
-          staged.push({ ...entry, stagedPath, adminBackupPath });
         }
         // Re-verify every staged checkout, back up each adminDir for atomic Phase 2A rollback,
         // and perform a final lock sweep across all adminDirs BEFORE Phase 2A commit.
@@ -2820,21 +2827,11 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const target = path.resolve(input.cwd, input.path);
     const found = yield* store.findContaining(target);
-    const runRemoval =
+    return yield* runInRemovalScope(
       found === null
         ? withWorkspaceLease(target, removeWorktreeLocked(input, target, null))
-        : locked(found, removeWorktreeLocked(input, target, found));
-    // A client that disconnects interrupts its request. The removal goes on with its lease, and
-    // only a stopping server cuts it short. When already inside `runInRemovalScope`, run directly
-    // on this fiber so shutdown unwinds inner worktree rollback before outer cleanup.
-    if ((yield* ActiveRemovalScope) === removalScope) {
-      return yield* runRemoval;
-    }
-    const removal = yield* runRemoval.pipe(
-      Effect.provideService(ActiveRemovalScope, removalScope),
-      Effect.forkIn(removalScope),
+        : locked(found, removeWorktreeLocked(input, target, found)),
     );
-    return yield* Fiber.join(removal);
   });
 
   // One rename at a time per repository: parallel launches can pick the same branch name.

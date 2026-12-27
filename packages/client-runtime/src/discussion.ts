@@ -465,6 +465,7 @@ type ScannedHtmlToken =
     };
 
 type HtmlTreeTextNode = { readonly type: "text"; value: string };
+type HtmlTreeBreakNode = { readonly type: "break" };
 type HtmlTreeElementNode = {
   readonly type: "element";
   readonly tagName: string;
@@ -472,7 +473,7 @@ type HtmlTreeElementNode = {
   children: HtmlTreeNode[];
 };
 type HtmlTreeRootNode = { readonly type: "root"; children: HtmlTreeNode[] };
-type HtmlTreeNode = HtmlTreeTextNode | HtmlTreeElementNode;
+type HtmlTreeNode = HtmlTreeTextNode | HtmlTreeBreakNode | HtmlTreeElementNode;
 type HtmlTreeContainer = HtmlTreeRootNode | HtmlTreeElementNode;
 
 const HTML_HEADING_TAG = /^h[1-6]$/;
@@ -746,6 +747,7 @@ function findOpenParagraphIndex(stack: readonly HtmlTreeContainer[]): number {
 type HtmlStreamItem =
   | { readonly kind: "text"; readonly value: string }
   | { readonly kind: "image"; readonly alt: string }
+  | { readonly kind: "break" }
   | { readonly kind: "token"; readonly token: ScannedHtmlToken };
 
 function extractHtmlTreeText(
@@ -798,6 +800,10 @@ function extractHtmlTreeText(
         alt: item.alt,
         children: [],
       });
+      continue;
+    }
+    if (item.kind === "break") {
+      stack[stack.length - 1]!.children.push({ type: "break" });
       continue;
     }
     const { token } = item;
@@ -982,6 +988,10 @@ function extractHtmlTreeText(
     let text = "";
     let afterLabeledImage = false;
     for (const child of children) {
+      if (child.type === "break") {
+        afterLabeledImage = false;
+        continue;
+      }
       const value = walk(child);
       if (child.type === "element" && BLOCK_HTML_CHILDREN.has(child.tagName)) {
         text += ` ${value} `;
@@ -997,13 +1007,17 @@ function extractHtmlTreeText(
   };
 
   const walk = (node: HtmlTreeRootNode | HtmlTreeNode): string => {
+    if (node.type === "break") return "";
     if (node.type === "text") return node.value;
     if (node.type === "element" && node.tagName === "br") return " ";
     if (node.type === "element" && node.tagName === "img") return node.alt ?? "";
     const text =
       node.type === "element" && INLINE_HTML_PARENTS.has(node.tagName)
         ? inlineChildrenText(node.children)
-        : node.children.map(walk).join(" ");
+        : node.children
+            .filter((child) => child.type !== "break")
+            .map(walk)
+            .join(" ");
     return options.convertThreadLinks &&
       node.type === "element" &&
       node.tagName === "a" &&
@@ -1610,7 +1624,11 @@ interface EmphasisDelimiter {
   active: boolean;
 }
 
-function stripMarkdownEmphasis(text: string, boundary: SentinelBoundaryResolver): string {
+function stripMarkdownEmphasis(
+  text: string,
+  boundary: SentinelBoundaryResolver,
+  delimiterReplacement = "",
+): string {
   if (!text.includes("*") && !text.includes("_") && !text.includes("~~")) return text;
   const delimiters: EmphasisDelimiter[] = [];
   for (let index = 0; index < text.length;) {
@@ -1736,6 +1754,7 @@ function stripMarkdownEmphasis(text: string, boundary: SentinelBoundaryResolver)
   let cursor = 0;
   for (const [start, end] of removed) {
     out += text.slice(cursor, start);
+    if (delimiterReplacement.length > 0) out += delimiterReplacement;
     cursor = end;
   }
   return out + text.slice(cursor);
@@ -2495,6 +2514,8 @@ export function discussionPlainSummary(text: string): string {
           items.push({ kind: "image", alt: slot.value });
         } else if (slot.value.length > 0) {
           items.push({ kind: "text", value: slot.value });
+        } else {
+          items.push({ kind: "break" });
         }
         cursor = match.index + match[0].length;
       }
@@ -2610,7 +2631,11 @@ export function discussionPlainSummary(text: string): string {
       if (!inLink && !inImage) {
         plain = replaceBareAutolinks(plain, storeSlot, boundary, true);
       }
-      plain = stripMarkdownEmphasis(plain, boundary);
+      const hasImage =
+        slots.some((slot) => slot.inlineImage) ||
+        htmlTags.some((token) => token.kind === "tag" && !token.closing && token.tagName === "img");
+      const emphasisBreak = hasImage ? storeSlot("", "", "") : "";
+      plain = stripMarkdownEmphasis(plain, boundary, emphasisBreak);
       plain = decodeMarkdownEscapesAndEntities(plain);
 
       if (htmlTags.length === 0) {

@@ -99,6 +99,7 @@ import {
   discussionReviewCoverage,
   parseStageReviewSummaryResult,
 } from "./discussionSummary.ts";
+import { DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX } from "./stepServices.ts";
 import {
   DISCUSSION_AUTOPILOT_DISPATCH_KEY_PREFIX,
   KeyValues,
@@ -2810,7 +2811,21 @@ it.effect(
       const releaseMidSend = yield* Deferred.make<void>();
       const enteredRetryLookup = yield* Deferred.make<void>();
       const releaseRetryLookup = yield* Deferred.make<void>();
+      const enteredFreshPostLink = yield* Deferred.make<void>();
+      const releaseFreshPostLink = yield* Deferred.make<void>();
       let sendCountForRetryThread = 0;
+      let startThreadCount = 0;
+      const interruptedCalls: Array<{ readonly threadId: ThreadId; readonly runId?: RunId }> = [];
+      let freshThreadId: ThreadId | undefined;
+      let freshLandedRun:
+        | {
+            readonly id: RunId;
+            readonly status: "running";
+            readonly userMessageId: MessageId;
+            readonly boundWorktreePath: string;
+            readonly contextHandoffId: null;
+          }
+        | undefined;
 
       const makeThreadShell = (id: ThreadId, worktreePath: string) => ({
         id,
@@ -2879,16 +2894,32 @@ it.effect(
                 contextHandoffs: [],
               };
             }
+            if (
+              freshThreadId !== undefined &&
+              threadId === freshThreadId &&
+              (options?.messageIds === undefined || options.messageIds.length === 0)
+            ) {
+              yield* Deferred.succeed(enteredFreshPostLink, undefined);
+              yield* Deferred.await(releaseFreshPostLink);
+            }
             return {
               thread,
               runs: [
-                priorRunFor(threadId),
+                ...(threadId === freshThreadId
+                  ? freshLandedRun === undefined
+                    ? []
+                    : [freshLandedRun]
+                  : [priorRunFor(threadId)]),
                 ...(threadId === midDispatchThreadId ? landedMidRuns : []),
               ],
               messages: [],
               contextTransfers: [],
               contextHandoffs: [],
             };
+          }),
+        interruptThread: (input: { readonly threadId: ThreadId; readonly runId?: RunId }) =>
+          Effect.sync(() => {
+            interruptedCalls.push(input);
           }),
         sendToThread: (input: { readonly threadId: ThreadId; readonly messageId: MessageId }) =>
           Effect.gen(function* () {
@@ -2910,10 +2941,36 @@ it.effect(
             return { run };
           }),
       } as unknown as ThreadManagement.ThreadManagementService["Service"]);
-      const mockLaunches = Layer.succeed(
-        ThreadLaunch.ThreadLaunchService,
-        {} as unknown as ThreadLaunch.ThreadLaunchService["Service"],
-      );
+      const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+        checkWorktreeBase: () => Effect.void,
+        launch: (input: {
+          readonly threadId?: ThreadId;
+          readonly initialMessage?: { readonly messageId?: MessageId };
+        }) =>
+          Effect.sync(() => {
+            startThreadCount += 1;
+            const threadId = input.threadId ?? ThreadId.make("thread:ap-fresh-fallback");
+            freshThreadId = threadId;
+            const shell = makeThreadShell(threadId, "/repo/wt-fresh");
+            shells.set(threadId, shell);
+            freshLandedRun = {
+              id: RunId.make("run:ap-fresh-1"),
+              status: "running" as const,
+              userMessageId: input.initialMessage?.messageId ?? MessageId.make("msg:ap-fresh-1"),
+              boundWorktreePath: shell.worktreePath,
+              contextHandoffId: null,
+            };
+            return {
+              projection: {
+                thread: shell,
+                runs: [freshLandedRun],
+                messages: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              },
+            };
+          }),
+      } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
       const mockGitDriver = Layer.succeed(GitVcsDriver.GitVcsDriver, {
         execute: () => Effect.succeed({ exitCode: 0, stdout: `${baseSha}\n`, stderr: "" }),
       } as unknown as GitVcsDriver.GitVcsDriver["Service"]);
@@ -2922,15 +2979,25 @@ it.effect(
         Layer.mergeAll(mockThreads, mockLaunches, mockGitDriver),
       );
       const keyValuesLayer = layerKeyValues.pipe(Layer.provide(database));
-      const waitForNoPendingDispatch = (runId: string) =>
+      const waitForNoPendingIntent = (runId: string) =>
         Effect.gen(function* () {
           const kv = yield* KeyValues;
           yield* Effect.repeat(
             Effect.yieldNow.pipe(
-              Effect.andThen(kv.list(`${DISCUSSION_AUTOPILOT_DISPATCH_KEY_PREFIX}${runId}:`)),
+              Effect.andThen(kv.list(`${DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX}${runId}:`)),
             ),
             { until: (entries) => entries.length === 0 },
           );
+        }).pipe(Effect.provide(keyValuesLayer));
+      const listPendingDispatches = (runId: string) =>
+        Effect.gen(function* () {
+          const kv = yield* KeyValues;
+          return yield* kv.list(`${DISCUSSION_AUTOPILOT_DISPATCH_KEY_PREFIX}${runId}:`);
+        }).pipe(Effect.provide(keyValuesLayer));
+      const listPendingIntents = (runId: string) =>
+        Effect.gen(function* () {
+          const kv = yield* KeyValues;
+          return yield* kv.list(`${DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX}${runId}:`);
         }).pipe(Effect.provide(keyValuesLayer));
 
       yield* Effect.gen(function* () {
@@ -3002,7 +3069,7 @@ it.effect(
           action: { _tag: "unlinkImplementation", threadId: midDispatchThreadId },
         });
         yield* Deferred.succeed(releaseMidSend, undefined);
-        yield* waitForNoPendingDispatch(midRunId);
+        yield* waitForNoPendingIntent(midRunId);
 
         const midDetail = yield* workflows.get(midRunId);
         expect(resolveDiscussionImplementations(midDetail.steps)).toEqual([]);
@@ -3011,6 +3078,17 @@ it.effect(
           .filter((step) => step.name.startsWith("autopilot-"))
           .map((step) => step.result as DiscussionAutopilotRecord);
         expect(midApSteps.at(-1)?.status).toBe("paused");
+        // Pending dispatch record MUST stay alive while the launched run is still running so
+        // emergency stop can find and interrupt it.
+        expect((yield* listPendingDispatches(midRunId)).length).toBe(1);
+        yield* workflows.updateDiscussion({
+          runId: midRunId,
+          turn: 0,
+          action: { _tag: "stopAutopilot" },
+        });
+        expect(interruptedCalls).toMatchObject([
+          { threadId: midDispatchThreadId, runId: RunId.make("run:ap-mid-dispatch") },
+        ]);
         yield* workflows.cancel(midRunId);
 
         // Subcase 2: Idempotent retry where deterministic messageId already landed
@@ -3080,7 +3158,7 @@ it.effect(
           action: { _tag: "unlinkImplementation", threadId: retryThreadId },
         });
         yield* Deferred.succeed(releaseRetryLookup, undefined);
-        yield* waitForNoPendingDispatch(retryRunId);
+        yield* waitForNoPendingIntent(retryRunId);
 
         expect(sendCountForRetryThread).toBe(0);
         const retryDetail = yield* workflows.get(retryRunId);
@@ -3091,6 +3169,108 @@ it.effect(
           .map((step) => step.result as DiscussionAutopilotRecord);
         expect(retryApSteps.at(-1)?.status).toBe("paused");
         yield* workflows.cancel(retryRunId);
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 seconds"))),
+      );
+
+      // Subcase 3: Fresh thread is linked, user unlinks BEFORE `armed` (so `activeThreadId` is not
+      // yet set and autopilot remains `running`), and the server restarts & retries the exact same
+      // persisted intent. Reusing `intent.initialImplStepSeq` MUST block re-linking and arming.
+      let freshRunId = "";
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const started = yield* workflows.start(
+          DISCUSSION_WORKFLOW,
+          {
+            project: "proj-1",
+            baseRef: baseSha,
+            question: "Autopilot cross-retry fresh unlink guard",
+            mode: "chat",
+            participants: fourMembers.slice(0, 2),
+            chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+          },
+          { idempotencyKey: "ap-p1-2-fresh-retry-unlink" },
+        );
+        freshRunId = started.runId;
+        for (const item of yield* take(2)) {
+          yield* end(item, `reply ${item.origin.step}`);
+        }
+        yield* workflows.waitFor(freshRunId, (row) => row.detail === "message-1");
+        yield* workflows.updateDiscussion(
+          {
+            runId: freshRunId,
+            turn: 0,
+            action: {
+              _tag: "startAutopilot",
+              idempotencyKey: "ap-p1-2-fresh-start",
+              implementer: {
+                modelSelection,
+                workspace: "worktree",
+                runtimeMode: "full-access",
+                inheritMemberMemory: false,
+                followUps: 0,
+              },
+            },
+          },
+          callerAuth,
+        );
+        const freshSummary = yield* Queue.take(starts);
+        assert.equal(freshSummary.origin.step, "summary-0");
+        yield* end(
+          freshSummary,
+          [
+            "Plan ready.",
+            "",
+            "```plan-verdict",
+            JSON.stringify({ decision: "ready", reason: "Ready to implement.", openPoints: [] }),
+            "```",
+          ].join("\n"),
+        );
+        yield* Deferred.await(enteredFreshPostLink);
+        expect(freshThreadId).toBeDefined();
+        const linkedBeforeUnlink = yield* workflows.get(freshRunId);
+        expect(resolveDiscussionImplementations(linkedBeforeUnlink.steps)).toHaveLength(1);
+        expect(resolveDiscussionStageReviews(linkedBeforeUnlink.steps)).toHaveLength(0);
+        const persistedIntents = yield* listPendingIntents(freshRunId);
+        expect(persistedIntents).toHaveLength(1);
+        expect(JSON.parse(persistedIntents[0]!.valueJson)).toMatchObject({
+          kind: "launch_implementation",
+          initialImplStepSeq: 0,
+        });
+        yield* workflows.updateDiscussion({
+          runId: freshRunId,
+          turn: 0,
+          action: { _tag: "unlinkImplementation", threadId: freshThreadId! },
+        });
+        const afterUnlink = yield* workflows.get(freshRunId);
+        expect(resolveDiscussionImplementations(afterUnlink.steps)).toEqual([]);
+        const afterUnlinkAp = afterUnlink.steps
+          .filter((step) => step.name.startsWith("autopilot-"))
+          .map((step) => step.result as DiscussionAutopilotRecord);
+        expect(afterUnlinkAp.at(-1)?.status).toBe("running");
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 seconds"))),
+      );
+
+      // Restart engine on the same DB: persisted intent retries with same idempotencyKey and MUST
+      // reuse persisted `initialImplStepSeq` without re-linking or arming stage review.
+      yield* Deferred.succeed(releaseFreshPostLink, undefined);
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        yield* waitForNoPendingIntent(freshRunId);
+        expect(startThreadCount).toBe(1);
+        const restartedDetail = yield* workflows.get(freshRunId);
+        expect(resolveDiscussionImplementations(restartedDetail.steps)).toEqual([]);
+        expect(resolveDiscussionStageReviews(restartedDetail.steps)).toEqual([]);
+        const restartedAp = restartedDetail.steps
+          .filter((step) => step.name.startsWith("autopilot-"))
+          .map((step) => step.result as DiscussionAutopilotRecord);
+        expect(restartedAp.at(-1)?.status).toBe("paused");
+        yield* workflows.cancel(freshRunId);
       }).pipe(
         Effect.provide(runtime),
         Effect.scoped,
