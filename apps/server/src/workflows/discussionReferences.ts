@@ -431,7 +431,7 @@ interface ThreadMetadataBlocks {
 }
 
 interface ThreadMessageEntry {
-  readonly role: "User" | "Assistant" | "Proposed Plan";
+  readonly role: "User" | "System" | "Agent" | "Scheduled Task" | "Assistant" | "Proposed Plan";
   readonly body: string;
 }
 
@@ -937,7 +937,15 @@ const loadThreadReference = Effect.fn("DiscussionReferences.loadThread")(functio
       if (item.type === "user_message") {
         const text = sanitizeTranscriptText(item.text).trim();
         if (!text) continue;
-        pageEntries.push({ role: "User", body: text });
+        const role =
+          item.scheduledTaskId !== undefined
+            ? "Scheduled Task"
+            : item.createdBy === "system"
+              ? "System"
+              : item.createdBy === "agent" || item.creationSource === "mcp"
+                ? "Agent"
+                : "User";
+        pageEntries.push({ role, body: text });
         accumulatedContentMetric += metric.measure(text) + MIN_THREAD_MESSAGE_OVERHEAD;
       } else if (item.type === "assistant_message") {
         const text = sanitizeTranscriptText(item.text).trim();

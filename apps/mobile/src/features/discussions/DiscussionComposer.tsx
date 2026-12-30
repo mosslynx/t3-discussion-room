@@ -3,6 +3,8 @@ import {
   discussionQueuedSummary,
   discussionSendActionMode,
   formatDiscussionQueuedScope,
+  hasDiscussionHandoffText,
+  type resolveDiscussionHandoffBase,
 } from "@t3tools/client-runtime/discussion";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ComposerContextId } from "@t3tools/contracts/composerContext";
@@ -24,6 +26,7 @@ import type { DiscussionResponseMode } from "./contracts";
 import {
   completeLeadingMemberMention,
   extractLeadingMentionQuery,
+  formatShortCommitOid,
   matchesLeadingMentionQuery,
   type DiscussionConversationReference,
 } from "./discussionHelpers";
@@ -93,6 +96,9 @@ export interface DiscussionComposerProps {
   readonly stagedReview?: DiscussionComposerStagedReview | null;
   readonly onClearStagedReview?: () => void;
   readonly selectedReferences?: ReadonlyArray<DiscussionConversationReference> | undefined;
+  readonly handoffBase?:
+    | (ReturnType<typeof resolveDiscussionHandoffBase> & { readonly running: boolean })
+    | null;
   readonly onRemoveReference?: ((contextId: ComposerContextId) => void) | undefined;
   readonly onOpenReferencePicker?: (() => void) | undefined;
   readonly busy: boolean;
@@ -107,7 +113,10 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
   const [mentionTrayManualOpen, setMentionTrayManualOpen] = useState(false);
   const [dismissedMentionPrompt, setDismissedMentionPrompt] = useState<string | null>(null);
 
-  const hasPrompt = props.prompt.trim().length > 0;
+  const handoff = props.handoffBase;
+  const hasPrompt = handoff
+    ? hasDiscussionHandoffText(props.prompt)
+    : props.prompt.trim().length > 0;
   const hasQueued = props.queuedMessage !== null;
   const sendActionMode = discussionSendActionMode({
     canStop: props.canStop,
@@ -500,6 +509,35 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
         </ScrollView>
       ) : null}
 
+      {handoff?.baseRef ? (
+        <ScrollView
+          horizontal
+          keyboardShouldPersistTaps="handled"
+          showsHorizontalScrollIndicator={false}
+          contentContainerClassName="flex-row items-center gap-2 px-1"
+        >
+          {handoff.fallback || handoff.dirty || handoff.running ? (
+            <SymbolView
+              name="exclamationmark.triangle"
+              size={12}
+              tintColorClassName="accent-warning-foreground"
+            />
+          ) : null}
+          <Text className="text-2xs text-foreground-secondary">
+            {gt`Code base ${{ branch: handoff.branch ?? "HEAD" }} · ${{ commit: formatShortCommitOid(handoff.baseRef) }}`}
+          </Text>
+          {handoff.fallback ? (
+            <Text className="text-2xs text-warning-foreground">{gt`Worktree unavailable. Using project HEAD.`}</Text>
+          ) : null}
+          {handoff.dirty ? (
+            <Text className="text-2xs text-warning-foreground">{gt`Uncommitted changes excluded`}</Text>
+          ) : null}
+          {handoff.running ? (
+            <Text className="text-2xs text-warning-foreground">{gt`Implementation still running`}</Text>
+          ) : null}
+        </ScrollView>
+      ) : null}
+
       {/* Selected thread/discussion reference chips */}
       {(props.selectedReferences?.length ?? 0) > 0 ? (
         <ScrollView
@@ -602,6 +640,7 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
 
         <TextInput
           ref={inputRef}
+          autoFocus={!!handoff}
           value={props.prompt}
           onChangeText={(nextValue) => {
             if (mentionTrayManualOpen && nextValue !== props.prompt) {

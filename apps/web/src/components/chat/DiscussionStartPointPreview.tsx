@@ -1,30 +1,70 @@
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { discussionHandoffBranchWarning } from "@t3tools/client-runtime/discussion";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DiscussionInput } from "@t3tools/contracts/workflow";
 import { T, Var } from "gt-react";
 import { AlertTriangleIcon, GitBranchIcon, RefreshCwIcon } from "lucide-react";
+import { useState } from "react";
 
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
 
-export function DiscussionStartPointPreview(props: {
+export function useDiscussionStartPoint(props: {
   readonly environmentId: EnvironmentId;
-  readonly projectId: ProjectId | string;
-  readonly runId?: string | null | undefined;
-  readonly baseRef?: string | null | undefined;
+  readonly projectId: string | null;
+  readonly runId: string | null;
+  readonly discussion: Pick<DiscussionInput, "baseRef" | "handoff"> | null;
+  readonly initialBaseRef?: string | null | undefined;
+  readonly enabled: boolean;
+}) {
+  const [selection, setSelection] = useState<{ branch: string | null; fallback: boolean } | null>(
+    null,
+  );
+  const initialBranch =
+    props.initialBaseRef === undefined
+      ? props.discussion?.handoff?.sourceBranch
+      : props.initialBaseRef;
+  const branch = (selection ? selection.branch : initialBranch)?.trim() || null;
+  const query = useEnvironmentQuery(
+    props.enabled && props.projectId !== null
+      ? serverEnvironment.discussionImplementationStartPoint({
+          environmentId: props.environmentId,
+          input: {
+            project: props.projectId,
+            ...(props.runId ? { runId: props.runId } : {}),
+            ...(branch ? { baseRef: branch } : {}),
+          },
+        })
+      : null,
+  );
+  const preview = query.error === null ? query.data : null;
+  const warning = discussionHandoffBranchWarning(props.discussion, branch, preview);
+  if (selection === null && warning === "unavailable" && !query.isPending) {
+    setSelection({ branch: null, fallback: true });
+  }
+  const matches =
+    branch !== null
+      ? preview?.source === "selected_ref"
+      : preview?.source === "workspace_head" || preview?.source === "discussion_base";
+  const expectedStartOid = matches ? (preview?.commitOid ?? undefined) : undefined;
+  const pending = props.enabled && query.error === null && (query.isPending || !preview);
+  return {
+    query,
+    branch,
+    selectBranch: (next: string | null) => setSelection({ branch: next, fallback: false }),
+    fallback: selection?.fallback === true,
+    changed: warning === "changed",
+    expectedStartOid,
+    pending,
+    blocksSubmit: props.enabled && (pending || !expectedStartOid),
+  };
+}
+
+export function DiscussionStartPointPreview(props: {
+  readonly startPoint: ReturnType<typeof useDiscussionStartPoint>;
   readonly showDeliveryCompareTarget?: boolean | undefined;
 }) {
-  const trimmedBaseRef = props.baseRef?.trim() || null;
-  const query = useEnvironmentQuery(
-    serverEnvironment.discussionImplementationStartPoint({
-      environmentId: props.environmentId,
-      input: {
-        project: props.projectId,
-        ...(props.runId ? { runId: props.runId } : {}),
-        ...(trimmedBaseRef ? { baseRef: trimmedBaseRef } : {}),
-      },
-    }),
-  );
-
+  const { query, branch: trimmedBaseRef, fallback, changed } = props.startPoint;
   if (query.error) {
     return (
       <div
@@ -143,6 +183,15 @@ export function DiscussionStartPointPreview(props: {
           </span>
         )}
       </div>
+      {fallback || changed ? (
+        <p className="text-warning">
+          {fallback ? (
+            <T>Handoff branch unavailable. Using the default start point.</T>
+          ) : (
+            <T>The branch has changed since handoff.</T>
+          )}
+        </p>
+      ) : null}
       {deliveryCompareDiffers &&
       (deliveryCompareRef !== null || deliveryCompareShortSha !== null) ? (
         <p

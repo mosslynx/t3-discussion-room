@@ -561,6 +561,21 @@ export function decideAutopilot(
   record: DiscussionAutopilotRecord,
   observation: AutopilotObservation,
 ): AutopilotDecision {
+  const decision = decideAutopilotStep(record, observation);
+  if (record.pauseAfterStagePass && decision._tag === "advance") {
+    return {
+      _tag: "pause",
+      reason: "Stage passed. Confirm before starting the next stage.",
+      pauseTriggered: false,
+    };
+  }
+  return decision;
+}
+
+function decideAutopilotStep(
+  record: DiscussionAutopilotRecord,
+  observation: AutopilotObservation,
+): AutopilotDecision {
   const hasPauseRule = Boolean(record.pauseRule?.trim());
 
   if (record.status !== "running") {

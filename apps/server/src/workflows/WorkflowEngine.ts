@@ -81,6 +81,7 @@ import {
   DiscussionInput,
   type DiscussionMaterials,
   type DiscussionMemberChange,
+  discussionMemberModelStep,
   discussionMemberStep,
   DiscussionMessage,
   discussionMessageStep,
@@ -110,6 +111,7 @@ import {
   nextDiscussionStageReviewSeq,
   resolveDiscussionAutopilotWithSeq,
   resolveDiscussionImplementations,
+  resolveDiscussionMemberModels,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
   resolveDiscussionStageReviews,
@@ -119,6 +121,10 @@ import {
   workflowQuestionKey,
 } from "@t3tools/contracts/workflow";
 
+import {
+  discussionHandoffReferences,
+  stripLeadingConversationContextReferences,
+} from "@t3tools/shared/composerContextReferences";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import {
   backgroundWorkHoldsCompletion,
@@ -126,7 +132,8 @@ import {
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   collectImplementationRunCohort,
-  hasIndependentRunOrUserSteerSinceAnchor,
+  latestExecutedRun,
+  runRanAfter,
   stageReviewCollectReportMessageId,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { isProjectionThreadNotFoundCause } from "../orchestration-v2/Orchestrator.ts";
@@ -153,6 +160,8 @@ import {
   discussionStageReviewAutoReviseIdempotencyKey,
   inferInheritanceModeFromProjection,
   inspectWorkspaceRepoLayout,
+  implementationUserMessages,
+  readReviewUserInstructions,
   launchDiscussionImplementation,
   type LaunchDiscussionImplementationAutoContinueGuard,
   matchesDiscussionImplementationFingerprint,
@@ -737,7 +746,7 @@ const discussionRoster = (input: DiscussionInput, steps: ReadonlyArray<WorkflowS
   resolveDiscussionRoster(
     input.participants,
     steps
-      .filter((step) => step.name.startsWith("member-"))
+      .filter((step) => /^member-\d+$/.test(step.name))
       .map(({ name, status, result_json }) => ({
         name,
         status,
@@ -799,9 +808,10 @@ const parseStringArrayJson = (raw: string | null): ReadonlyArray<string> => {
 };
 
 const formatDiscussionQuestionPreview = (raw: string): string => {
-  const plain = raw.includes("](t3-context:")
-    ? raw.replace(/\[([^\]]+)\]\(t3-context:[^)]+\)/g, "$1")
-    : raw;
+  const trimmed = stripLeadingConversationContextReferences(raw);
+  const plain = trimmed.includes("](t3-context:")
+    ? trimmed.replace(/\[([^\]]+)\]\(t3-context:[^)]+\)/g, "$1")
+    : trimmed;
   const firstLine = plain.split(/\r?\n/).find((line) => line.trim().length > 0) ?? "";
   const normalized = firstLine.replace(/\s+/g, " ").trim();
   if (normalized.length <= DISCUSSION_QUESTION_PREVIEW_MAX_CHARS) return normalized;
@@ -1803,16 +1813,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         readonly cohortRuns: ReadonlyArray<OrchestrationV2Run>;
         readonly activeCohortRuns: ReadonlyArray<OrchestrationV2Run>;
         readonly latestCohortRun: OrchestrationV2Run | undefined;
-        readonly latestCompletedCohortRun: OrchestrationV2Run | undefined;
-        readonly reportRun: OrchestrationV2Run | undefined;
         readonly decodedReport: DiscussionStageReport | undefined;
-        readonly hasLiveBackgroundWork: boolean;
         readonly hasLiveCohortWork: boolean;
-        readonly hasIndependentInterference: boolean;
         readonly hasPendingUserRequest: boolean;
         readonly collectAttemptsDispatched: number;
-        readonly activeCollectRun: OrchestrationV2Run | undefined;
-        readonly failedCollectStatus: OrchestrationV2Run["status"] | undefined;
       };
     }
   >();
@@ -3445,6 +3449,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             stage: message.reviewTarget.stage,
             focus: message.reviewTarget.focus,
             reportStatus: message.reviewTarget.report?.status,
+            userInstructions: yield* readReviewUserInstructions(steps, turn).pipe(
+              provideDiscussionImplServices,
+            ),
           }
         : undefined,
     );
@@ -5674,14 +5681,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     function* (params: {
       readonly threadId: ThreadId;
       readonly implementationRunId: RunId;
-      readonly settledRunId?: RunId | undefined;
       readonly reviewId: string;
       readonly skipCache?: boolean | undefined;
     }) {
       if (Option.isNone(threadManagement)) {
         return { ok: false as const, kind: "transient_error" as const };
       }
-      const cacheKey = `${params.threadId}:${params.implementationRunId}:${params.settledRunId ?? ""}:${params.reviewId}`;
+      const cacheKey = `${params.threadId}:${params.implementationRunId}:${params.reviewId}`;
       const shellResult = yield* Effect.result(
         threadManagement.value
           .getThreadShell(params.threadId)
@@ -5724,7 +5730,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             params.threadId,
             ["runs", "messages", "subagents", "providerThreads", "turnItems", "runtimeRequests"],
             {
-              turnItemTypes: ["command_execution", "dynamic_tool", "subagent", "user_message"],
+              messageRoles: ["user"],
+              turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
               runtimeRequestStatuses: ["pending"],
             },
           )
@@ -5753,108 +5760,56 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const hasPendingUserRequest =
         shell.pendingRuntimeRequest !== null ||
         runtimeRequests.some((req) => req.status === "pending");
-      const cohort = new Set(
-        collectImplementationRunCohort({
-          runs,
-          messages,
-          implementationRunId: params.implementationRunId,
-        }),
+      const root = runs.find((run) => run.id === params.implementationRunId);
+      const cohortRuns = runs.filter(
+        (run) => root !== undefined && (run === root || runRanAfter(run, root)),
       );
-      if (params.settledRunId !== undefined && params.settledRunId !== params.implementationRunId) {
-        for (const id of collectImplementationRunCohort({
-          runs,
-          messages,
-          implementationRunId: params.settledRunId,
-        })) {
-          cohort.add(id);
-        }
+      const activeCohortRuns = runs.filter(
+        (run) => run.status === "queued" || ThreadManagement.isActiveRun(run),
+      );
+      const latestCohortRun = latestExecutedRun(cohortRuns) ?? root;
+      // A follow-up can submit its report to the earlier run that owns the output schema.
+      let latestInstructionAt = 0;
+      for (const message of implementationUserMessages(messages, cohortRuns)) {
+        latestInstructionAt = Math.max(
+          latestInstructionAt,
+          DateTime.toEpochMillis(message.updatedAt),
+        );
       }
-      const cohortRuns = runs
-        .filter((run) => cohort.has(run.id))
-        .toSorted((left, right) => left.ordinal - right.ordinal);
-      const activeCohortRuns = cohortRuns.filter(
-        (run) =>
-          run.status === "preparing" ||
-          run.status === "starting" ||
-          run.status === "running" ||
-          run.status === "queued" ||
-          run.status === "waiting",
-      );
-      const latestCohortRun = cohortRuns.at(-1);
-      const latestCompletedCohortRun = cohortRuns.findLast((run) => run.status === "completed");
-      let reportRun: (typeof cohortRuns)[number] | undefined;
       let decodedReport: DiscussionStageReport | undefined;
-      for (let i = cohortRuns.length - 1; i >= 0; i -= 1) {
-        const candidate = cohortRuns[i]!;
-        const parsed = decodeStageReport(candidate.output?.value);
+      let latestReportAt = latestInstructionAt;
+      for (const { output } of cohortRuns) {
+        if (output === undefined) continue;
+        const submittedAt = Date.parse(output.submittedAt);
+        if (submittedAt < latestReportAt) continue;
+        const parsed = decodeStageReport(output.value);
         if (Option.isSome(parsed)) {
-          reportRun = candidate;
+          latestReportAt = submittedAt;
           decodedReport = parsed.value;
-          break;
         }
       }
-      const cohortSubagents = subagents.filter(
-        (task) => task.runId == null || cohort.has(task.runId),
-      );
-      const hasActiveSubagent = cohortSubagents.some((task) =>
-        isOrchestrationV2WorkActive(task.status),
-      );
-      const cohortProviderThreads = providerThreads.map((pt) => ({
-        ...pt,
-        pendingBackgroundTasks: pt.pendingBackgroundTasks?.filter(
-          (task) => task.runId == null || cohort.has(task.runId),
-        ),
-      }));
-      const cohortTurnItems = turnItems.filter(
-        (item) => item.runId == null || cohort.has(item.runId),
-      );
       const pendingBackgroundTasks = derivePendingBackgroundWork({
         latestRun: latestCohortRun ?? null,
-        providerThreads: cohortProviderThreads,
-        turnItems: cohortTurnItems,
+        providerThreads,
+        turnItems,
         activeProviderThreadId: records.thread.activeProviderThreadId,
         hasActiveRun: activeCohortRuns.length > 0,
-        runs: cohortRuns,
+        runs,
       });
       const hasLiveBackgroundWork =
-        hasActiveSubagent || backgroundWorkHoldsCompletion(pendingBackgroundTasks);
+        subagents.some((task) => isOrchestrationV2WorkActive(task.status)) ||
+        backgroundWorkHoldsCompletion(pendingBackgroundTasks) ||
+        runs.some((run) => run.delegatedCompletion?.delivery != null);
 
       let collectAttemptsDispatched = 0;
-      let activeCollectRun: (typeof cohortRuns)[number] | undefined;
-      let failedCollectStatus: (typeof cohortRuns)[number]["status"] | undefined;
       for (let attempt = 1; attempt <= STAGE_REVIEW_COLLECT_REPORT_MAX_ATTEMPTS; attempt += 1) {
         const msgId = stageReviewCollectReportMessageId({
           parentRunId: params.implementationRunId,
           reviewId: params.reviewId,
           attempt,
         });
-        const matched = resolveRunByMessageId({ runs, messages }, msgId);
-        if (matched !== undefined || messages.some((msg) => msg.id === msgId)) {
-          collectAttemptsDispatched = attempt;
-          if (
-            matched !== undefined &&
-            (matched.status === "preparing" ||
-              matched.status === "starting" ||
-              matched.status === "running" ||
-              matched.status === "queued" ||
-              matched.status === "waiting")
-          ) {
-            activeCollectRun = matched;
-          } else if (
-            matched !== undefined &&
-            (matched.status === "interrupted" || matched.status === "cancelled")
-          ) {
-            failedCollectStatus = matched.status;
-          }
-        }
+        if (messages.some((msg) => msg.id === msgId)) collectAttemptsDispatched = attempt;
       }
-
-      const hasIndependentInterference = hasIndependentRunOrUserSteerSinceAnchor({
-        runs,
-        messages,
-        turnItems,
-        implementationRunId: params.implementationRunId,
-      });
 
       const result = {
         ok: true as const,
@@ -5862,16 +5817,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         cohortRuns,
         activeCohortRuns,
         latestCohortRun,
-        latestCompletedCohortRun,
-        reportRun,
         decodedReport,
-        hasLiveBackgroundWork,
         hasLiveCohortWork: activeCohortRuns.length > 0 || hasLiveBackgroundWork,
-        hasIndependentInterference,
         hasPendingUserRequest,
         collectAttemptsDispatched,
-        activeCollectRun,
-        failedCollectStatus,
       };
       if (shellHasLiveMetadata) {
         if (stageReviewCohortCache.size >= STAGE_REVIEW_COHORT_CACHE_MAX) {
@@ -7236,11 +7185,24 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     readonly models: ReadonlyArray<DiscussionMessage["models"][number]>;
     readonly runtimeMode: RuntimeMode;
   } => {
-    let latestModels: ReadonlyArray<DiscussionMessage["models"][number]> | undefined;
+    let latestMessageStep: { readonly name: string; readonly value: DiscussionMessage } | undefined;
     let latestRuntimeMode: RuntimeMode | undefined = discussion.chat?.runtimeMode;
     let latestTurn = -1;
+    const modelSteps: Array<{
+      readonly name: string;
+      readonly status: string;
+      readonly result: unknown;
+    }> = [];
     for (const step of steps) {
       if (step.status !== "completed" || !step.result_json) continue;
+      if (step.name.startsWith("member-model-")) {
+        modelSteps.push({
+          name: step.name,
+          status: step.status,
+          result: WorkflowStore.jsonValue(step.result_json),
+        });
+        continue;
+      }
       const match = /^message-(\d+)$/.exec(step.name);
       if (!match) continue;
       const turn = Number(match[1]);
@@ -7248,18 +7210,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const decoded = decodeDiscussionMessage(step.result_json);
       if (Option.isSome(decoded)) {
         latestTurn = turn;
-        latestModels = decoded.value.models;
+        latestMessageStep = { name: step.name, value: decoded.value };
         latestRuntimeMode = decoded.value.runtimeMode;
       }
     }
-    const models = participants.map((participant, index) => {
-      const existing = latestModels?.[index];
-      if (existing !== undefined) return existing;
-      return {
-        model: participant.model,
-        ...(participant.options === undefined ? {} : { options: participant.options }),
-      };
-    });
+    if (latestMessageStep !== undefined) {
+      modelSteps.push({
+        name: latestMessageStep.name,
+        status: "completed",
+        result: latestMessageStep.value,
+      });
+    }
+    const { models } = resolveDiscussionMemberModels(participants, modelSteps);
     return { models, runtimeMode: latestRuntimeMode ?? "approval-required" };
   };
   const executeAutopilotFinalAuditIntent = Effect.fn(
@@ -7734,9 +7696,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const cohortState = yield* inspectStageReviewCohortState({
         threadId: precheck.current.threadId,
         implementationRunId: anchorRunId,
-        ...(precheck.current.settledRunId === undefined
-          ? {}
-          : { settledRunId: precheck.current.settledRunId }),
         reviewId,
         skipCache: true,
       });
@@ -7978,9 +7937,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               const inLockCohort = yield* inspectStageReviewCohortState({
                 threadId: current.threadId,
                 implementationRunId: anchorRunId,
-                ...(current.settledRunId === undefined
-                  ? {}
-                  : { settledRunId: current.settledRunId }),
                 reviewId,
                 skipCache: true,
               });
@@ -9098,6 +9054,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 currentAp.autopilotId !== autopilotId ||
                 !isDiscussionAutopilotActive(currentAp) ||
                 currentSummaryKey !== expectedSummaryKey ||
+                currentAp.pauseAfterStagePass !== liveAutopilot.pauseAfterStagePass ||
                 (currentAp.pauseRule ?? null) !== livePauseRule
               ) {
                 return "recheck" as const;
@@ -9292,6 +9249,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 reviewSummaryMarkdown: inspection.summaryMarkdown,
                 nextStageHint: decision.nextHint,
                 remainingStages: inspection.record.report?.remainingStages,
+                pauseAfterStagePass: liveAutopilot.pauseAfterStagePass,
                 pauseRule: liveAutopilot.pauseRule,
               })
             : formatAutopilotRevisePrompt({
@@ -9315,8 +9273,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
             if (!current || current.status !== "reviewing") return false;
             // The decision is only valid under the rule and summary it was made from.
+            const currentAutopilot = autopilotOf(steps);
             if (
-              (autopilotOf(steps)?.pauseRule ?? null) !== (liveAutopilot.pauseRule ?? null) ||
+              currentAutopilot?.pauseAfterStagePass !== liveAutopilot.pauseAfterStagePass ||
+              (currentAutopilot?.pauseRule ?? null) !== (liveAutopilot.pauseRule ?? null) ||
               (yield* computeSummaryStepKey(steps, reviewTurn)) !== inspection.summaryKey
             ) {
               return "stale" as const;
@@ -10071,7 +10031,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               );
             }
             const waitTargetRunId =
-              preCohort.activeCollectRun?.id ??
               preCohort.activeCohortRuns.at(-1)?.id ??
               preCohort.latestCohortRun?.id ??
               implementationRunId;
@@ -10114,17 +10073,36 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             const waited = waitedResult.success;
             if (waited.timedOut || waited.run === null) return;
 
-            let finalRun = waited.resultRun ?? waited.run;
-            let decodedReport = decodeStageReport(
-              finalRun.output?.value ?? waited.run.output?.value,
-            );
-
-            let cohortState = yield* inspectStageReviewCohortState({
-              threadId: record.threadId,
-              implementationRunId,
-              reviewId,
-              skipCache: true,
-            });
+            const inspectSettledThread = () =>
+              inspectStageReviewCohortState({
+                threadId: record.threadId,
+                implementationRunId,
+                reviewId,
+                skipCache: true,
+              });
+            let cohortState = yield* inspectSettledThread();
+            if (
+              cohortState.ok &&
+              !cohortState.hasLiveCohortWork &&
+              cohortState.latestCohortRun?.status === "completed" &&
+              cohortState.decodedReport === undefined
+            ) {
+              const schemaRun = cohortState.cohortRuns.findLast(
+                (run) => run.outputSchema !== undefined,
+              );
+              if (schemaRun !== undefined && schemaRun.output === undefined) {
+                yield* threadManagement.value
+                  .waitForThread({
+                    projectId: availability.projectId,
+                    threadId: record.threadId,
+                    runId: schemaRun.id,
+                    timeoutMs: STAGE_REVIEW_LATE_OUTPUT_SLICE_MS,
+                    untilOutput: true,
+                  })
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+                cohortState = yield* inspectSettledThread();
+              }
+            }
             if (!cohortState.ok) {
               if (cohortState.kind === "thread_gone") {
                 yield* failArmed(
@@ -10147,19 +10125,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 ),
               );
             }
-            // Keep waiting while cohort runs or live non-daemon background tasks (subagents,
-            // background_task, awaited work) are still alive —40+ minutes without text is valid.
-            if (cohortState.hasLiveCohortWork) {
+            if (cohortState.hasLiveCohortWork || cohortState.hasPendingUserRequest) {
               yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
               return;
             }
-            if (Option.isNone(decodedReport) && cohortState.decodedReport !== undefined) {
-              decodedReport = Option.some(cohortState.decodedReport);
-              finalRun = cohortState.latestCompletedCohortRun ?? cohortState.reportRun ?? finalRun;
-            }
-
-            // A failed quota-limited run can have a completed recovery. Freeze verifies its lineage.
-            if (Option.isNone(decodedReport) && finalRun.status !== "completed") {
+            const finalRun = cohortState.latestCohortRun ?? waited.run;
+            if (finalRun.status !== "completed") {
               const endedStatus = finalRun.status;
               const stoppedByStatus = endedStatus === "interrupted" || endedStatus === "cancelled";
               const message = stoppedByStatus
@@ -10174,84 +10145,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               return;
             }
 
-            // When settled with no output yet, wait one clean late-output slice and re-check cohort.
-            // A continuation run (e.g. background-task wake) has no outputSchema of its own, yet
-            // t3_submit_output writes onto the cohort's schema-bearing implementation run.
-            const outputSchemaRun =
-              finalRun.outputSchema !== undefined
-                ? finalRun
-                : cohortState.cohortRuns.findLast((run) => run.outputSchema !== undefined);
-            if (Option.isNone(decodedReport) && outputSchemaRun !== undefined) {
-              const lateResult = yield* Effect.result(
-                threadManagement.value
-                  .waitForThread({
-                    projectId: availability.projectId,
-                    threadId: record.threadId,
-                    runId: outputSchemaRun.id,
-                    timeoutMs: STAGE_REVIEW_LATE_OUTPUT_SLICE_MS,
-                    untilOutput: true,
-                  })
-                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-              );
-              if (Result.isSuccess(lateResult) && lateResult.success.run !== null) {
-                const lateReport = decodeStageReport(
-                  lateResult.success.resultRun?.output?.value ??
-                    lateResult.success.run.output?.value,
-                );
-                if (Option.isSome(lateReport)) {
-                  decodedReport = lateReport;
-                  const settledLateRun = lateResult.success.resultRun ?? lateResult.success.run;
-                  finalRun =
-                    cohortState.latestCompletedCohortRun !== undefined &&
-                    cohortState.latestCompletedCohortRun.ordinal >= settledLateRun.ordinal
-                      ? cohortState.latestCompletedCohortRun
-                      : settledLateRun;
-                }
-              }
-              if (Option.isNone(decodedReport)) {
-                cohortState = yield* inspectStageReviewCohortState({
-                  threadId: record.threadId,
-                  implementationRunId,
-                  reviewId,
-                  skipCache: true,
-                });
-                if (!cohortState.ok) {
-                  if (cohortState.kind === "thread_gone") {
-                    yield* failArmed(
-                      "Implementation thread was deleted or archived.",
-                      "cancelled",
-                      "thread_deleted_or_archived",
-                    );
-                    return;
-                  }
-                  yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
-                  return;
-                }
-                if (cohortState.hasLiveCohortWork) {
-                  yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
-                  return;
-                }
-                if (cohortState.decodedReport !== undefined) {
-                  decodedReport = Option.some(cohortState.decodedReport);
-                  finalRun =
-                    cohortState.latestCompletedCohortRun ?? cohortState.reportRun ?? finalRun;
-                }
-              }
-            }
-
-            // Thread is genuinely idle with no live non-daemon background tasks and still missing
-            // output: if authorized, dispatch an idempotent subordinate collect_report nudge
-            // (up to 2 attempts across restarts) without redoing implementation.
-            if (Option.isNone(decodedReport)) {
-              if (cohortState.failedCollectStatus !== undefined) {
-                yield* failArmed(
-                  "Implementation stopped while collecting the stage report. You can still review the changes manually.",
-                  "failed",
-                  "implementation_stopped",
-                  finalRun.id,
-                );
-                return;
-              }
+            const { decodedReport } = cohortState;
+            if (decodedReport === undefined) {
               const liveApForMissing =
                 record.autopilotId === undefined ? null : autopilotOf(yield* store.steps(runId));
               if (
@@ -10409,8 +10304,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                           collectEpoch === 0
                             ? `collect:${reviewId}:${nextAttempt}`
                             : `collect:${reviewId}:${nextAttempt}:r${collectEpoch}`;
-                        const collectAfterRunId = (cohortState.latestCompletedCohortRun ?? finalRun)
-                          .id;
+                        const collectAfterRunId = finalRun.id;
                         const collectAnchorRunId =
                           collectEpochState.dispatchedAfterRunId ?? collectAfterRunId;
                         const latestCtx = yield* readArmedContext;
@@ -10621,7 +10515,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                           }
                           const cohortProgressed =
                             sentCollect.autoStopReason !== "authorization_changed" &&
-                            !recheckedAfterCollectReject.hasIndependentInterference &&
                             (recheckedAfterCollectReject.hasLiveCohortWork ||
                               (recheckedAfterCollectReject.latestCohortRun !== undefined &&
                                 recheckedAfterCollectReject.latestCohortRun.id !==
@@ -10758,10 +10651,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               ...(existingAutoAuth?.expectedWorkspaceRoot === undefined
                 ? {}
                 : { expectedWorkspaceRoot: existingAutoAuth.expectedWorkspaceRoot }),
-              report: decodedReport.value,
+              report: decodedReport,
             }).pipe(provideDiscussionImplServices);
             if (!frozen.ok) {
-              if (frozen.retryable === true) {
+              if (frozen.reasonCode === "newer_run_started" || frozen.retryable === true) {
                 yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
                 return;
               }
@@ -10812,7 +10705,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               dirty: frozen.dirty,
               alreadyStale: freezeAuthStale,
               ...(disabledAutoStopReason === undefined ? {} : { disabledAutoStopReason }),
-              report: sanitizeStageReportForPublicDisplay(decodedReport.value),
+              report: sanitizeStageReportForPublicDisplay(decodedReport),
               attachments: frozen.attachments,
               screenshotImport: frozen.screenshotImport,
               skippedOutsideRootScreenshotCount: frozen.skippedOutsideRootScreenshotCount,
@@ -12050,9 +11943,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             const cohort = yield* inspectStageReviewCohortState({
               threadId: otherAp.activeThreadId,
               implementationRunId: anchorRunId,
-              ...(otherActiveRev.settledRunId === undefined
-                ? {}
-                : { settledRunId: otherActiveRev.settledRunId }),
               reviewId: otherActiveRev.reviewId,
               skipCache: true,
             });
@@ -13068,6 +12958,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         ...(review.focus === undefined ? {} : { focus: review.focus }),
         ...(review.report === undefined ? {} : { reportStatus: review.report.status }),
         requiresVerdict: true,
+        userInstructions: yield* readReviewUserInstructions(steps, turn).pipe(
+          provideDiscussionImplServices,
+        ),
         autopilotMode: true,
         coverage,
         ...(isFinalAudit ? { isFinalAudit: true } : {}),
@@ -13556,11 +13449,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         runId,
       },
       discussionTitle: launchContext.title,
+      handoffReferences:
+        launchContext.autopilot.activeThreadId === undefined &&
+        launchContext.autopilot.implementer.includeHandoffReferences === true
+          ? discussionHandoffReferences(launchContext.discussion)
+          : undefined,
       originalQuestion: launchContext.initialPublicRequirement,
       planSummaryMarkdown: intent.planSummaryMarkdown,
       turn: intent.sourceTurn,
       stageName,
       pauseRule: launchContext.autopilot.pauseRule,
+      pauseAfterStagePass: launchContext.autopilot.pauseAfterStagePass,
       useSwarm: launchContext.autopilot.implementer.useSwarm,
       includeTrailingReference: false,
     });
@@ -13907,6 +13806,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             automatedOrigin: true,
             autopilot: {
               allowAutonomousMilestones: true,
+              pauseAfterStagePass: launchContext.autopilot.pauseAfterStagePass,
               ...(launchContext.autopilot.pauseRule === undefined
                 ? {}
                 : { pauseRule: launchContext.autopilot.pauseRule }),
@@ -14510,6 +14410,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 reviewSummaryMarkdown: params.summaryNote,
                 nextStageHint: resumedReview.report?.remainingStages?.[0],
                 remainingStages: resumedReview.report?.remainingStages,
+                pauseAfterStagePass: autopilot.pauseAfterStagePass,
                 pauseRule: autopilot.pauseRule,
               })
             : formatAutopilotRevisePrompt({
@@ -14690,6 +14591,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 const hasPauseRule = Boolean(latestAp.pauseRule?.trim());
                 const newlySurfacedPause =
                   recovered.decision === "needs_human" ||
+                  (latestAp.pauseAfterStagePass && recovered.decision === "pass") ||
                   (hasPauseRule && recovered.pauseTriggered === true);
                 if (newlySurfacedPause) {
                   const recoveredDecision = decideAutopilot(latestAp, {
@@ -14707,8 +14609,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     stale: resumedReview.stale === true,
                   });
                   if (recoveredDecision._tag === "pause") {
-                    const surfacedStopReason: DiscussionStageReviewAutoStopReason =
-                      recoveredDecision.pauseTriggered ? "pause_rule_triggered" : "needs_human";
+                    const surfacedStopReason = recoveredDecision.pauseTriggered
+                      ? "pause_rule_triggered"
+                      : recovered.decision === "needs_human"
+                        ? "needs_human"
+                        : undefined;
                     yield* clearResumedMarker;
                     const committedRecoveredPause = yield* discussionUpdates.withLock(
                       runId,
@@ -14731,6 +14636,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                           (yield* computeSummaryStepKey(latestSteps, curRev.reviewTurn)) ?? null;
                         if (
                           liveSummaryKey !== evaluatedSummaryKey ||
+                          curAp.pauseAfterStagePass !== latestAp.pauseAfterStagePass ||
                           (curAp.pauseRule ?? null) !== evaluatedPauseRule
                         ) {
                           const { verdict: _staleV, autoStopReason: _staleS, ...baseRev } = curRev;
@@ -14741,10 +14647,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                           });
                           return "recheck" as const;
                         }
+                        const { autoStopReason: _missingVerdict, ...baseReview } = curRev;
                         yield* recordStageReviewLocked(runId, {
-                          ...curRev,
+                          ...baseReview,
                           verdict: recovered,
-                          autoStopReason: surfacedStopReason,
+                          ...(surfacedStopReason ? { autoStopReason: surfacedStopReason } : {}),
                           updatedAt: yield* nowIsoTimestamp,
                         });
                         yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
@@ -14909,35 +14816,27 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             );
             return { state: "done" as const };
           }
-          if (!recoveryCohort.hasIndependentInterference) {
-            // Keep resumedFromReviewId while live cohort work is still running with no report yet:
-            // once it settles, we either re-arm directly (if a report landed) or fall through to
-            // implementation continuation without forcing a second Resume click.
-            if (recoveryCohort.decodedReport === undefined && recoveryCohort.hasLiveCohortWork) {
-              yield* discussionUpdates.withLock(
+          if (recoveryCohort.hasLiveCohortWork || recoveryCohort.hasPendingUserRequest) {
+            yield* discussionUpdates.withLock(
+              runId,
+              syncAutopilotWaitingOnUserLocked(
                 runId,
-                syncAutopilotWaitingOnUserLocked(
-                  runId,
-                  autopilotId,
-                  recoveryCohort.hasPendingUserRequest,
-                ),
-              );
-              return { state: "pending" as const };
-            }
-            if (recoveryCohort.decodedReport === undefined) {
-              yield* discussionUpdates.withLock(
-                runId,
-                syncAutopilotWaitingOnUserLocked(runId, autopilotId, false),
-              );
-              if (recoveryCohort.latestCompletedCohortRun !== undefined) {
-                resumeAfterRunIdOverride = recoveryCohort.latestCompletedCohortRun.id;
-              }
-            }
+                autopilotId,
+                recoveryCohort.hasPendingUserRequest,
+              ),
+            );
+            return { state: "pending" as const };
           }
           if (
-            !recoveryCohort.hasIndependentInterference &&
-            recoveryCohort.decodedReport !== undefined
+            recoveryCohort.decodedReport === undefined ||
+            recoveryCohort.latestCohortRun?.status !== "completed"
           ) {
+            yield* discussionUpdates.withLock(
+              runId,
+              syncAutopilotWaitingOnUserLocked(runId, autopilotId, false),
+            );
+            resumeAfterRunIdOverride = recoveryCohort.latestCohortRun?.id;
+          } else {
             const validatedRecovery = yield* Effect.result(
               validateDiscussionImplementationThread({
                 discussionProject: parentAuth.project,
@@ -16494,6 +16393,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             status: "running",
             phase: "discussing",
             implementer: normalizedImplementer,
+            ...(action.pauseAfterStagePass ? { pauseAfterStagePass: true } : {}),
             ...(pauseRule === undefined ? {} : { pauseRule }),
             ...(preflight.initialBaseRef === undefined
               ? {}
@@ -17341,6 +17241,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             ...baseRecord,
             implementer: updatedImplementer,
             status: "running",
+            ...(action.pauseAfterStagePass === undefined
+              ? {}
+              : { pauseAfterStagePass: action.pauseAfterStagePass }),
             ...(nextPauseRule === undefined ? {} : { pauseRule: nextPauseRule }),
             updatedAt: now,
           };
@@ -17733,7 +17636,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           });
         }
         const nextPauseRule =
-          action.pauseRule == null ? undefined : action.pauseRule.trim() || undefined;
+          action.pauseRule === undefined
+            ? current.pauseRule
+            : action.pauseRule?.trim() || undefined;
         const ruleChanged = (nextPauseRule ?? null) !== (current.pauseRule ?? null);
         const { pauseRule: _prevRule, ...baseRecord } = current;
         const now = yield* nowIsoTimestamp;
@@ -17817,6 +17722,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           runId,
           {
             ...baseRecord,
+            ...(action.pauseAfterStagePass === undefined
+              ? {}
+              : { pauseAfterStagePass: action.pauseAfterStagePass }),
             ...(nextPauseRule === undefined ? {} : { pauseRule: nextPauseRule }),
             updatedAt: now,
           },
@@ -18076,6 +17984,26 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           discussionSummaryConfigStep(nextStepSeq),
           {
             summaryModel: action.summaryModel,
+          },
+        );
+      }
+      if (action._tag === "setMemberModel") {
+        if (row.status === "paused")
+          return yield* new WorkflowInputError({
+            problem: "Resume this discussion before changing member models.",
+          });
+        const { roster, nextStepSeq, latestCompletedTurn } =
+          yield* store.discussionMemberModelConfig(runId, input.participants);
+        if (!roster.participants[action.member])
+          return yield* new WorkflowInputError({ problem: "Choose a member of this discussion." });
+        return yield* store.recordDiscussionMemberModelChange(
+          runId,
+          discussionMemberModelStep(nextStepSeq),
+          {
+            member: action.member,
+            model: action.model,
+            ...(action.options?.length ? { options: action.options } : {}),
+            ...(latestCompletedTurn >= 0 ? { afterTurn: latestCompletedTurn } : {}),
           },
         );
       }
@@ -18386,6 +18314,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               (input.continueThreadId !== undefined &&
                 existingLinks.some((item) => item.threadId === input.continueThreadId));
 
+            let rearmReview: DiscussionStageReviewRecord | undefined;
             if (input.resolveStageReviewId !== undefined) {
               const targetPrior = existingReviews.find(
                 (item) => item.reviewId === input.resolveStageReviewId,
@@ -18418,7 +18347,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   problem: "Stage review was cancelled and can no longer be resolved.",
                 });
               }
-              if (!sameKeyAlreadyContinued && targetPrior.status !== "awaiting_confirmation") {
+              if (
+                targetPrior.status === "failed" &&
+                targetPrior.report === undefined &&
+                input.stageReview !== undefined &&
+                targetPrior.threadId === input.continueThreadId &&
+                continueWasLinked
+              ) {
+                rearmReview = targetPrior;
+              } else if (
+                !sameKeyAlreadyContinued &&
+                targetPrior.status !== "awaiting_confirmation"
+              ) {
                 return yield* new WorkflowInputError({
                   problem: "Only a stage review awaiting confirmation can be resolved.",
                 });
@@ -18770,6 +18710,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               continueWasLinked,
               createdBaseline,
               immutableAuthBaseline,
+              rearmReview,
+              existingReview: existingReviews.find((record) => record.reviewId === stageReviewId),
             };
           }),
         );
@@ -18791,9 +18733,31 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
 
         let finalized = false;
         return yield* Effect.gen(function* () {
+          const { rearmReview, existingReview } = precheck;
+          let reuseImplementationRunId = rearmReview
+            ? existingReview?.implementationRunId
+            : undefined;
+          if (rearmReview?.implementationRunId !== undefined && existingReview === undefined) {
+            const settled = yield* inspectStageReviewCohortState({
+              threadId: rearmReview.threadId,
+              implementationRunId: rearmReview.implementationRunId,
+              reviewId: rearmReview.reviewId,
+              skipCache: true,
+            });
+            if (
+              settled.ok &&
+              !settled.hasLiveCohortWork &&
+              !settled.hasPendingUserRequest &&
+              settled.latestCohortRun?.status === "completed" &&
+              settled.decodedReport !== undefined
+            ) {
+              reuseImplementationRunId = rearmReview.implementationRunId;
+            }
+          }
           const launchedResult = yield* Effect.result(
             launchDiscussionImplementation({
               input,
+              reuseImplementationRunId,
               discussion,
               discussionTitle: publicDiscussionTitle,
               steps: precheck.steps,

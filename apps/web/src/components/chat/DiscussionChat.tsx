@@ -26,6 +26,7 @@ import {
   FolderIcon,
   HashIcon,
   LinkIcon,
+  MessageSquarePlusIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
@@ -78,6 +79,7 @@ import {
   recentDiscussions,
 } from "./discussion.logic";
 import {
+  discussionHandoffDraftOwner,
   useDiscussionAutopilotController,
   useDiscussionImplementController,
 } from "./discussionLoopState";
@@ -349,6 +351,12 @@ export function DiscussionTitle({
           <PlusIcon />
           <T>New discussion</T>
         </MenuItem>
+        {implementController?.handoff ? (
+          <MenuItem onClick={implementController.handoff}>
+            <MessageSquarePlusIcon />
+            <T>Hand off to new discussion</T>
+          </MenuItem>
+        ) : null}
         {onFind ? (
           <MenuItem onClick={onFind}>
             <SearchIcon />
@@ -650,7 +658,7 @@ export default function DiscussionChat(props: DiscussionProps) {
         </div>
       ) : (
         <DiscussionComposer
-          key={runId}
+          key={props.state.handoff ? discussionHandoffDraftOwner(props.state.handoff) : runId}
           {...props}
           data={data}
           available={available}

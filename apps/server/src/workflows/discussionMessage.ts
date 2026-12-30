@@ -15,7 +15,10 @@ import {
   discussionAudienceOf,
 } from "@t3tools/contracts/workflow";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import {
+  replaceComposerContextReferences,
+  stripLeadingConversationContextReferences,
+} from "@t3tools/shared/composerContextReferences";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -273,15 +276,18 @@ export function discussionTitle(
   maxChars = 48,
   safeLabels?: Readonly<Record<string, string>>,
 ): string {
-  const afterAst = replaceComposerContextReferences(question, (entry) => {
-    if (entry.kind === "discussion") {
-      return lookupSafeReferenceLabel(entry.contextId, safeLabels) ?? "discussion";
-    }
-    if (entry.kind === "thread") {
-      return lookupSafeReferenceLabel(entry.contextId, safeLabels) ?? "thread";
-    }
-    return entry.label;
-  });
+  const afterAst = replaceComposerContextReferences(
+    stripLeadingConversationContextReferences(question),
+    (entry) => {
+      if (entry.kind === "discussion") {
+        return lookupSafeReferenceLabel(entry.contextId, safeLabels) ?? "discussion";
+      }
+      if (entry.kind === "thread") {
+        return lookupSafeReferenceLabel(entry.contextId, safeLabels) ?? "thread";
+      }
+      return entry.label;
+    },
+  );
   const plain = afterAst
     .replace(CONVERSATION_CONTEXT_MARKDOWN_LINK_RE, (_match, rawKind: string, rawId?: string) => {
       const kind = rawKind.toLowerCase() === "discussion" ? "discussion" : "thread";

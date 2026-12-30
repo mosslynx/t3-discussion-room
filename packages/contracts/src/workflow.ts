@@ -220,6 +220,7 @@ export const DiscussionAutopilotImplementerConfig = Schema.Struct({
   inheritMemberMemory: Schema.Boolean,
   followUps: DiscussionStageReviewFollowUps,
   useSwarm: Schema.optionalKey(Schema.Boolean),
+  includeHandoffReferences: Schema.optionalKey(Schema.Boolean),
   baseRef: Schema.optionalKey(TrimmedNonEmptyString),
   expectedStartOid: Schema.optionalKey(TrimmedNonEmptyString),
   deliveryCompareBase: Schema.optionalKey(TrimmedNonEmptyString),
@@ -355,6 +356,7 @@ export const DiscussionAutopilotRecord = Schema.Struct({
   status: DiscussionAutopilotStatus,
   phase: DiscussionAutopilotPhase,
   implementer: DiscussionAutopilotImplementerConfig,
+  pauseAfterStagePass: Schema.optionalKey(Schema.Boolean),
   pauseRule: Schema.optionalKey(DiscussionAutopilotPauseRule),
   initialBaseRef: Schema.optionalKey(TrimmedNonEmptyString),
   startBranch: Schema.optionalKey(TrimmedNonEmptyString),
@@ -1144,6 +1146,91 @@ export const discussionSummaryStep = (turn: number) => `summary-${turn}`;
 
 const decodeDiscussionMessageOption = Schema.decodeUnknownOption(DiscussionMessage);
 
+export const DiscussionMemberModelChange = Schema.Struct({
+  member: NonNegativeInt,
+  ...discussionModel.fields,
+  afterTurn: Schema.optionalKey(NonNegativeInt),
+});
+export type DiscussionMemberModelChange = typeof DiscussionMemberModelChange.Type;
+export const discussionMemberModelStep = (seq: number) => `member-model-${seq}`;
+const decodeMemberModelChange = Schema.decodeUnknownOption(DiscussionMemberModelChange);
+
+export function resolveDiscussionMemberModels(
+  participants: ReadonlyArray<DiscussionParticipant>,
+  steps: ReadonlyArray<DiscussionStep>,
+): {
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly models: ReadonlyArray<DiscussionMessage["models"][number]>;
+  readonly latestMessageTurn: number;
+  readonly nextStepSeq: number;
+} {
+  let nextStepSeq = 0;
+  const overrides = new Map<number, { seq: number; change: DiscussionMemberModelChange }>();
+  const messageCandidates: Array<{ turn: number; result: unknown }> = [];
+
+  for (const step of steps) {
+    if (step.name.startsWith("member-model-")) {
+      const match = /^member-model-(\d+)$/.exec(step.name);
+      if (!match) continue;
+      const seq = Number(match[1]);
+      if (!Number.isSafeInteger(seq)) continue;
+      nextStepSeq = Math.max(nextStepSeq, seq + 1);
+      if (step.status !== "completed") continue;
+      const decoded = decodeMemberModelChange(step.result);
+      if (!Option.isSome(decoded)) continue;
+      const existing = overrides.get(decoded.value.member);
+      if (existing === undefined || seq >= existing.seq) {
+        overrides.set(decoded.value.member, { seq, change: decoded.value });
+      }
+      continue;
+    }
+    if (step.status === "completed" && step.name.startsWith("message-")) {
+      const match = /^message-(\d+)$/.exec(step.name);
+      if (!match) continue;
+      const turn = Number(match[1]);
+      if (Number.isSafeInteger(turn)) {
+        messageCandidates.push({ turn, result: step.result });
+      }
+    }
+  }
+
+  let latestMessageTurn = -1;
+  let latestMessageModels: ReadonlyArray<DiscussionMessage["models"][number]> | undefined;
+  messageCandidates.sort((left, right) => right.turn - left.turn);
+  for (const candidate of messageCandidates) {
+    const decoded = decodeDiscussionMessageOption(candidate.result);
+    if (Option.isSome(decoded)) {
+      latestMessageTurn = candidate.turn;
+      latestMessageModels = decoded.value.models;
+      break;
+    }
+  }
+
+  const selections: Array<ModelSelection> = [];
+  const models: Array<DiscussionMessage["models"][number]> = [];
+  for (let index = 0; index < participants.length; index += 1) {
+    const participant = participants[index]!;
+    const fromMessage = latestMessageModels?.[index];
+    const baseTurn = fromMessage !== undefined ? latestMessageTurn : -1;
+    const base = fromMessage ?? participant;
+    const override = overrides.get(index)?.change;
+    const chosen =
+      override !== undefined && (override.afterTurn ?? -1) >= baseTurn ? override : base;
+    const options = chosen.options?.length ? chosen.options : undefined;
+    models.push({
+      model: chosen.model,
+      ...(options !== undefined ? { options } : {}),
+    });
+    selections.push({
+      instanceId: participant.instanceId,
+      model: chosen.model,
+      ...(options !== undefined ? { options } : {}),
+    });
+  }
+
+  return { selections, models, latestMessageTurn, nextStepSeq };
+}
+
 /**
  * Shared server/client superseding check scoped to a single implementation thread:
  * returns true if a newer stage review or a subsequent manual/auto review message for the
@@ -1266,6 +1353,10 @@ export const DiscussionAction = Schema.Struct({
       summaryModel: Schema.optionalKey(DiscussionSummaryModel),
     }),
     Schema.TaggedStruct("setSummaryModel", DiscussionSummaryConfigChange.fields),
+    Schema.TaggedStruct("setMemberModel", {
+      member: NonNegativeInt,
+      ...discussionModel.fields,
+    }),
     Schema.TaggedStruct("archive", {}),
     Schema.TaggedStruct("unarchive", {}),
     Schema.TaggedStruct("reopen", {}),
@@ -1301,6 +1392,7 @@ export const DiscussionAction = Schema.Struct({
     Schema.TaggedStruct("startAutopilot", {
       idempotencyKey: TrimmedNonEmptyString,
       implementer: DiscussionAutopilotImplementerConfig,
+      pauseAfterStagePass: Schema.optionalKey(Schema.Boolean),
       pauseRule: Schema.optionalKey(DiscussionAutopilotPauseRuleInput),
     }),
     Schema.TaggedStruct("pauseAutopilot", {
@@ -1308,6 +1400,7 @@ export const DiscussionAction = Schema.Struct({
     }),
     Schema.TaggedStruct("resumeAutopilot", {
       idempotencyKey: TrimmedNonEmptyString,
+      pauseAfterStagePass: Schema.optionalKey(Schema.Boolean),
       pauseRule: Schema.optionalKey(Schema.NullOr(DiscussionAutopilotPauseRuleInput)),
       expectedAutopilotId: Schema.optionalKey(TrimmedNonEmptyString),
       expectedPausedSeq: Schema.optionalKey(NonNegativeInt),
@@ -1317,6 +1410,7 @@ export const DiscussionAction = Schema.Struct({
       reason: Schema.optionalKey(TrimmedString),
     }),
     Schema.TaggedStruct("updateAutopilotRule", {
+      pauseAfterStagePass: Schema.optionalKey(Schema.Boolean),
       pauseRule: Schema.optionalKey(Schema.NullOr(DiscussionAutopilotPauseRuleInput)),
     }),
   ]),
@@ -1326,6 +1420,12 @@ export type DiscussionAction = typeof DiscussionAction.Type;
 export const DiscussionInput = Schema.Struct({
   project: TrimmedNonEmptyString,
   baseRef: TrimmedNonEmptyString,
+  handoff: Schema.optionalKey(
+    Schema.Struct({
+      sourceRunId: TrimmedNonEmptyString,
+      sourceBranch: Schema.optionalKey(TrimmedNonEmptyString),
+    }),
+  ),
   question,
   mode: Schema.Literals(["host", "automatic", "chat"]),
   runtimeMode: Schema.optionalKey(RuntimeMode),

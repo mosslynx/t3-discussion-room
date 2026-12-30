@@ -248,6 +248,7 @@ export const make = Effect.gen(function* () {
       discussionStageReviewRerun: true,
       discussionAutopilot: true,
       discussionAutopilotContinue: true,
+      discussionMemberModelUpdates: true,
       vcsBranchStatus: true,
       inlineMessageContext: true,
       requiredWorktreeBootstrap: true,

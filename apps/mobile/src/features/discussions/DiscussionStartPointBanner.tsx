@@ -6,6 +6,7 @@ import { Pressable, ScrollView, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
+import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { cn } from "../../lib/cn";
 import {
   formatShortCommitOid,
@@ -15,6 +16,38 @@ import {
 } from "./discussionHelpers";
 
 const MAX_QUICK_BRANCH_PILLS = 6;
+
+export function DiscussionHandoffOptions(props: {
+  readonly included: boolean | null;
+  readonly onChange: (included: boolean) => void;
+  readonly disabled: boolean;
+  readonly branchWarning: "unavailable" | "changed" | null;
+}) {
+  const gt = useGT();
+  const label = gt`Include handoff references`;
+  return (
+    <>
+      {props.included !== null ? (
+        <View className="flex-row items-center justify-between gap-2">
+          <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground">{label}</Text>
+          <ThemedSwitch
+            accessibilityLabel={label}
+            disabled={props.disabled}
+            value={props.included}
+            onValueChange={props.onChange}
+          />
+        </View>
+      ) : null}
+      {props.branchWarning ? (
+        <Text className="text-2xs text-warning-foreground">
+          {props.branchWarning === "unavailable"
+            ? gt`Handoff branch unavailable. Using the default start point.`
+            : gt`The branch has changed since handoff.`}
+        </Text>
+      ) : null}
+    </>
+  );
+}
 
 export function DiscussionStartBranchPicker(props: {
   readonly branches: ReadonlyArray<DiscussionStartBranchOption>;

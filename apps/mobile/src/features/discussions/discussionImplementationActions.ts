@@ -455,6 +455,9 @@ export async function rearmDiscussionStageReview(input: {
         useSwarm: false,
         continueThreadId: input.thread.id,
         stageReview: input.plan.request,
+        ...(input.plan.resolveStageReviewId === undefined
+          ? {}
+          : { resolveStageReviewId: input.plan.resolveStageReviewId }),
       },
     },
     { label: "discussion rearm stage review", reportFailure: false },
@@ -556,6 +559,7 @@ export async function startDiscussionAutopilot(input: {
   readonly runId: string;
   readonly idempotencyKey: string;
   readonly implementer: DiscussionAutopilotImplementerConfig;
+  readonly pauseAfterStagePass: boolean;
   readonly pauseRule?: string | undefined;
   readonly resolve: M;
 }): Promise<
@@ -582,6 +586,7 @@ export async function startDiscussionAutopilot(input: {
           _tag: "startAutopilot",
           idempotencyKey: input.idempotencyKey,
           implementer: input.implementer,
+          pauseAfterStagePass: input.pauseAfterStagePass,
           ...(trimmedRule ? { pauseRule: trimmedRule } : {}),
         },
       },
@@ -694,6 +699,7 @@ export async function resumeDiscussionAutopilot(input: {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
   readonly idempotencyKey?: string | undefined;
+  readonly pauseAfterStagePass?: boolean | undefined;
   readonly pauseRule?: string | null | undefined;
   readonly expectedAutopilotId?: string | undefined;
   readonly expectedPausedSeq?: number | undefined;
@@ -727,6 +733,9 @@ export async function resumeDiscussionAutopilot(input: {
         action: {
           _tag: "resumeAutopilot",
           idempotencyKey: input.idempotencyKey ?? uuidv4(),
+          ...(input.pauseAfterStagePass !== undefined
+            ? { pauseAfterStagePass: input.pauseAfterStagePass }
+            : {}),
           ...(normalizedRule !== undefined ? { pauseRule: normalizedRule } : {}),
           ...(input.expectedAutopilotId !== undefined
             ? { expectedAutopilotId: input.expectedAutopilotId }
@@ -814,6 +823,7 @@ export async function stopDiscussionAutopilot(input: {
 export async function updateDiscussionAutopilotRule(input: {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
+  readonly pauseAfterStagePass: boolean;
   readonly pauseRule: string | null;
   readonly resolve: M;
 }): Promise<
@@ -838,6 +848,7 @@ export async function updateDiscussionAutopilotRule(input: {
         turn: 0,
         action: {
           _tag: "updateAutopilotRule",
+          pauseAfterStagePass: input.pauseAfterStagePass,
           pauseRule: trimmedRule ? trimmedRule : null,
         },
       },

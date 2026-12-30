@@ -1,3 +1,7 @@
+import type {
+  DiscussionHandoffSeed,
+  resolveDiscussionHandoffBase,
+} from "@t3tools/client-runtime/discussion";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { useGT } from "gt-react";
@@ -11,12 +15,19 @@ import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import DiscussionChat from "./DiscussionChat";
 import type { DiscussionWorkspaceHostProps } from "./DiscussionRoomSidebar";
 
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    discussionHandoff?: DiscussionHandoffSeed;
+  }
+}
+
 export interface DiscussionState {
   readonly threadKey: string;
   readonly open: boolean;
   readonly runId: string | null;
   readonly draft: ReturnType<ChatComposerHandle["getSendContext"]> | null;
   readonly inheritThreadBaseRef?: boolean | undefined;
+  readonly handoff?: DiscussionHandoffSeed | undefined;
 }
 
 export interface DiscussionHandle {
@@ -38,9 +49,13 @@ export interface DiscussionProps {
   readonly environmentId: EnvironmentId;
   readonly project: ProjectId;
   readonly baseRef: string | null;
+  readonly handoffBase?:
+    | (ReturnType<typeof resolveDiscussionHandoffBase> & { readonly pending: boolean })
+    | undefined;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly state: DiscussionState;
   readonly onRunChange: (runId: string | null) => void;
+  readonly onHandoff: (seed: DiscussionHandoffSeed) => void;
   readonly workspaceHost: DiscussionWorkspaceHostProps | null;
   readonly findOpen: boolean;
   readonly onFindOpenChange: (open: boolean) => void;

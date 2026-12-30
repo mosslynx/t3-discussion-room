@@ -28,6 +28,7 @@ import {
   type DiscussionStageReviewRequest,
   type WorkflowStep,
 } from "@t3tools/contracts/workflow";
+import { discussionHandoffReferences } from "@t3tools/shared/composerContextReferences";
 import { createModelSelection } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useRouter } from "@tanstack/react-router";
@@ -79,7 +80,10 @@ import {
   dispatchStartDiscussionImplementation,
 } from "./discussionLoopState";
 import { DiscussionStartBranchSelector } from "./DiscussionStartBranchSelector";
-import { DiscussionStartPointPreview } from "./DiscussionStartPointPreview";
+import {
+  DiscussionStartPointPreview,
+  useDiscussionStartPoint,
+} from "./DiscussionStartPointPreview";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import {
@@ -274,7 +278,8 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   });
   const [otherModelPickerOpen, setOtherModelPickerOpen] = useState(false);
   const [workspace, setWorkspace] = useState<"worktree" | "root">("worktree");
-  const [selectedBaseRef, setSelectedBaseRef] = useState<string | null>(null);
+  const handoffReferences = discussionHandoffReferences(props.discussionInput);
+  const [includeHandoffReferences, setIncludeHandoffReferences] = useState(true);
   const [useSwarm, setUseSwarm] = useState(false);
   const [inheritMemberMemoryOverride, setInheritMemberMemoryOverride] = useState<boolean | null>(
     null,
@@ -351,42 +356,17 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     mode === "new"
       ? workspace === "root"
       : selectedContinueCandidate?.thread?.worktreePath === null;
-  const trimmedSelectedBaseRef = selectedBaseRef?.trim() || null;
-  const startPointQuery = useEnvironmentQuery(
-    mode === "new" && workspace === "worktree"
-      ? serverEnvironment.discussionImplementationStartPoint({
-          environmentId: props.environmentId,
-          input: {
-            project: props.projectId,
-            runId: props.runId,
-            ...(trimmedSelectedBaseRef ? { baseRef: trimmedSelectedBaseRef } : {}),
-          },
-        })
-      : null,
-  );
+  const startPoint = useDiscussionStartPoint({
+    environmentId: props.environmentId,
+    projectId: props.projectId,
+    runId: props.runId,
+    discussion: props.discussionInput,
+    enabled: mode === "new" && workspace === "worktree",
+  });
   const isReplayingFrozenSubmit =
     (frozenSubmitAttempt !== null && canStartDiscussionImplementation) ||
     (supportsDiscussionMemberFork && pendingLinkRetry !== null && !pendingLinkRetry.dirty);
-  const needsStartPointVerification =
-    mode === "new" && workspace === "worktree" && !isReplayingFrozenSubmit;
-  const startPointMatchesSelection =
-    startPointQuery.error === null &&
-    startPointQuery.data !== null &&
-    startPointQuery.data.source !== "unavailable" &&
-    startPointQuery.data.commitOid !== null &&
-    (trimmedSelectedBaseRef !== null
-      ? startPointQuery.data.source === "selected_ref"
-      : startPointQuery.data.source === "workspace_head" ||
-        startPointQuery.data.source === "discussion_base");
-  const startPointPending =
-    needsStartPointVerification &&
-    startPointQuery.error === null &&
-    (startPointQuery.isPending || startPointQuery.data === null);
-  const startPointUnavailable =
-    needsStartPointVerification &&
-    !startPointPending &&
-    (startPointQuery.error !== null || !startPointMatchesSelection);
-  const startPointBlocksSubmit = startPointPending || startPointUnavailable;
+  const startPointBlocksSubmit = !isReplayingFrozenSubmit && startPoint.blocksSubmit;
   const needsHistoricalMemberMemory =
     supportsDiscussionMemberFork &&
     props.discussionHistory !== undefined &&
@@ -837,7 +817,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
 
     if (startPointBlocksSubmit) {
       setError(
-        startPointPending
+        startPoint.pending
           ? gt`Checking the Git start point. Wait a moment and try again.`
           : gt`Could not verify the Git start point. Refresh the preview or switch to Current workspace.`,
       );
@@ -852,6 +832,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
       discussionTitle: props.discussionTitle,
       driverKind: activeProvider.driverKind,
       useSwarm: effectiveUseSwarm,
+      handoffReferences: includeHandoffReferences ? handoffReferences : undefined,
     });
     const providerState = getComposerProviderState({
       provider: activeProvider.driverKind,
@@ -883,20 +864,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     setError(null);
     let outcome;
     let submittedRequest: FrozenDiscussionImplementationRequest | null = null;
-    const resolvedExpectedStartOid =
-      workspace === "worktree" && startPointMatchesSelection
-        ? (startPointQuery.data.commitOid ?? undefined)
-        : undefined;
-    const effectiveBaseRef =
-      workspace !== "worktree"
-        ? props.baseRef
-        : trimmedSelectedBaseRef !== null
-          ? trimmedSelectedBaseRef
-          : null;
+    const resolvedExpectedStartOid = startPoint.expectedStartOid;
+    const effectiveBaseRef = workspace === "worktree" ? startPoint.branch : props.baseRef;
     const legacyBaseRef =
-      workspace !== "worktree"
-        ? props.baseRef
-        : (resolvedExpectedStartOid ?? startPointQuery.data?.commitOid ?? null);
+      workspace === "worktree" ? (resolvedExpectedStartOid ?? null) : props.baseRef;
     if (supportsDiscussionMemberFork) {
       const idempotencyKey = randomUUID();
       submittedRequest = {
@@ -1323,25 +1294,33 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                   ) : null}
                 </div>
 
+                {handoffReferences.length > 0 ? (
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                    <Checkbox
+                      checked={includeHandoffReferences}
+                      disabled={submitting}
+                      onCheckedChange={(checked) => {
+                        setIncludeHandoffReferences(checked === true);
+                        markPendingLinkRetryDirty();
+                      }}
+                    />
+                    <T>Include handoff references</T>
+                  </label>
+                ) : null}
                 {workspace === "worktree" ? (
                   <div className="grid gap-2">
                     <DiscussionStartBranchSelector
                       environmentId={props.environmentId}
                       gitCwd={props.gitCwd}
-                      value={selectedBaseRef}
+                      value={startPoint.branch}
                       disabled={submitting}
                       onValueChange={(next) => {
-                        setSelectedBaseRef(next);
+                        startPoint.selectBranch(next);
                         markPendingLinkRetryDirty();
                         if (error) setError(null);
                       }}
                     />
-                    <DiscussionStartPointPreview
-                      environmentId={props.environmentId}
-                      projectId={props.projectId}
-                      runId={props.runId}
-                      baseRef={selectedBaseRef}
-                    />
+                    <DiscussionStartPointPreview startPoint={startPoint} />
                   </div>
                 ) : null}
 

@@ -2,12 +2,14 @@ import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttac
 import type {
   DiscussionContextRecord,
   OrchestrationMessageContext,
+  ThreadContextRecord,
 } from "@t3tools/contracts/composerContext";
 
 import {
-  collectComposerContextReferences,
   discussionContextRecord,
+  discussionImplementationReferences,
   formatComposerContextReference,
+  missingDiscussionReferenceTokens,
 } from "./composerContextReferences.ts";
 import type { DiscussionLinkRef } from "./discussionLinks.ts";
 
@@ -35,6 +37,9 @@ function truncateCharsPreservingSurrogates(text: string, maxChars: number): stri
   }
   return `${text.slice(0, end).trimEnd()}${TRUNCATION_SUFFIX}`;
 }
+
+const STAGE_CONFIRMATION_INSTRUCTION =
+  "Complete and verify only the current milestone. Submit its stage report via `t3_submit_output` immediately, then wait for the user's confirmation before starting another stage.";
 
 const PAUSE_RULE_OPEN_TAG = "<trusted_user_pause_rule>";
 
@@ -102,11 +107,15 @@ export function fitDiscussionPromptWithTail(input: {
 
 export interface BuildDiscussionAutopilotKickoffPromptInput {
   readonly discussionRef: DiscussionLinkRef;
+  readonly handoffReferences?:
+    | ReadonlyArray<DiscussionContextRecord | ThreadContextRecord>
+    | undefined;
   readonly discussionTitle: string;
   readonly originalQuestion: string;
   readonly planSummaryMarkdown?: string | null | undefined;
   readonly turn?: number | undefined;
   readonly stageName?: string | undefined;
+  readonly pauseAfterStagePass?: boolean | undefined;
   readonly pauseRule?: string | null | undefined;
   readonly includePauseRule?: boolean | undefined;
   readonly includeTrailingReference?: boolean | undefined;
@@ -118,7 +127,7 @@ export interface BuildDiscussionAutopilotKickoffPromptInput {
 export interface BuiltDiscussionAutopilotPrompt {
   readonly text: string;
   readonly context: OrchestrationMessageContext;
-  readonly records: ReadonlyArray<DiscussionContextRecord>;
+  readonly records: ReturnType<typeof discussionImplementationReferences>;
   readonly trailingReference: string;
   readonly usedSwarm: boolean;
 }
@@ -127,7 +136,7 @@ export function buildDiscussionAutopilotKickoffPrompt(
   input: BuildDiscussionAutopilotKickoffPromptInput,
 ): BuiltDiscussionAutopilotPrompt {
   const record = discussionContextRecord(input.discussionRef, input.discussionTitle);
-  const refToken = formatComposerContextReference(record);
+  const records = discussionImplementationReferences(record, input.handoffReferences);
   const includeTrailingReference = input.includeTrailingReference !== false;
   const originalQuestion = input.originalQuestion.trim();
   const rawSummary = input.planSummaryMarkdown?.trim() ?? "";
@@ -138,10 +147,10 @@ export function buildDiscussionAutopilotKickoffPrompt(
   const maxChars = resolvePromptBodyBudget(input.maxChars, input.reservedTailChars);
 
   const headerLines = [
-    stageLabel
-      ? `Discussion Autopilot kickoff (${stageLabel}): implement the agreed plan end-to-end.`
-      : "Discussion Autopilot kickoff: implement the agreed plan end-to-end.",
-    "You own milestone pacing, implementation choices, and verification. Do not stop for minor sub-steps or routine technical decisions; complete a substantial milestone or the full goal, verify your work thoroughly, and submit a structured stage report via `t3_submit_output`.",
+    `Discussion Autopilot kickoff${stageLabel ? ` (${stageLabel})` : ""}: ${input.pauseAfterStagePass ? "implement the first milestone." : "implement the agreed plan end-to-end."}`,
+    input.pauseAfterStagePass
+      ? STAGE_CONFIRMATION_INSTRUCTION
+      : "You own milestone pacing, implementation choices, and verification. Do not stop for minor sub-steps or routine technical decisions; complete a substantial milestone or the full goal, verify your work thoroughly, and submit a structured stage report via `t3_submit_output`.",
     "Set `goalCompleted: true` in your stage report once the entire original requirement is finished and ready for final independent audit, or leave it unset/false (optionally listing `remainingStages`) if further stages remain.",
     `Reference discussion: call \`t3_discussion_read\` with runId ${JSON.stringify(input.discussionRef.runId)}${input.turn !== undefined ? ` (latest plan turn ${input.turn})` : ""} if you need full prior discussion context.`,
   ];
@@ -158,14 +167,8 @@ export function buildDiscussionAutopilotKickoffPrompt(
       sections.push(pauseRuleBlock);
     }
     if (includeTrailingReference) {
-      const combined = sections.join("\n\n");
-      const alreadyHasDiscussionRef = collectComposerContextReferences(combined).some(
-        (occurrence) =>
-          occurrence.kind === "discussion" && occurrence.contextId === record.contextId,
-      );
-      if (!alreadyHasDiscussionRef) {
-        sections.push(refToken);
-      }
+      const tokens = missingDiscussionReferenceTokens(sections.join("\n\n"), records);
+      if (tokens) sections.push(tokens);
     }
     const body = sections.join("\n\n");
     if (!usedSwarm) return body;
@@ -195,9 +198,9 @@ export function buildDiscussionAutopilotKickoffPrompt(
 
   return {
     text,
-    context: { version: 1, records: [record] },
-    records: [record],
-    trailingReference: refToken,
+    context: { version: 1, records },
+    records,
+    trailingReference: records.map(formatComposerContextReference).join("\n\n"),
     usedSwarm,
   };
 }
@@ -211,6 +214,7 @@ export interface BuildDiscussionAutopilotAdvancePromptInput {
   readonly reviewSummaryMarkdown?: string | null | undefined;
   readonly nextStageHint?: string | null | undefined;
   readonly remainingStages?: ReadonlyArray<string> | undefined;
+  readonly pauseAfterStagePass?: boolean | undefined;
   readonly pauseRule?: string | null | undefined;
   readonly includePauseRule?: boolean | undefined;
   readonly maxChars?: number | undefined;
@@ -231,13 +235,16 @@ export function buildDiscussionAutopilotAdvancePrompt(
   const headerLines = [
     `Discussion Autopilot advancing to Stage ${input.stageNumber}: previous stage ${JSON.stringify(input.completedStage)} passed review.`,
     `Continue in this workspace toward completing the full goal. Call \`t3_discussion_read\` with runId ${JSON.stringify(input.runId)} and turn ${input.reviewTurn} if you need full details from the last review round.`,
+    ...(input.pauseAfterStagePass ? [STAGE_CONFIRMATION_INSTRUCTION] : []),
     ...(nextStageHint ? [`Suggested next milestone: ${nextStageHint}`] : []),
     ...(remaining.length > 0
       ? [
           `Remaining milestones noted previously:\n${remaining.map((item) => `- ${item}`).join("\n")}`,
         ]
       : []),
-    "You own milestone pacing and technical execution. Implement and verify the next milestone (or finish the entire remaining goal), then submit your updated structured stage report via `t3_submit_output`. Set `goalCompleted: true` once the complete original requirement is done and ready for final independent audit.",
+    input.pauseAfterStagePass
+      ? "Set `goalCompleted: true` when the full goal is ready for final independent audit."
+      : "You own milestone pacing and technical execution. Implement and verify the next milestone (or finish the entire remaining goal), then submit your updated structured stage report via `t3_submit_output`. Set `goalCompleted: true` once the complete original requirement is done and ready for final independent audit.",
   ];
 
   const assemble = (questionText: string, summaryText: string): string => {

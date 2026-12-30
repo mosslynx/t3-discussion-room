@@ -28,6 +28,7 @@ import {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { DISCUSSION_WORKFLOW, type DiscussionInput } from "@t3tools/contracts/workflow";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   decodeComposerContextFragment,
@@ -44,6 +45,7 @@ import { cdp, page, userEvent } from "vite-plus/test/browser";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
+import { discussionMainRoomDraftTarget } from "~/components/chat/discussionLoopState";
 import { deriveTimelineWorking } from "~/components/ChatView.logic";
 import { environmentCatalog } from "~/connection/catalog";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -1482,9 +1484,9 @@ it("new discussion from a worktree thread Discuss button uses its worktree headS
   });
   using _workflows = answerRpc(WS_METHODS.workflowsSubscribe, () =>
     Stream.make({
-      _tag: "snapshot" as const,
-      workflows: [{ name: "discussion", version: 1, label: "Discussion" }],
+      workflows: [{ name: DISCUSSION_WORKFLOW, version: 1, triggers: [] }],
       runs: [],
+      questions: [],
     }),
   );
   await using app = await openApp(`/${ENVIRONMENT_ID}/${worktreeThread.id}`);
@@ -1564,6 +1566,150 @@ it("new discussion from a worktree thread Discuss button uses its worktree headS
   // Popup stays open so the user can immediately select models again.
   await expect.element(page.getByPlaceholder("Search models...")).toBeVisible();
   await expect.element(page.getByRole("option", { selected: true })).not.toBeInTheDocument();
+});
+
+it("hands a discussion to an independent draft with its implementation worktree and both native references", async () => {
+  await page.viewport(1400, 900);
+  const host = threadWithHistory("handoff-host", 1);
+  const implementation = {
+    ...threadWithHistory("handoff-impl", 1),
+    branch: "t3/impl",
+    worktreePath: "/workspace/impl",
+  };
+  const worktreeSha = "a".repeat(40);
+  const rootSha = "b".repeat(40);
+  using _environment = installFakeEnvironment([host, implementation], {
+    settings: { workflowsEnabled: true },
+    workspaceRoot: "/workspace/project",
+  });
+  const worktreeReady = Promise.withResolvers<void>();
+  using _status = answerRpc(WS_METHODS.subscribeVcsStatus, ({ cwd }: { cwd: string }) => {
+    const inWorktree = cwd === implementation.worktreePath;
+    const status = Stream.make({
+      _tag: "snapshot",
+      local: {
+        isRepo: true,
+        hasPrimaryRemote: false,
+        isDefaultRef: !inWorktree,
+        refName: inWorktree ? implementation.branch : "main",
+        headSha: inWorktree ? worktreeSha : rootSha,
+        hasWorkingTreeChanges: inWorktree,
+        workingTree: { files: [], insertions: 0, deletions: 0 },
+      },
+      remote: null,
+    });
+    return inWorktree
+      ? Stream.unwrap(Effect.promise(() => worktreeReady.promise).pipe(Effect.as(status)))
+      : status;
+  });
+  const now = "2026-06-01T10:00:00.000Z";
+  const run = {
+    runId: "handoff-room",
+    workflow: DISCUSSION_WORKFLOW,
+    version: 1,
+    title: "Source meeting",
+    status: "waiting",
+    detail: "message-1",
+    result: null,
+    pauses: 0,
+    retired: false,
+    resumesAt: null,
+    parentRunId: null,
+    parentStep: null,
+    tags: [`project/${PROJECT_ID}`],
+    startedAt: now,
+    updatedAt: now,
+    endedAt: null,
+  };
+  using _workflows = answerRpc(WS_METHODS.workflowsSubscribe, () =>
+    Stream.make({
+      workflows: [{ name: DISCUSSION_WORKFLOW, version: 1, triggers: [] }],
+      runs: [run],
+      questions: [],
+    }),
+  );
+  using _detail = answerRpc(WS_METHODS.workflowsGet, () =>
+    Effect.succeed({
+      run,
+      references: [],
+      questions: [],
+      discussion: {
+        project: PROJECT_ID,
+        baseRef: rootSha,
+        mode: "chat",
+        question: "Old question",
+        participants: [
+          { instanceId: "codex", model: "gpt-5.4", name: "One" },
+          { instanceId: "codex", model: "gpt-5.5", name: "Two" },
+        ],
+        chat: {
+          visibility: "public",
+          recipients: [0, 1],
+          quotes: [],
+          automatic: true,
+          followUps: 4,
+        },
+      },
+      steps: [
+        {
+          name: "impl-0",
+          kind: "ask",
+          status: "completed",
+          attempts: 1,
+          threadId: null,
+          environmentId: null,
+          result: { turn: 0, threadId: implementation.id, workspace: "worktree", linkedAt: now },
+          said: null,
+          detail: null,
+          startedAt: now,
+          endedAt: now,
+        },
+      ],
+    }),
+  );
+  using launch = holdRpc<{ discussion: DiscussionInput }>(
+    WS_METHODS.workflowsStartDiscussion,
+    Effect.fail(new LaunchRefused()),
+  );
+  const ordinaryDraft = discussionMainRoomDraftTarget(
+    ENVIRONMENT_ID,
+    scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, host.id)),
+  );
+  useComposerDraftStore.getState().setPrompt(ordinaryDraft, "Unsent question");
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${host.id}?discussion=${run.runId}`);
+  await userEvent.click(page.getByRole("button", { name: "Recent discussions" }));
+  await userEvent.click(page.getByRole("menuitem", { name: "Hand off to new discussion" }));
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(page.getByText("Code baseline")).toBeVisible();
+  await expect.element(editor).toHaveFocus();
+  expect(editor.element().textContent).toContain(run.title);
+  expect(editor.element().textContent).toContain(implementation.title);
+  worktreeReady.resolve();
+  await expect.element(page.getByText(worktreeSha.slice(0, 7)).first()).toBeVisible();
+  await userEvent.keyboard("{Enter}");
+  expect(launch.calls).toHaveLength(0);
+  await insertText("Next step");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(launch.calls).toHaveLength(1));
+  expect(launch.calls[0]?.discussion).toMatchObject({
+    baseRef: worktreeSha,
+    handoff: { sourceRunId: run.runId, sourceBranch: implementation.branch },
+    question: expect.stringMatching(/^Next step/),
+    chat: {
+      automatic: true,
+      followUps: 4,
+      materials: {
+        context: {
+          records: expect.arrayContaining([
+            expect.objectContaining({ kind: "discussion", runId: run.runId }),
+            expect.objectContaining({ kind: "thread", threadId: implementation.id }),
+          ]),
+        },
+      },
+    },
+  });
+  expect(readComposerDraftPrompt(ordinaryDraft)).toBe("Unsent question");
+  launch.release();
 });
 
 it("a confirmed sidebar rename shows the new title while the server is saving it", async () => {

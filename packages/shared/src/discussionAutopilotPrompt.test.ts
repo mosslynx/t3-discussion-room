@@ -1,6 +1,11 @@
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
+import {
+  collectComposerContextReferences,
+  discussionContextRecord,
+  threadContextRecord,
+} from "./composerContextReferences.ts";
 import {
   buildDiscussionAutopilotAdvancePrompt,
   buildDiscussionAutopilotCollectReportPrompt,
@@ -51,7 +56,7 @@ describe("discussionAutopilotPrompt", () => {
     expect(built.text).toContain("t3_discussion_read");
     expect(built.text).toContain("](t3-context://v1/discussion/");
     expect(built.context.records).toHaveLength(1);
-    expect(built.records[0]?.runId).toBe("run-ap-1");
+    expect(built.records[0]).toMatchObject({ kind: "discussion", runId: "run-ap-1" });
   });
 
   it("preserves original requirements and pauseRule when trimming massive inputs to wire limits", () => {
@@ -61,12 +66,14 @@ describe("discussionAutopilotPrompt", () => {
       originalQuestion: "KEEP_ORIGINAL_REQUIREMENT",
       planSummaryMarkdown: "Z".repeat(5_000),
       pauseRule: "KEEP_PAUSE_RULE",
+      pauseAfterStagePass: true,
       maxChars: 1_500,
     });
 
     expect(built.text.length).toBeLessThanOrEqual(1_500);
     expect(built.text).toContain("KEEP_ORIGINAL_REQUIREMENT");
     expect(built.text).toContain("KEEP_PAUSE_RULE");
+    expect(built.text).toContain("wait for the user's confirmation");
     expect(built.text).toContain("...[truncated]");
   });
 
@@ -79,12 +86,14 @@ describe("discussionAutopilotPrompt", () => {
       completedStage: "Stage 1",
       originalQuestion: "Original full user goal",
       reviewSummaryMarkdown: longReviewSummary,
+      pauseAfterStagePass: true,
       nextStageHint: "Implement mobile status strip",
       remainingStages: ["Implement mobile status strip", "Run i18n check"],
       pauseRule: "Pause before pushing",
     });
 
     expect(advance).toContain("Stage 2");
+    expect(advance).toContain("wait for the user's confirmation");
     expect(advance).toContain("Original full user goal");
     expect(advance).toContain(longReviewSummary);
     expect(advance).toContain("Implement mobile status strip");
@@ -114,9 +123,18 @@ describe("discussionAutopilotPrompt", () => {
 
   it("reserves exact tail budget for stage-report notes and avoids duplicate pause rules", () => {
     const stageTail = `Stage instructions\n${formatAutopilotPauseRuleBlock("Pause before schema drop")!}`;
+    const previous = discussionContextRecord(
+      { environmentId: ENV_LOCAL, runId: "previous" },
+      "Previous",
+    );
+    const thread = threadContextRecord(
+      { environmentId: ENV_LOCAL, threadId: ThreadId.make("previous-impl") },
+      "Previous implementation",
+    );
     const kickoff = buildDiscussionAutopilotKickoffPrompt({
       discussionRef: { environmentId: ENV_LOCAL, runId: "run-ap-tail" },
       discussionTitle: "Tail budget",
+      handoffReferences: [previous, thread, previous],
       originalQuestion: "KEEP_ORIGINAL_GOAL",
       planSummaryMarkdown: "P".repeat(4_000),
       pauseRule: "Pause before schema drop",
@@ -139,6 +157,14 @@ describe("discussionAutopilotPrompt", () => {
     expect(finalKickoff).toContain("KEEP_ORIGINAL_GOAL");
     expect(finalKickoff.endsWith(protectedTail)).toBe(true);
     expect(finalKickoff.match(/<trusted_user_pause_rule>/g)).toHaveLength(1);
+    expect(kickoff.context.records).toEqual([
+      expect.objectContaining({ runId: "run-ap-tail" }),
+      previous,
+      thread,
+    ]);
+    expect(collectComposerContextReferences(finalKickoff).map((ref) => ref.contextId)).toEqual(
+      kickoff.context.records.map((ref) => ref.contextId),
+    );
 
     const advance = buildDiscussionAutopilotAdvancePrompt({
       runId: "run-ap-tail",

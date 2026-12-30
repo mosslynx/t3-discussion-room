@@ -2850,6 +2850,7 @@ export function buildDiscussionImplementationTitleSeed(
 
 export interface DispatchDiscussionImplementationNewInput {
   readonly mode: "new";
+  readonly handoffReferences?: ReadonlyArray<DiscussionConversationReference>;
   readonly environmentId: EnvironmentId;
   readonly runId: string;
   readonly turn: number;
@@ -3012,6 +3013,7 @@ export async function executeDiscussionImplementationDispatch(
 
   const built = buildDiscussionImplementationPrompt({
     mode: input.mode,
+    handoffReferences: input.mode === "new" ? input.handoffReferences : undefined,
     brief: input.brief,
     summaryMarkdown: input.mode === "new" ? input.summaryMarkdown : undefined,
     discussionRef: { environmentId: input.environmentId, runId: input.runId },

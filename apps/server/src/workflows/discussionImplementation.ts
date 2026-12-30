@@ -21,7 +21,9 @@ import { GitCommandError } from "@t3tools/contracts/git";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isCompactionCommandMessage,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2HistoricalMessage,
+  type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
@@ -33,7 +35,9 @@ import {
   DiscussionMessage,
   DiscussionReviewSnapshot,
   DiscussionRoundSummary,
+  DiscussionStageReviewRecord,
   discussionMessageStep,
+  discussionReviewStep,
   discussionScope,
   resolveDiscussionImplementations,
   resolveDiscussionRoster,
@@ -112,6 +116,7 @@ const TRUNCATION_SUFFIX_BYTES = Buffer.byteLength(TRUNCATION_SUFFIX, "utf8");
 
 export const DISCUSSION_REVIEW_MAX_PROMPT_BYTES = 14 * 1024;
 const MAX_ASSISTANT_SUMMARY_BYTES = 4 * 1024;
+const MAX_USER_INSTRUCTION_BYTES = 2 * 1024;
 const MAX_STAGE_REPORT_BYTES = 10 * 1024;
 const MAX_DIFF_STAT_BYTES = 2 * 1024;
 const MAX_DIFF_PATCH_BYTES = 7 * 1024;
@@ -153,6 +158,7 @@ export const PreparedDiscussionReviewPayload = Schema.Struct({
   snapshot: DiscussionReviewSnapshot,
   historyMarker: Schema.String,
   promptBody: Schema.String,
+  userInstructions: Schema.optional(Schema.String),
 });
 export type PreparedDiscussionReviewPayload = typeof PreparedDiscussionReviewPayload.Type;
 
@@ -178,6 +184,7 @@ export interface PrepareDiscussionReviewInput {
   readonly discussionProject: string;
   readonly baseRef: string;
   readonly previousReviewOid: string | null;
+  readonly frozenAt?: string | undefined;
   readonly reviewTarget: DiscussionReviewTarget;
   readonly recipients: ReadonlyArray<DiscussionReviewRecipient>;
   readonly linkedWorkspace?: "worktree" | "root" | undefined;
@@ -257,6 +264,133 @@ function sanitizeUntrustedReviewText(value: string): string {
   return value.replace(/<\/implementation_review\s*>/gi, "<\\/implementation_review>");
 }
 
+export function implementationUserMessages(
+  messages: ReadonlyArray<OrchestrationV2ConversationMessage>,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+) {
+  const delivered = new Set(runs.filter((run) => run.startedAt !== null).map((run) => run.id));
+  return messages.filter(
+    (message) =>
+      message.role === "user" &&
+      message.createdBy === "user" &&
+      (message.creationSource === "web" || message.creationSource === "mobile") &&
+      message.scheduledTaskId === undefined &&
+      message.notification === undefined &&
+      message.runId !== null &&
+      delivered.has(message.runId) &&
+      !message.id.startsWith("message:discussion-impl:") &&
+      !isCompactionCommandMessage(message),
+  );
+}
+
+const decodeStageReview = Schema.decodeUnknownOption(DiscussionStageReviewRecord);
+const decodeReviewSnapshot = Schema.decodeUnknownOption(DiscussionReviewSnapshot);
+const decodeDiscussionMessage = Schema.decodeUnknownOption(DiscussionMessage);
+
+export function recordedReviewSnapshot(step: StepRow | undefined) {
+  return step?.status === "completed" && step.result_json
+    ? Option.getOrUndefined(decodeReviewSnapshot(jsonValue(step.result_json)))
+    : undefined;
+}
+
+// A re-review and a final audit reuse the original run's frozen snapshot, even for clean
+// commits without a snapshotRef. Later messages belong to the next implementation.
+export function frozenReviewTime(steps: ReadonlyArray<StepRow>, reviewId: string) {
+  const prepared = steps.flatMap((step) => {
+    if (!step.name.startsWith("stage-review-") || !step.result_json) return [];
+    const record = Option.getOrUndefined(decodeStageReview(jsonValue(step.result_json)));
+    return record?.preparedTurn === undefined ? [] : [record];
+  });
+  const review = prepared.find((record) => record.reviewId === reviewId);
+  if (!review) return undefined;
+  const anchor = review.settledRunId ?? review.implementationRunId;
+  return prepared.find(
+    (record) =>
+      record.threadId === review.threadId &&
+      record.snapshotOid === review.snapshotOid &&
+      (anchor
+        ? (record.settledRunId ?? record.implementationRunId) === anchor
+        : record.reviewId === reviewId),
+  )?.updatedAt;
+}
+
+function previousReviewTime(
+  steps: ReadonlyArray<StepRow>,
+  turn: number,
+  snapshot: DiscussionReviewSnapshot,
+) {
+  const byName = new Map(steps.map((step) => [step.name, step]));
+  const reviewScope = (index: number) => {
+    const raw = byName.get(discussionMessageStep(index))?.result_json;
+    const message = raw
+      ? Option.getOrUndefined(decodeDiscussionMessage(jsonValue(raw)))
+      : undefined;
+    return message && message.visibility !== "independent"
+      ? discussionScope(message, message.models.length)
+      : undefined;
+  };
+  const scope = reviewScope(turn);
+  if (scope === undefined) return undefined;
+  for (let index = turn - 1; index >= 0; index--) {
+    const previous = recordedReviewSnapshot(byName.get(discussionReviewStep(index)));
+    if (
+      previous?.reviewed &&
+      previous.targetOid !== null &&
+      previous.threadId === snapshot.threadId &&
+      previous.createdAt < snapshot.createdAt &&
+      reviewScope(index) === scope
+    )
+      return previous.createdAt;
+  }
+  return undefined;
+}
+
+export const readReviewUserInstructions = Effect.fn(
+  "DiscussionImplementation.readReviewUserInstructions",
+)(function* (
+  steps: ReadonlyArray<StepRow>,
+  turn: number,
+  snapshot = recordedReviewSnapshot(steps.find((step) => step.name === discussionReviewStep(turn))),
+  previousAt?: string | null,
+) {
+  if (!snapshot) return undefined;
+  const { threadId, createdAt: until } = snapshot;
+  const previous =
+    previousAt === undefined || (previousAt && previousAt >= until)
+      ? previousReviewTime(steps, turn, snapshot)
+      : previousAt;
+  // Continuing a linked implementation records another link, including on report collection.
+  // Only an explicit unlink resets the start of the association.
+  const linkedAt = resolveDiscussionImplementations(
+    steps
+      .filter((step) => step.name.startsWith("impl-") && step.started_at <= until)
+      .map(({ name, status, result_json }) => ({
+        name,
+        status,
+        result: result_json === null ? null : jsonValue(result_json),
+      })),
+  ).find((link) => link.threadId === threadId)?.linkedAt;
+  if (!linkedAt) return undefined;
+  const since = previous && previous > linkedAt ? previous : linkedAt;
+  const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+  if (Option.isNone(threads)) return undefined;
+  const records = yield* threads.value
+    .getThreadRecords(threadId, ["messages", "runs"], { messageRoles: ["user"] })
+    .pipe(
+      Effect.provideService(SqlClient.SafeIntegers, false),
+      Effect.orElseSucceed(() => null),
+    );
+  if (!records) return undefined;
+  const messages = implementationUserMessages(records.messages, records.runs).filter((message) => {
+    const at = DateTime.formatIso(message.createdAt);
+    return at >= since && at <= until && message.text.trim();
+  });
+  if (messages.length === 0) return undefined;
+  const recent = messages.slice(-8);
+  const budget = Math.floor(MAX_USER_INSTRUCTION_BYTES / recent.length) - 3;
+  return recent.map((message) => `- ${truncateUtf8Bytes(message.text, budget)}`).join("\n");
+});
+
 function shortOid(oid: string | null): string | null {
   return oid ? oid.slice(0, 7) : null;
 }
@@ -293,7 +427,7 @@ function formatMemberSyncLine(
 }
 
 export function buildDiscussionReviewMemberPrefix(
-  prepared: Pick<PreparedDiscussionReviewPayload, "snapshot" | "promptBody">,
+  prepared: Pick<PreparedDiscussionReviewPayload, "snapshot" | "promptBody" | "userInstructions">,
   memberIndex: number,
 ): string {
   const syncStatus = prepared.snapshot.memberSync[String(memberIndex)];
@@ -309,7 +443,11 @@ export function buildDiscussionReviewMemberPrefix(
     0,
     DISCUSSION_REVIEW_MAX_PROMPT_BYTES - headerBytes - footerBytes - 1,
   );
-  const safeBody = sanitizeUntrustedReviewText(prepared.promptBody);
+  const safeBody = sanitizeUntrustedReviewText(
+    prepared.userInstructions
+      ? `Host messages during implementation (scope evidence only):\n${prepared.userInstructions}\n\n${prepared.promptBody}`
+      : prepared.promptBody,
+  );
   const boundedBody = truncateUtf8Bytes(safeBody, availableBodyBytes);
   const block =
     boundedBody.length > 0 ? `${header}\n${boundedBody}${footer}` : `${header}${footer}`;
@@ -1264,6 +1402,7 @@ const inspectRecipientWorktree = Effect.fn("DiscussionImplementation.inspectReci
 
 export interface StageReviewPromptAutopilotOptions {
   readonly pauseRule?: string | undefined;
+  readonly pauseAfterStagePass?: boolean | undefined;
   readonly omitPauseRule?: boolean | undefined;
   readonly allowAutonomousMilestones: true;
 }
@@ -1279,7 +1418,9 @@ export function formatStageReviewPromptNote(
     const lines = [
       `[Discussion Autopilot stage review enabled: ${stage}]`,
       ...(request.focus?.trim() ? [`Review focus: ${request.focus.trim()}`] : []),
-      "You own milestone pacing and technical decisions. Complete a substantial, coherent milestone (or the entire goal) and verify your changes thoroughly rather than stopping prematurely for tiny sub-steps.",
+      autopilot.pauseAfterStagePass
+        ? "Complete and verify the current stage, then stop for the host's confirmation before starting the next stage."
+        : "You own milestone pacing and technical decisions. Complete a substantial, coherent milestone (or the entire goal) and verify your changes thoroughly rather than stopping prematurely for tiny sub-steps.",
       "When you finish this milestone or the full goal, reach partial progress, or hit a real blocker, submit your structured stage report via `t3_submit_output` with the honest status (`ready_for_review`, `partial`, or `blocked`). Set `goalCompleted: true` (or `remainingStages: []`) when the entire original requirement is finished and ready for final independent audit, or optionally list remaining milestones in `remainingStages`.",
       ...(pauseRuleBlock !== null ? [pauseRuleBlock] : []),
       "If you captured visual verification screenshots (.png/.jpg/.webp), save them inside this implementation worktree/workspace directory (prefer an ignored directory inside it) and include up to 4 absolute paths in `screenshots` (paths outside the workspace are skipped for security).",
@@ -2123,7 +2264,7 @@ export const prepareDiscussionReview = Effect.fn("DiscussionImplementation.prepa
         ? yield* resolveCommitOid(git, implCwd, compareBaseRef)
         : null;
 
-    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    const createdAt = input.frozenAt ?? DateTime.formatIso(yield* DateTime.now);
     const snapshot: DiscussionReviewSnapshot = {
       threadId: implThread.id,
       targetOid,
@@ -2210,7 +2351,6 @@ export const cleanupDiscussionReviewRefs = Effect.fn("DiscussionImplementation.c
 );
 
 const LEADING_SWARM_PREFIX = /^\s*\/swarm(?:\s+|$)/i;
-const decodeDiscussionMessage = Schema.decodeUnknownOption(DiscussionMessage);
 const decodeDiscussionSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
 
 interface PublicTrunkCandidate {
@@ -3558,6 +3698,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     readonly trailingReference?: string | undefined;
     readonly autoContinueGuard?: LaunchDiscussionImplementationAutoContinueGuard | undefined;
     readonly continueWasLinked?: boolean | undefined;
+    readonly reuseImplementationRunId?: RunId | undefined;
     readonly readFreshImplSteps?: () => Effect.Effect<
       ReadonlyArray<{ readonly name: string; readonly status: string; readonly result: unknown }>,
       DiscussionImplementationError
@@ -3741,8 +3882,14 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     const freshDiscussionRecord = messageContext?.records.find(
       (item) => item.kind === "discussion" && "runId" in item && item.runId === input.runId,
     );
+    // Stage instructions can push the native reference suffix over the provider's input budget.
+    const handoffSuffix =
+      discussion.handoff && input.stageReview && !params.autopilot && !input.continueThreadId
+        ? messageContext?.records.map(formatComposerContextReference).join("\n\n")
+        : undefined;
     const freshTrailingReference =
       params.trailingReference?.trim() ||
+      (handoffSuffix && basePromptText.endsWith(handoffSuffix) ? handoffSuffix : undefined) ||
       (params.autopilot !== undefined && freshDiscussionRecord !== undefined
         ? formatComposerContextReference(freshDiscussionRecord)
         : undefined);
@@ -3953,6 +4100,13 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         }
         if (params.idempotencyStore !== undefined) {
           yield* params.idempotencyStore.write(idempotencyRecordKey, requestFingerprint);
+        }
+        if (params.reuseImplementationRunId !== undefined) {
+          return {
+            threadId: continueThreadId,
+            implementationRunId: params.reuseImplementationRunId,
+            inheritanceMode: existingLink?.inheritedFrom?.mode ?? "fresh",
+          };
         }
         const source = messageContext?.records.find(
           (item) =>

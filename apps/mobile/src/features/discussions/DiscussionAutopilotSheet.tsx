@@ -50,6 +50,7 @@ import {
   type DiscussionStartBranchOption,
 } from "./discussionHelpers";
 import {
+  DiscussionHandoffOptions,
   DiscussionStartBranchPicker,
   DiscussionStartPointBanner,
 } from "./DiscussionStartPointBanner";
@@ -63,10 +64,12 @@ export interface DiscussionAutopilotDraft {
   readonly customModelSelection: ModelSelection | null;
   readonly workspace: "worktree" | "root";
   readonly startBranch: string | null;
+  readonly includeHandoffReferences: boolean | null;
   readonly runtimeMode: RuntimeMode;
   readonly inheritMemberMemory: boolean;
   readonly followUps: DiscussionStageReviewFollowUps;
   readonly useSwarm: boolean;
+  readonly pauseAfterStagePass: boolean;
   readonly pauseRule: string;
 }
 
@@ -88,6 +91,7 @@ export interface DiscussionAutopilotSheetProps {
   readonly startPointPreview?: DiscussionImplementationStartPointResult | null | undefined;
   readonly startPointPreviewLoading?: boolean | undefined;
   readonly startPointPreviewError?: string | null | undefined;
+  readonly handoffBranchWarning: "unavailable" | "changed" | null;
   readonly forceStartNew?: boolean | undefined;
   readonly supportsContinue?: boolean | undefined;
   readonly existingThreadBranch?: string | null | undefined;
@@ -777,6 +781,14 @@ export function DiscussionAutopilotSheet(props: DiscussionAutopilotSheetProps) {
                       </View>
                     ) : null}
                   </View>
+                  <DiscussionHandoffOptions
+                    included={draft.includeHandoffReferences}
+                    disabled={disabled}
+                    branchWarning={props.handoffBranchWarning}
+                    onChange={(includeHandoffReferences) =>
+                      props.onChangeDraft((current) => ({ ...current, includeHandoffReferences }))
+                    }
+                  />
                   {draft.workspace === "worktree" ? (
                     <View className="gap-2 pt-1">
                       <DiscussionStartBranchPicker
@@ -956,6 +968,21 @@ export function DiscussionAutopilotSheet(props: DiscussionAutopilotSheetProps) {
           </>
         )}
 
+        <View className="flex-row items-center gap-3 rounded-xl border border-border-subtle bg-grouped-card px-3 py-2.5">
+          <Text className="flex-1 font-t3-medium text-xs text-foreground">
+            {gt`Pause before starting the next stage`}
+          </Text>
+          <ThemedSwitch
+            accessibilityLabel={gt`Pause before starting the next stage`}
+            disabled={disabled}
+            value={draft.pauseAfterStagePass}
+            onValueChange={(pauseAfterStagePass) => {
+              void Haptics.selectionAsync();
+              props.onChangeDraft((current) => ({ ...current, pauseAfterStagePass }));
+            }}
+          />
+        </View>
+
         {/* Natural-language pauseRule */}
         <View className="gap-1.5">
           <Text className="font-t3-semibold text-xs text-foreground-secondary">
@@ -966,16 +993,22 @@ export function DiscussionAutopilotSheet(props: DiscussionAutopilotSheetProps) {
             onChangeText={(nextText) =>
               props.onChangeDraft((current) => ({ ...current, pauseRule: nextText }))
             }
-            placeholder={gt`Optional: leave blank to run autonomously to completion`}
+            placeholder={
+              draft.pauseAfterStagePass
+                ? gt`Optional`
+                : gt`Optional: leave blank to run autonomously to completion`
+            }
             maxLength={DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS}
             editable={!disabled}
             multiline
             textAlignVertical="top"
             className="max-h-36 min-h-20 rounded-2xl border border-input-border bg-input px-3 py-2.5 text-sm text-foreground"
           />
-          <Text className="px-0.5 text-2xs text-foreground-muted">
-            {gt`Leave blank to run all the way through planning, implementation, review, and final audit.`}
-          </Text>
+          {!draft.pauseAfterStagePass ? (
+            <Text className="px-0.5 text-2xs text-foreground-muted">
+              {gt`Leave blank to run all the way through planning, implementation, review, and final audit.`}
+            </Text>
+          ) : null}
         </View>
 
         {isEditingLiveRule && autopilotRecord?.status === "paused" && bindingChanges.length > 0 ? (

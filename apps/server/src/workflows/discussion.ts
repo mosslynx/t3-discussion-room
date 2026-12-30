@@ -28,7 +28,6 @@ import {
   resolveDiscussionAutopilot,
   resolveDiscussionImplementations,
   resolveDiscussionMemberDelivery,
-  resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviews,
   type DiscussionDeliveryFailureReasonCode,
   type DiscussionDeliveryMemberRecord,
@@ -53,9 +52,12 @@ import { ServerConfig } from "../config.ts";
 import {
   buildDiscussionReviewMemberPrefix,
   formatDiscussionReviewHistoryMarker,
+  frozenReviewTime,
   prepareDiscussionReview,
   PreparedDiscussionReviewPayload,
+  readReviewUserInstructions,
   rebuildDiscussionReviewFromSnapshot,
+  recordedReviewSnapshot,
   verifyDiscussionReviewMemberSync,
 } from "./discussionImplementation.ts";
 import {
@@ -482,7 +484,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
   // Isolate incremental diff baselines by `(scope, implementationThreadId)` so alternating
   // reviews across multiple implementation threads never compare thread B against thread A.
   const reviewBaselineKey = (turnScope: string, threadId: string) => `${turnScope}\0${threadId}`;
-  const scopePreviousReviewOid = new Map<string, string>();
+  const scopePreviousReview = new Map<string, { oid: string; createdAt: string }>();
   let message = first;
   let hostLanguageSample = "";
   for (let turn = 0; ; turn++) {
@@ -614,10 +616,10 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       });
     }
     let speakers = message.recipients.filter((member) => turnMembers[member] !== undefined);
-    const turnPreviousReviewOid =
+    const turnPreviousReview =
       isolated || message.reviewTarget === undefined
         ? null
-        : (scopePreviousReviewOid.get(reviewBaselineKey(scope, message.reviewTarget.threadId)) ??
+        : (scopePreviousReview.get(reviewBaselineKey(scope, message.reviewTarget.threadId)) ??
           null);
     let stopped = false;
     let preparedReview: PreparedDiscussionReviewPayload | null = null;
@@ -632,20 +634,8 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         }>
       | undefined;
     if (turn < replayUntil) {
-      const savedStep = recorded.get(discussionReviewStep(turn));
-      const savedSnapshot = savedStep
-        ? resolveDiscussionReviewSnapshot(
-            [
-              {
-                name: savedStep.name,
-                status: savedStep.status,
-                result: savedStep.result_json === null ? null : jsonValue(savedStep.result_json),
-              },
-            ],
-            turn,
-          )
-        : null;
-      if (savedSnapshot !== null) {
+      const savedSnapshot = recordedReviewSnapshot(recorded.get(discussionReviewStep(turn)));
+      if (savedSnapshot) {
         reviewSnapshot = savedSnapshot;
         if (!isolated && savedSnapshot.targetOid !== null)
           scopeBaseRef.set(scope, savedSnapshot.targetOid);
@@ -679,19 +669,14 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           success: Schema.NullOr(PreparedDiscussionReviewPayload),
           execute: Effect.gen(function* () {
             const existingSteps = yield* run.store.steps(run.runId);
-            const alreadyRecorded = resolveDiscussionReviewSnapshot(
-              existingSteps.map(({ name, status, result_json }) => ({
-                name,
-                status,
-                result: result_json === null ? null : jsonValue(result_json),
-              })),
-              turn,
+            const alreadyRecorded = recordedReviewSnapshot(
+              existingSteps.find((step) => step.name === discussionReviewStep(turn)),
             );
-            if (alreadyRecorded !== null) {
+            if (alreadyRecorded) {
               const rebuilt = yield* rebuildDiscussionReviewFromSnapshot({
                 runId: run.runId,
                 discussionProject: project,
-                previousReviewOid: turnPreviousReviewOid,
+                previousReviewOid: turnPreviousReview?.oid ?? null,
                 snapshot: alreadyRecorded,
                 reviewTarget,
                 recipients: reviewRecipients,
@@ -700,6 +685,12 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
                 snapshot: rebuilt.snapshot,
                 historyMarker: rebuilt.historyMarker,
                 promptBody: rebuilt.promptBody,
+                userInstructions: yield* readReviewUserInstructions(
+                  existingSteps,
+                  turn,
+                  rebuilt.snapshot,
+                  turnPreviousReview?.createdAt ?? null,
+                ),
               };
             }
             const linkedImplForReview = resolveDiscussionImplementations(
@@ -716,7 +707,10 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               turn,
               discussionProject: project,
               baseRef,
-              previousReviewOid: turnPreviousReviewOid,
+              previousReviewOid: turnPreviousReview?.oid ?? null,
+              frozenAt: reviewTarget.stageReviewId
+                ? frozenReviewTime(existingSteps, reviewTarget.stageReviewId)
+                : undefined,
               reviewTarget,
               recipients: reviewRecipients,
               readFreshImplSteps: () =>
@@ -736,14 +730,21 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
                 : { linkedWorkspace: linkedImplForReview.workspace }),
               ...(linkedImplForReview === undefined ? {} : { wasLinked: true }),
             });
+            const { snapshot } = prepared;
             yield* run.store.recordDiscussionChange(run.runId, discussionReviewStep(turn), {
-              ...prepared.snapshot,
+              ...snapshot,
               reviewed: false,
             });
             return {
-              snapshot: prepared.snapshot,
+              snapshot,
               historyMarker: prepared.historyMarker,
               promptBody: prepared.promptBody,
+              userInstructions: yield* readReviewUserInstructions(
+                existingSteps,
+                turn,
+                snapshot,
+                turnPreviousReview?.createdAt ?? null,
+              ),
             };
           }).pipe(
             Effect.provideService(SqlClient.SafeIntegers, false),
@@ -1776,6 +1777,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
                 stage: message.reviewTarget?.stage,
                 focus: message.reviewTarget?.focus,
                 reportStatus: message.reviewTarget?.report?.status,
+                userInstructions: preparedReview?.userInstructions,
                 ...(isAutopilotTurn ? { autopilotMode: true } : {}),
                 ...(isFinalAuditTurn ? { isFinalAudit: true } : {}),
                 ...(autopilotPauseRule ? { pauseRule: autopilotPauseRule } : {}),
@@ -1881,7 +1883,10 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         }
       }
       if (reviewed && snapshot && snapshot.targetOid !== null) {
-        scopePreviousReviewOid.set(reviewBaselineKey(scope, snapshot.threadId), snapshot.targetOid);
+        scopePreviousReview.set(reviewBaselineKey(scope, snapshot.threadId), {
+          oid: snapshot.targetOid,
+          createdAt: snapshot.createdAt,
+        });
       }
       history.push({
         scope,

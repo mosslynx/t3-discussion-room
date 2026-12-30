@@ -28,6 +28,7 @@ import {
   type DiscussionStageReviewFollowUps,
   type WorkflowStep,
 } from "@t3tools/contracts/workflow";
+import { discussionHandoffReferences } from "@t3tools/shared/composerContextReferences";
 import { createModelSelection } from "@t3tools/shared/model";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
@@ -49,7 +50,6 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { readThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
 import { useManagedPolicy } from "../../state/managedPolicy";
-import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import {
   runtimeModeLimitsTarget,
@@ -82,7 +82,10 @@ import {
 } from "./discussionLoopState";
 import { formatDiscussionAutopilotBindingChanges } from "./DiscussionAutopilotStatusBar";
 import { DiscussionStartBranchSelector } from "./DiscussionStartBranchSelector";
-import { DiscussionStartPointPreview } from "./DiscussionStartPointPreview";
+import {
+  DiscussionStartPointPreview,
+  useDiscussionStartPoint,
+} from "./DiscussionStartPointPreview";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import {
@@ -96,6 +99,7 @@ import type { TraitsSelectionInput } from "./TraitsPicker";
 
 export interface DiscussionAutopilotDraftConfig {
   readonly implementer: DiscussionAutopilotImplementerConfig;
+  readonly pauseAfterStagePass: boolean;
   readonly pauseRule?: string | undefined;
 }
 
@@ -105,6 +109,9 @@ export interface DiscussionAutopilotDialogProps {
   readonly gitCwd: string | null;
   readonly runId: string | null;
   readonly discussionInput: DiscussionInput | null;
+  readonly draftHandoff?:
+    | (Pick<DiscussionInput, "handoff" | "baseRef"> & { readonly hasReferences: boolean })
+    | undefined;
   readonly steps: ReadonlyArray<WorkflowStep>;
   readonly discussionHistory?:
     | Pick<DiscussionHistoryMeta, "memberLatestThreads">
@@ -153,8 +160,8 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   const managedPolicy = useManagedPolicy(props.environmentId);
   const existing = props.autopilotRecord;
   const isDraftMode = props.runId === null;
-  const seedImplementer = isDraftMode ? props.draftConfig?.implementer : existing?.implementer;
-  const seedPauseRule = isDraftMode ? props.draftConfig?.pauseRule : existing?.pauseRule;
+  const seed = isDraftMode ? props.draftConfig : existing;
+  const seedImplementer = seed?.implementer;
   const resolvedAutopilotSeq =
     props.autopilotSeq ?? resolveDiscussionAutopilotWithSeq(props.steps)?.seq ?? null;
   const isEditingLiveRule =
@@ -260,8 +267,11 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   const [workspace, setWorkspace] = useState<"worktree" | "root">(
     seedImplementer?.workspace ?? "worktree",
   );
-  const [selectedBaseRef, setSelectedBaseRef] = useState<string | null>(
-    seedImplementer?.baseRef ?? null,
+  const hasHandoffReferences =
+    props.draftHandoff?.hasReferences ??
+    discussionHandoffReferences(props.discussionInput).length > 0;
+  const [includeHandoffReferences, setIncludeHandoffReferences] = useState(
+    seedImplementer?.includeHandoffReferences ?? true,
   );
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
     seedImplementer?.runtimeMode ?? props.initialRuntimeMode,
@@ -273,7 +283,10 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
     seedImplementer?.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   );
   const [useSwarm, setUseSwarm] = useState(seedImplementer?.useSwarm === true);
-  const [pauseRule, setPauseRule] = useState(seedPauseRule ?? "");
+  const [pauseAfterStagePass, setPauseAfterStagePass] = useState(
+    seed?.pauseAfterStagePass ?? false,
+  );
+  const [pauseRule, setPauseRule] = useState(seed?.pauseRule ?? "");
   const [pendingIdempotencyKey, setPendingIdempotencyKey] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -348,42 +361,19 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   const supportsDiscussionMemberFork =
     environment?.serverConfig?.environment.capabilities.discussionMemberFork === true;
   const startPointProjectId = props.projectId ?? props.discussionInput?.project ?? null;
-  const trimmedSelectedBaseRef = selectedBaseRef?.trim() || null;
-  const needsStartPointVerification =
-    !isEditingLiveRule &&
-    effectiveTargetMode === "new" &&
-    workspace === "worktree" &&
-    startPointProjectId !== null;
-  const startPointQuery = useEnvironmentQuery(
-    needsStartPointVerification
-      ? serverEnvironment.discussionImplementationStartPoint({
-          environmentId: props.environmentId,
-          input: {
-            project: startPointProjectId,
-            ...(props.runId ? { runId: props.runId } : {}),
-            ...(trimmedSelectedBaseRef ? { baseRef: trimmedSelectedBaseRef } : {}),
-          },
-        })
-      : null,
-  );
-  const startPointMatchesSelection =
-    startPointQuery.error === null &&
-    startPointQuery.data !== null &&
-    startPointQuery.data.source !== "unavailable" &&
-    startPointQuery.data.commitOid !== null &&
-    (trimmedSelectedBaseRef !== null
-      ? startPointQuery.data.source === "selected_ref"
-      : startPointQuery.data.source === "workspace_head" ||
-        startPointQuery.data.source === "discussion_base");
-  const startPointPending =
-    needsStartPointVerification &&
-    startPointQuery.error === null &&
-    (startPointQuery.isPending || startPointQuery.data === null);
-  const startPointUnavailable =
-    needsStartPointVerification &&
-    !startPointPending &&
-    (startPointQuery.error !== null || !startPointMatchesSelection);
-  const startPointBlocksSubmit = startPointPending || startPointUnavailable;
+  const startPoint = useDiscussionStartPoint({
+    environmentId: props.environmentId,
+    projectId: startPointProjectId,
+    runId: props.runId,
+    discussion: props.discussionInput ?? props.draftHandoff ?? null,
+    initialBaseRef: seedImplementer ? (seedImplementer.baseRef ?? null) : undefined,
+    enabled:
+      !isEditingLiveRule &&
+      effectiveTargetMode === "new" &&
+      workspace === "worktree" &&
+      startPointProjectId !== null,
+  });
+  const startPointBlocksSubmit = startPoint.blocksSubmit;
 
   const memberMemoryEligibility =
     supportsDiscussionMemberFork && props.discussionInput
@@ -520,6 +510,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       const outcome = await updateDiscussionAutopilotRule({
         environmentId: props.environmentId,
         runId: props.runId,
+        pauseAfterStagePass,
         pauseRule: trimmed ? trimmed : null,
         onUpdated: props.onUpdated,
       });
@@ -582,6 +573,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       environmentId: props.environmentId,
       runId: props.runId,
       idempotencyKey: resumeIdempotencyKey,
+      pauseAfterStagePass,
       pauseRule: trimmed ? trimmed : null,
       expectedAutopilotId: existing?.autopilotId,
       expectedPausedSeq: targetPausedSeq,
@@ -681,6 +673,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
         runId: props.runId!,
         idempotencyKey,
         implementer,
+        pauseAfterStagePass,
         pauseRule,
         onUpdated: props.onUpdated,
       });
@@ -712,7 +705,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
     }
     if (startPointBlocksSubmit) {
       setError(
-        startPointPending
+        startPoint.pending
           ? gt`Checking the Git start point. Wait a moment and try again.`
           : gt`Could not verify the Git start point. Refresh the preview or switch to Current workspace.`,
       );
@@ -730,10 +723,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       activeSelection.model,
       providerState.modelOptionsForDispatch,
     );
-    const resolvedExpectedStartOid =
-      workspace === "worktree" && startPointMatchesSelection
-        ? (startPointQuery.data.commitOid ?? undefined)
-        : undefined;
+    const resolvedExpectedStartOid = startPoint.expectedStartOid;
     const implementer: DiscussionAutopilotImplementerConfig = {
       ...(selectedMemberIndex !== null ? { member: selectedMemberIndex } : {}),
       modelSelection: effectiveModelSelection,
@@ -742,8 +732,9 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       inheritMemberMemory: effectiveInheritMemberMemory,
       followUps,
       ...(effectiveUseSwarm ? { useSwarm: true } : {}),
-      ...(workspace === "worktree" && trimmedSelectedBaseRef !== null
-        ? { baseRef: trimmedSelectedBaseRef }
+      ...(hasHandoffReferences ? { includeHandoffReferences } : {}),
+      ...(workspace === "worktree" && startPoint.branch !== null
+        ? { baseRef: startPoint.branch }
         : {}),
       ...(workspace === "worktree" && resolvedExpectedStartOid !== undefined
         ? { expectedStartOid: resolvedExpectedStartOid }
@@ -753,6 +744,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       const trimmedPauseRule = pauseRule.trim();
       props.onSaveDraft?.({
         implementer,
+        pauseAfterStagePass,
         ...(trimmedPauseRule ? { pauseRule: trimmedPauseRule } : {}),
       });
       props.onClose();
@@ -771,6 +763,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       runId: props.runId!,
       idempotencyKey,
       implementer,
+      pauseAfterStagePass,
       pauseRule,
       onUpdated: props.onUpdated,
     });
@@ -1300,24 +1293,34 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                       ) : null}
                     </div>
 
+                    {hasHandoffReferences ? (
+                      <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                        <Checkbox
+                          checked={includeHandoffReferences}
+                          disabled={submitting}
+                          onCheckedChange={(checked) => {
+                            setIncludeHandoffReferences(checked === true);
+                            invalidateIdempotencyKey();
+                          }}
+                        />
+                        <T>Include handoff references</T>
+                      </label>
+                    ) : null}
                     {workspace === "worktree" && startPointProjectId !== null ? (
                       <div className="grid gap-2">
                         <DiscussionStartBranchSelector
                           environmentId={props.environmentId}
                           gitCwd={props.gitCwd}
-                          value={selectedBaseRef}
+                          value={startPoint.branch}
                           disabled={submitting}
                           onValueChange={(next) => {
-                            setSelectedBaseRef(next);
+                            startPoint.selectBranch(next);
                             invalidateIdempotencyKey();
                             if (error) setError(null);
                           }}
                         />
                         <DiscussionStartPointPreview
-                          environmentId={props.environmentId}
-                          projectId={startPointProjectId}
-                          runId={props.runId}
-                          baseRef={selectedBaseRef}
+                          startPoint={startPoint}
                           showDeliveryCompareTarget
                         />
                       </div>
@@ -1469,6 +1472,17 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
               </>
             )}
 
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+              <Checkbox
+                checked={pauseAfterStagePass}
+                disabled={submitting}
+                onCheckedChange={(checked) => {
+                  setPauseAfterStagePass(checked === true);
+                  invalidateIdempotencyKey();
+                }}
+              />
+              {gt`Pause before starting the next stage`}
+            </label>
             <div className="grid gap-1.5">
               <label
                 htmlFor="discussion-autopilot-pause-rule"
@@ -1483,22 +1497,28 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                 maxLength={DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS}
                 disabled={submitting}
                 value={pauseRule}
-                placeholder={gt`Optional: leave blank to run autonomously to completion`}
+                placeholder={
+                  pauseAfterStagePass
+                    ? undefined
+                    : gt`Optional: leave blank to run autonomously to completion`
+                }
                 onChange={(event) => {
                   setPauseRule(event.target.value);
                   invalidateIdempotencyKey();
                   if (error) setError(null);
                 }}
               />
-              <p className="flex items-start gap-1.5 text-2xs text-muted-foreground">
-                <InfoIcon className="mt-0.5 size-3 shrink-0" aria-hidden />
-                <span>
-                  <T>
-                    Leave blank to run all the way through planning, implementation, review, and
-                    final audit.
-                  </T>
-                </span>
-              </p>
+              {!pauseAfterStagePass ? (
+                <p className="flex items-start gap-1.5 text-2xs text-muted-foreground">
+                  <InfoIcon className="mt-0.5 size-3 shrink-0" aria-hidden />
+                  <span>
+                    <T>
+                      Leave blank to run all the way through planning, implementation, review, and
+                      final audit.
+                    </T>
+                  </span>
+                </p>
+              ) : null}
             </div>
 
             {isEditingLiveRule &&

@@ -44,6 +44,7 @@ import {
   type DiscussionStartBranchOption,
 } from "./discussionHelpers";
 import {
+  DiscussionHandoffOptions,
   DiscussionStartBranchPicker,
   DiscussionStartPointBanner,
 } from "./DiscussionStartPointBanner";
@@ -58,6 +59,7 @@ export interface DiscussionImplementDraft {
   readonly customModelSelection: ModelSelection | null;
   readonly workspaceMode: "worktree" | "local";
   readonly startBranch: string | null;
+  readonly includeHandoffReferences: boolean | null;
   readonly inheritMemberMemory: boolean;
   readonly useSwarm: boolean;
   readonly stageReviewEnabled: boolean;
@@ -103,6 +105,7 @@ export interface DiscussionImplementSheetProps {
   readonly startPointPreview?: DiscussionImplementationStartPointResult | null | undefined;
   readonly startPointPreviewLoading?: boolean | undefined;
   readonly startPointPreviewError?: string | null | undefined;
+  readonly handoffBranchWarning: "unavailable" | "changed" | null;
   readonly submitting: boolean;
   readonly error: string | null;
   readonly pendingLinkThreadId?: ThreadId | null;
@@ -703,6 +706,16 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
           </View>
         ) : null}
 
+        {draft.mode === "new" ? (
+          <DiscussionHandoffOptions
+            included={draft.includeHandoffReferences}
+            disabled={disabled}
+            branchWarning={props.handoffBranchWarning}
+            onChange={(includeHandoffReferences) =>
+              props.onChangeDraft((current) => ({ ...current, includeHandoffReferences }))
+            }
+          />
+        ) : null}
         {draft.mode === "new" && draft.workspaceMode === "worktree" ? (
           <View className="gap-2">
             <DiscussionStartBranchPicker

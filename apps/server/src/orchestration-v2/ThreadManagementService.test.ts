@@ -2746,8 +2746,7 @@ it.effect(
       const r2 = retriedOk.run;
       expect(r2.boundWorkspaceRoot).toBe(rootDirA);
 
-      // R5 P1-2 (steer into run A): add a user steer message/turn item onto r2, mark r2 complete,
-      // and verify requireIdleAfterRun refuses to auto-revise past a user-steered run!
+      // A follow-up that completes after the frozen anchor invalidates that anchor.
       yield* eventSink.write({
         events: [
           {
@@ -2789,14 +2788,14 @@ it.effect(
           threadId,
           commandId: CommandId.make(`${threadId}:after-steer`),
           messageId: MessageId.make(`${threadId}:after-steer`),
-          text: "Should refuse after user steer into r2",
+          text: "Should refuse a dispatch still anchored to r1",
           attachments: [],
           mode: "auto",
           createdBy: "system",
           creationSource: "server",
           requireIdleAfterRun: {
-            afterRunId: r2.id,
-            implementationRunId: r2.id,
+            afterRunId: r1.id,
+            implementationRunId: r1.id,
             expectedProjectId: projectId,
             expectedRuntimeMode: "full-access",
             expectedInteractionMode: "default",
@@ -2809,8 +2808,7 @@ it.effect(
       );
       expect(steerRejected._tag).toBe("OrchestratorRequireIdleMismatchError");
 
-      // R5 P1-2 (interleaved independent user run U between A and A's delegated wake W):
-      // r3 (A) -> r4 (U, user run) -> r5 (W, delegated completion wake of r3) -> MUST refuse!
+      // An interleaved run and a later wake invalidate a snapshot frozen at r3.
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make(`${threadId}:r3`),
@@ -2928,13 +2926,13 @@ it.effect(
           threadId,
           commandId: CommandId.make(`${threadId}:after-interleaved`),
           messageId: MessageId.make(`${threadId}:after-interleaved`),
-          text: "Should refuse when U ran between A and W",
+          text: "Should refuse a dispatch still anchored to r3",
           attachments: [],
           mode: "auto",
           createdBy: "system",
           creationSource: "server",
           requireIdleAfterRun: {
-            afterRunId: r5Wake.id,
+            afterRunId: r3.id,
             implementationRunId: r3.id,
             expectedProjectId: projectId,
             expectedRuntimeMode: "full-access",

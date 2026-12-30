@@ -222,6 +222,7 @@ export interface DiscussionRoomSidebarProps {
   readonly compactingMemberIndices?: ReadonlySet<number> | undefined;
   readonly isDiscussionRunning?: boolean | undefined;
   readonly onBackToAllThreads: () => void;
+  readonly onHandoff?: (() => void) | undefined;
   readonly isArchived?: boolean | undefined;
   readonly isEnded?: boolean | undefined;
   readonly isPaused?: boolean | undefined;
@@ -2605,6 +2606,24 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
               <T>All threads</T>
             </span>
           </Button>
+          {props.onHandoff && canStartDiscussion ? (
+            <SharedTooltipTrigger
+              label={gt`Hand off to new discussion`}
+              render={
+                <Button
+                  variant="ghost-muted"
+                  size="icon-xs"
+                  aria-label={gt`Hand off to new discussion`}
+                  onClick={() => {
+                    props.onHandoff?.();
+                    props.onCloseMobile?.();
+                  }}
+                >
+                  <MessageSquarePlusIcon aria-hidden />
+                </Button>
+              }
+            />
+          ) : null}
           {showReopenButton ? (
             <Button
               size="xs"

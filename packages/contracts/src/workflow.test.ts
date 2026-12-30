@@ -39,6 +39,8 @@ import {
   WorkflowStartDiscussionImplementationResult,
   discussionAutopilotStep,
   discussionImplStep,
+  discussionMemberModelStep,
+  discussionMessageStep,
   discussionReviewStep,
   discussionStageReviewStep,
   indexDiscussionStageReviews,
@@ -55,6 +57,7 @@ import {
   resolveDiscussionAutopilotWithSeq,
   resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
+  resolveDiscussionMemberModels,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviewForThread,
@@ -794,6 +797,7 @@ describe("discussion implementation & review workflow contracts", () => {
     };
 
     const record0 = decodeAutopilotRecord({
+      pauseAfterStagePass: true,
       autopilotId: "ap-1",
       status: "running",
       phase: "discussing",
@@ -818,6 +822,7 @@ describe("discussion implementation & review workflow contracts", () => {
       updatedAt: "2026-12-21T10:30:00.000Z",
     });
 
+    expect(record0.pauseAfterStagePass).toBe(true);
     expect(isDiscussionAutopilotActive(record0)).toBe(true);
     expect(isDiscussionAutopilotTerminal(record0)).toBe(false);
     expect(isDiscussionAutopilotActive(record1)).toBe(false);
@@ -846,6 +851,7 @@ describe("discussion implementation & review workflow contracts", () => {
       {
         _tag: "startAutopilot",
         idempotencyKey: "ap-start-1",
+        pauseAfterStagePass: true,
         implementer,
         pauseRule: "  Ask before billing changes  ",
       },
@@ -854,10 +860,12 @@ describe("discussion implementation & review workflow contracts", () => {
       {
         _tag: "resumeAutopilot",
         idempotencyKey: "ap-resume-2",
+        pauseAfterStagePass: false,
         expectedAutopilotId: "ap-1",
         expectedPausedSeq: 1,
       },
       { _tag: "stopAutopilot", reason: "Emergency stop" },
+      { _tag: "updateAutopilotRule", pauseAfterStagePass: true },
       { _tag: "updateAutopilotRule", pauseRule: null },
       { _tag: "updateAutopilotRule", pauseRule: "Ask before deploy" },
     ]) {
@@ -1170,5 +1178,131 @@ describe("discussion implementation & review workflow contracts", () => {
       discussionHistory: history,
     });
     expect(withHistory.discussionHistory).toEqual(history);
+  });
+
+  it("decodes setMemberModel actions and resolves persisted member model overrides across turns", () => {
+    const action = decodeAction({
+      runId: "run-1",
+      turn: 2,
+      action: {
+        _tag: "setMemberModel",
+        member: 1,
+        model: "  gemini-3.1-pro  ",
+        options: [{ id: "thinkingLevel", value: "high" }],
+      },
+    });
+    expect(action.action).toEqual({
+      _tag: "setMemberModel",
+      member: 1,
+      model: "gemini-3.1-pro",
+      options: [{ id: "thinkingLevel", value: "high" }],
+    });
+
+    const participants = [
+      {
+        name: "Codex",
+        instanceId: ProviderInstanceId.make("inst-codex"),
+        model: "gpt-5.4",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+      {
+        name: "Gemini",
+        instanceId: ProviderInstanceId.make("inst-gemini"),
+        model: "gemini-3.2-flash",
+        options: [{ id: "thinkingLevel", value: "low" }],
+      },
+    ];
+    const turn1Message = decodeMessage({
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      question: "Turn 1",
+      models: [
+        { model: "gpt-5.4", options: [{ id: "reasoningEffort", value: "high" }] },
+        { model: "gemini-3.2-flash", options: [{ id: "thinkingLevel", value: "medium" }] },
+      ],
+    });
+
+    // Override recorded after turn 1 wins even when open wait step `message-2` precedes it in steps order,
+    // and omitting options clears stale options from turn 1.
+    const afterOverride = resolveDiscussionMemberModels(participants, [
+      { name: discussionMessageStep(1), status: "completed", result: turn1Message },
+      { name: discussionMessageStep(2), status: "running", result: null },
+      {
+        name: discussionMemberModelStep(0),
+        status: "completed",
+        result: {
+          member: 1,
+          model: "gemini-3.1-pro",
+          options: [{ id: "thinkingLevel", value: "high" }],
+          afterTurn: 1,
+        },
+      },
+      {
+        name: discussionMemberModelStep(1),
+        status: "completed",
+        result: {
+          member: 0,
+          model: "gpt-5.4-mini",
+          afterTurn: 1,
+        },
+      },
+      {
+        name: discussionMemberModelStep(2),
+        status: "failed",
+        result: {
+          member: 1,
+          model: "broken-model",
+          afterTurn: 1,
+        },
+      },
+    ]);
+    expect(afterOverride.latestMessageTurn).toBe(1);
+    expect(afterOverride.nextStepSeq).toBe(3);
+    expect(afterOverride.selections).toEqual([
+      {
+        instanceId: ProviderInstanceId.make("inst-codex"),
+        model: "gpt-5.4-mini",
+      },
+      {
+        instanceId: ProviderInstanceId.make("inst-gemini"),
+        model: "gemini-3.1-pro",
+        options: [{ id: "thinkingLevel", value: "high" }],
+      },
+    ]);
+
+    // A later completed turn (`message-2`) supersedes earlier `afterTurn: 1` overrides.
+    const turn2Message = decodeMessage({
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: true,
+      quotes: [],
+      question: "Turn 2",
+      models: [
+        { model: "gpt-5.4-mini" },
+        { model: "gemini-4-carbon", options: [{ id: "thinkingLevel", value: "high" }] },
+      ],
+    });
+    const afterTurn2 = resolveDiscussionMemberModels(participants, [
+      { name: discussionMessageStep(1), status: "completed", result: turn1Message },
+      { name: discussionMessageStep(2), status: "completed", result: turn2Message },
+      {
+        name: discussionMemberModelStep(0),
+        status: "completed",
+        result: {
+          member: 1,
+          model: "gemini-3.1-pro",
+          options: [{ id: "thinkingLevel", value: "high" }],
+          afterTurn: 1,
+        },
+      },
+    ]);
+    expect(afterTurn2.latestMessageTurn).toBe(2);
+    expect(afterTurn2.selections[1]).toEqual({
+      instanceId: ProviderInstanceId.make("inst-gemini"),
+      model: "gemini-4-carbon",
+      options: [{ id: "thinkingLevel", value: "high" }],
+    });
   });
 });

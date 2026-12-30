@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   appendMissingStageVerdictBlockers,
+  buildDiscussionHandoffSeed,
   canConfirmDiscussionImplementationMerge,
   canConfirmDiscussionWorktreeCleanup,
   canUseDiscussionSwarmToggle,
@@ -20,6 +21,7 @@ import {
   discussionBranchContext,
   discussionBranchSummaries,
   discussionDisplayTitle,
+  discussionHandoffBranchWarning,
   discussionIndependentPriorRoundCount,
   discussionInheritedContextCounts,
   discussionInput,
@@ -39,11 +41,13 @@ import {
   discussionViewItems,
   formatDiscussionStageReviewReason,
   formatDiscussionStageReviewStage,
+  hasDiscussionHandoffText,
   hasDiscussionReviewAfterFailedStageReview,
   isDiscussionAutopilotActive,
   isDiscussionPublicTurn,
   isDiscussionTurnRunning,
   nextDiscussionMemberName,
+  resolveDiscussionHandoffBase,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionMemberDelivery,
   resolveDiscussionMemberMemoryEligibility,
@@ -54,6 +58,7 @@ import {
   resolveNewDiscussionProjects,
   resolveStageReviewReplyProgress,
   shouldShowDiscussionScrollToBottom,
+  type DiscussionHandoffSeed,
   type DiscussionLinkableImplementation,
   type DiscussionMemberMemoryEligibility,
   type DiscussionStageReviewRearmPlan,
@@ -72,6 +77,8 @@ import {
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/state/threads";
 import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
+import { discussionHandoffReferences } from "@t3tools/shared/composerContextReferences";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { ThreadId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { VcsImplementationStatusItem } from "@t3tools/contracts/git";
@@ -88,6 +95,7 @@ import {
   isDiscussionArchived,
   isDiscussionPinned,
   isDiscussionValidReplyText,
+  resolveDiscussionMemberModels,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
   type DiscussionStageReviewRecord,
@@ -100,6 +108,7 @@ import {
   StackActions,
   useFocusEffect,
   useNavigation,
+  useRoute,
   type StaticScreenProps,
 } from "@react-navigation/native";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -388,7 +397,9 @@ function DiscussionNewView(props: {
   readonly projectId?: string;
   readonly initialBaseRef?: string;
   readonly sourceThreadId?: ThreadId;
+  readonly handoff?: DiscussionHandoffSeed | undefined;
 }) {
+  const { handoff } = props;
   const gt = useGT();
   const m = useMessages();
   const navigation = useNavigation();
@@ -407,7 +418,7 @@ function DiscussionNewView(props: {
     reportFailure: false,
   });
 
-  const ownerKey = `new:${props.environmentId}:${props.projectId ?? props.sourceThreadId ?? ""}`;
+  const ownerKey = `new:${useRoute().key}`;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clear orphaned model picker sessions when leaving the new-discussion setup screen.
   useEffect(() => {
     return () => {
@@ -519,8 +530,24 @@ function DiscussionNewView(props: {
     sourceThreadProjectId: sourceProjectId,
     sourceThreadWorktreePath,
   });
+  const worktreeStatus = useEnvironmentQuery(
+    handoff?.worktreePath && project
+      ? vcsEnvironment.status({
+          environmentId: props.environmentId,
+          input: { cwd: handoff.worktreePath, includeRemote: false, omitWorkingTreeFiles: true },
+        })
+      : null,
+  );
+  const worktree = worktreeStatus.error ? null : worktreeStatus.data;
+  const useProjectHead =
+    !handoff?.worktreePath ||
+    (!worktreeStatus.isPending && !normalizeBaseRefSha(worktree?.headSha));
   const vcsStatus = useEnvironmentQuery(
-    explicitBaseRef === null && baseRefCwd && !isResolvingSourceWorktree && !sourceWorktreeFailed
+    useProjectHead &&
+      explicitBaseRef === null &&
+      baseRefCwd &&
+      !isResolvingSourceWorktree &&
+      !sourceWorktreeFailed
       ? vcsEnvironment.status({
           environmentId: props.environmentId,
           input: {
@@ -531,9 +558,14 @@ function DiscussionNewView(props: {
         })
       : null,
   );
+  const handoffBase = handoff
+    ? resolveDiscussionHandoffBase(handoff, worktree, useProjectHead ? vcsStatus.data : null)
+    : null;
   const effectiveBaseRef = sourceWorktreeFailed
     ? null
-    : (explicitBaseRef ?? normalizeBaseRefSha(vcsStatus.data?.headSha ?? null));
+    : (handoffBase?.baseRef ?? explicitBaseRef ?? normalizeBaseRefSha(vcsStatus.data?.headSha));
+  const resolvingBase =
+    isResolvingSourceWorktree || worktreeStatus.isPending || vcsStatus.isPending;
 
   const effectiveCwd = baseRefCwd ?? project?.workspaceRoot ?? null;
   const serverConfig = serverConfigForCwd(rawConfig, effectiveCwd);
@@ -553,14 +585,20 @@ function DiscussionNewView(props: {
     readonly summaryModel: ModelSelection | null;
   } | null>(null);
   const [customDraftMembers, setCustomDraftMembers] =
-    useState<ReadonlyArray<DraftDiscussionMember> | null>(null);
+    useState<ReadonlyArray<DraftDiscussionMember> | null>(
+      () =>
+        handoff?.selections.map((selection, index) => ({
+          draftId: `handoff:${index}`,
+          selection,
+        })) ?? null,
+    );
   const [customSummaryModel, setCustomSummaryModel] = useState<ModelSelection | null | undefined>(
-    undefined,
+    handoff?.summaryModel,
   );
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Hydrate the last-used discussion lineup from local preferences once available models resolve.
   useEffect(() => {
-    if (!serverConfig) return;
+    if (handoff || !serverConfig) return;
     const availableModelOptions = buildModelOptions(
       serverConfig,
       null,
@@ -587,7 +625,7 @@ function DiscussionNewView(props: {
     return () => {
       cancelled = true;
     };
-  }, [lineupScopeKey, project?.id, props.environmentId, serverConfig]);
+  }, [handoff, lineupScopeKey, project?.id, props.environmentId, serverConfig]);
 
   const activeSavedLineup = loadedSavedLineup?.key === lineupScopeKey ? loadedSavedLineup : null;
   const baseDraftMembers = activeSavedLineup?.selections ?? defaultDraftMembers;
@@ -601,15 +639,19 @@ function DiscussionNewView(props: {
 
   const [prompt, setPrompt] = useState("");
   const [pinnedMention, setPinnedMention] = useState<DraftMentionPin | null>(null);
-  const [responseMode, setResponseMode] = useState<DiscussionResponseMode>("free");
-  const [followUps, setFollowUps] = useState(3);
-  const [autoSummarize, setAutoSummarize] = useState(false);
-  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>("approval-required");
+  const [responseMode, setResponseMode] = useState<DiscussionResponseMode>(
+    handoff?.responseMode ?? "free",
+  );
+  const [followUps, setFollowUps] = useState(handoff?.followUps ?? 3);
+  const [autoSummarize, setAutoSummarize] = useState(handoff?.autoSummarize ?? false);
+  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
+    handoff?.runtimeMode ?? "approval-required",
+  );
   const [optionsSheetOpen, setOptionsSheetOpen] = useState(false);
   const [referencePickerOpen, setReferencePickerOpen] = useState(false);
   const [selectedReferences, setSelectedReferences] = useState<
     ReadonlyArray<DiscussionConversationReference>
-  >([]);
+  >(() => (handoff ? [handoff.discussion, ...(handoff.thread ? [handoff.thread] : [])] : []));
   const pickerThreadShells = useVisibleThreadShells(referencePickerOpen);
   const pickerDiscussions = useMemo(
     () =>
@@ -795,7 +837,7 @@ function DiscussionNewView(props: {
         : sourceWorktreeFailed
           ? gt`Could not load the source thread to determine its Git branch. Retry before starting.`
           : effectiveBaseRef === null
-            ? isResolvingSourceWorktree || vcsStatus.isPending
+            ? resolvingBase
               ? gt`Reading Git base commit…`
               : gt`Open a Git project with at least one commit.`
             : runtimeModeState.denialReason !== null
@@ -816,6 +858,7 @@ function DiscussionNewView(props: {
     const trimmed = prompt.trim();
     if (
       !trimmed ||
+      (handoff && !hasDiscussionHandoffText(trimmed)) ||
       busy ||
       !project ||
       sourceWorktreeFailed ||
@@ -862,7 +905,12 @@ function DiscussionNewView(props: {
       return;
     }
 
-    const payloadKey = JSON.stringify([initial, routing]);
+    const discussion = {
+      ...initial,
+      chat: routing,
+      ...(handoffBase ? { handoff: handoffBase.handoff } : {}),
+    };
+    const payloadKey = JSON.stringify(discussion);
     const idempotencyKey =
       attemptRef.current?.payload === payloadKey ? attemptRef.current.id : uuidv4();
     attemptRef.current = { payload: payloadKey, id: idempotencyKey };
@@ -873,7 +921,7 @@ function DiscussionNewView(props: {
       environmentId: props.environmentId,
       input: {
         idempotencyKey,
-        discussion: { ...initial, chat: routing },
+        discussion,
       },
     });
     setBusy(false);
@@ -906,8 +954,8 @@ function DiscussionNewView(props: {
         : !hasExplicitTarget
           ? gt`Choose a project with Workflows enabled.`
           : null
-      : effectiveBaseRef === null && !sourceWorktreeFailed
-        ? isResolvingSourceWorktree || vcsStatus.isPending
+      : effectiveBaseRef === null && !sourceWorktreeFailed && !handoff
+        ? resolvingBase
           ? gt`Resolving Git base commit…`
           : gt`Requires a Git repository with at least one commit.`
         : null;
@@ -1103,6 +1151,9 @@ function DiscussionNewView(props: {
               allMembers={previewMembers}
               queuedMessage={null}
               canStop={false}
+              handoffBase={
+                handoffBase && handoff ? { ...handoffBase, running: handoff.running } : null
+              }
               selectedReferences={selectedReferences}
               onRemoveReference={(contextId) =>
                 setSelectedReferences((current) =>
@@ -1184,6 +1235,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const projects = useProjects();
   const rawConfig = useEnvironmentServerConfig(environmentId);
   const canUpdate = useAtomValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId));
+  const canStartDiscussion = useAtomValue(
+    serverEnvironment.startDiscussion.permissionAtom(environmentId),
+  );
   const canDeleteThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canStartDiscussionImplementation = useAtomValue(
     serverEnvironment.startDiscussionImplementation.permissionAtom(environmentId),
@@ -1255,6 +1309,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     [data?.steps, implThreadsById],
   );
   const hasLiveImplementation = resolvedImplementations.continueCandidates.length > 0;
+  const handoffReferences = discussionHandoffReferences(input);
   const stagedReview = useStagedDiscussionReview(environmentId, runId);
   const requestedPublicFocus = useRequestedDiscussionPublicFocus(environmentId, runId);
 
@@ -1359,8 +1414,20 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, runtimeMode: next }));
 
   const draftsByScope = useDiscussionDraftsForRun(environmentId, runId);
+  const [pendingMemberModels, setPendingMemberModels] = useState<
+    ReadonlyMap<
+      number,
+      {
+        readonly runKey: string;
+        readonly id: number;
+        readonly value: ModelSelection;
+        readonly expectedStepSeq: number;
+      }
+    >
+  >(() => new Map());
+  const nextMemberModelRequestIdRef = useRef(0);
   const [memberSelectionOverrides, setMemberSelectionOverrides] = useState<
-    ReadonlyMap<number, ModelSelection>
+    ReadonlyMap<number, { readonly runKey: string; readonly value: ModelSelection }>
   >(() => new Map());
   const [independentTabByTurn, setIndependentTabByTurn] = useState<
     Readonly<Record<number, DiscussionIndependentTabSelection>>
@@ -1424,14 +1491,14 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         })),
     [live.data?.runs, environmentId],
   );
-  const [implementDraft, setImplementDraft] = useState<DiscussionImplementDraft | null>(null);
+  const [rawImplementDraft, setImplementDraft] = useState<DiscussionImplementDraft | null>(null);
   const [implementSheetOpen, setImplementSheetOpen] = useState(false);
   const [loadingImplementTurn, setLoadingImplementTurn] = useState(false);
   const [implementSubmitting, setImplementSubmitting] = useState(false);
   const [implementError, setImplementError] = useState<string | null>(null);
   const [startBranchSearchQuery, setStartBranchSearchQuery] = useState("");
   const debouncedStartBranchSearchQuery = useDebouncedValue(startBranchSearchQuery.trim(), 150);
-  const [autopilotDraft, setAutopilotDraft] = useState<DiscussionAutopilotDraft | null>(null);
+  const [rawAutopilotDraft, setAutopilotDraft] = useState<DiscussionAutopilotDraft | null>(null);
   const [autopilotSheetOpen, setAutopilotSheetOpen] = useState(false);
   const [autopilotSheetForceNew, setAutopilotSheetForceNew] = useState(false);
   const [autopilotStoppedReplaceId, setAutopilotStoppedReplaceId] = useState<string | null>(null);
@@ -1623,29 +1690,34 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     }
   }
 
+  const supportsDiscussionMemberModelUpdates =
+    serverConfig?.environment.capabilities.discussionMemberModelUpdates === true;
+  const serverMemberModelResolution =
+    roster && data ? resolveDiscussionMemberModels(roster.participants, data.steps) : null;
+  const serverMemberModelStepSeq = serverMemberModelResolution?.nextStepSeq ?? 0;
   const selections: ReadonlyArray<ModelSelection> = roster
     ? roster.participants.map((participant, index) => {
-        const override = memberSelectionOverrides.get(index);
-        if (override) {
-          return {
-            instanceId: participant.instanceId,
-            model: override.model,
-            ...(override.options ? { options: override.options } : {}),
-          };
+        const pending = pendingMemberModels.get(index);
+        if (
+          pending !== undefined &&
+          pending.runKey === runKey &&
+          serverMemberModelStepSeq < pending.expectedStepSeq
+        ) {
+          return pending.value;
         }
-        const latestModel = latest?.models[index];
-        if (latestModel) {
-          return {
-            instanceId: participant.instanceId,
-            model: latestModel.model,
-            ...(latestModel.options ? { options: latestModel.options } : {}),
-          };
+        const legacyOverride = !supportsDiscussionMemberModelUpdates
+          ? memberSelectionOverrides.get(index)
+          : undefined;
+        if (legacyOverride !== undefined && legacyOverride.runKey === runKey) {
+          return legacyOverride.value;
         }
-        return {
-          instanceId: participant.instanceId,
-          model: participant.model,
-          ...(participant.options ? { options: participant.options } : {}),
-        };
+        return (
+          serverMemberModelResolution?.selections[index] ?? {
+            instanceId: participant.instanceId,
+            model: participant.model,
+            ...(participant.options ? { options: participant.options } : {}),
+          }
+        );
       })
     : [];
 
@@ -1764,7 +1836,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             ? gt`Updating members…`
             : gt`Wait for the current round to finish before changing members.`;
   const canEditSummaryModel = !ended && run?.status !== "paused" && canUpdate;
-  const canEditModels = !ended && canUpdate;
+  const canEditModels = !ended && run?.status !== "paused" && canUpdate;
   const supportsDiscussionMemberFork =
     serverConfig?.environment.capabilities.discussionMemberFork === true;
   const supportsDiscussionStageReview =
@@ -1804,46 +1876,55 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     shouldPreflightAutopilotResume && autopilotResumePreflightQuery.data
       ? autopilotResumePreflightQuery.data
       : null;
-  const shouldPreviewImplementationStart = Boolean(
-    run &&
-    input &&
-    ((implementSheetOpen &&
-      implementDraft !== null &&
-      implementDraft.mode === "new" &&
-      implementDraft.workspaceMode === "worktree") ||
-      (autopilotSheetOpen &&
-        autopilotDraft !== null &&
-        (autopilotSheetForceNew || !isDiscussionAutopilotActive(autopilotRecord)) &&
-        !(supportsDiscussionAutopilotContinue && autopilotDraft.targetMode === "continue") &&
-        autopilotDraft.workspace === "worktree")),
-  );
-  const selectedStartBranchForPreview =
+  const previewDraft =
     implementSheetOpen &&
-    implementDraft !== null &&
-    implementDraft.mode === "new" &&
-    implementDraft.workspaceMode === "worktree"
-      ? implementDraft.startBranch
+    rawImplementDraft?.mode === "new" &&
+    rawImplementDraft.workspaceMode === "worktree"
+      ? rawImplementDraft
       : autopilotSheetOpen &&
-          autopilotDraft !== null &&
+          rawAutopilotDraft?.workspace === "worktree" &&
           (autopilotSheetForceNew || !isDiscussionAutopilotActive(autopilotRecord)) &&
-          !(supportsDiscussionAutopilotContinue && autopilotDraft.targetMode === "continue") &&
-          autopilotDraft.workspace === "worktree"
-        ? autopilotDraft.startBranch
+          !(supportsDiscussionAutopilotContinue && rawAutopilotDraft.targetMode === "continue")
+        ? rawAutopilotDraft
         : null;
-  const implementationStartPointQuery = useEnvironmentQuery(
+  const shouldPreviewImplementationStart = Boolean(run && input && previewDraft);
+  const requestedBranch = previewDraft?.startBranch ?? null;
+  const requestedStartQuery = useEnvironmentQuery(
     shouldPreviewImplementationStart && run && input
       ? serverEnvironment.discussionImplementationStartPoint({
           environmentId,
           input: {
             project: input.project,
             runId: run.runId,
-            ...(selectedStartBranchForPreview !== null
-              ? { baseRef: selectedStartBranchForPreview }
-              : {}),
+            ...(requestedBranch !== null ? { baseRef: requestedBranch } : {}),
           },
         })
       : null,
   );
+  const handoffBranchWarning = discussionHandoffBranchWarning(
+    input,
+    requestedBranch,
+    requestedStartQuery.successResult?.value,
+  );
+  const useDefaultStart = handoffBranchWarning === "unavailable";
+  const defaultStartQuery = useEnvironmentQuery(
+    useDefaultStart && run && input
+      ? serverEnvironment.discussionImplementationStartPoint({
+          environmentId,
+          input: { project: input.project, runId: run.runId },
+        })
+      : null,
+  );
+  const implementationStartPointQuery = useDefaultStart ? defaultStartQuery : requestedStartQuery;
+  const selectedStartBranchForPreview = useDefaultStart ? null : requestedBranch;
+  const implementDraft =
+    useDefaultStart && implementSheetOpen && rawImplementDraft
+      ? { ...rawImplementDraft, startBranch: null }
+      : rawImplementDraft;
+  const autopilotDraft =
+    useDefaultStart && autopilotSheetOpen && rawAutopilotDraft
+      ? { ...rawAutopilotDraft, startBranch: null }
+      : rawAutopilotDraft;
   const implementationStartPointPreview =
     shouldPreviewImplementationStart && implementationStartPointQuery.data
       ? implementationStartPointQuery.data
@@ -3451,6 +3532,74 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     refreshDiscussionDetail();
   };
 
+  const handleSetMemberModel = async (
+    memberIndex: number,
+    nextSelection: ModelSelection,
+    previousSelection = selections[memberIndex],
+  ) => {
+    const normalizedNext: ModelSelection = {
+      instanceId: nextSelection.instanceId,
+      model: nextSelection.model,
+      ...(nextSelection.options?.length ? { options: nextSelection.options } : {}),
+    };
+    if (previousSelection && modelSelectionsEqual(previousSelection, normalizedNext)) return;
+    if (!supportsDiscussionMemberModelUpdates) {
+      setMemberSelectionOverrides((previous) => {
+        const next = new Map(previous);
+        next.set(memberIndex, { runKey, value: normalizedNext });
+        return next;
+      });
+      return;
+    }
+    if (!run || !canEditModels) return;
+    const targetRunKey = runKey;
+    const requestId = (nextMemberModelRequestIdRef.current += 1);
+    setPendingMemberModels((previous) => {
+      let maxPendingSeq = serverMemberModelStepSeq;
+      for (const entry of previous.values()) {
+        if (entry.runKey === targetRunKey && serverMemberModelStepSeq < entry.expectedStepSeq) {
+          maxPendingSeq = Math.max(maxPendingSeq, entry.expectedStepSeq);
+        }
+      }
+      const next = new Map(previous);
+      next.set(memberIndex, {
+        runKey: targetRunKey,
+        id: requestId,
+        value: normalizedNext,
+        expectedStepSeq: maxPendingSeq + 1,
+      });
+      return next;
+    });
+    setError(null);
+    const result = await updateDiscussion({
+      environmentId,
+      input: {
+        runId: run.runId,
+        turn,
+        action: {
+          _tag: "setMemberModel",
+          member: memberIndex,
+          model: normalizedNext.model,
+          ...(normalizedNext.options?.length ? { options: normalizedNext.options } : {}),
+        },
+      },
+    });
+    if (result._tag === "Failure") {
+      setPendingMemberModels((previous) => {
+        const current = previous.get(memberIndex);
+        if (!current || current.id !== requestId) return previous;
+        const next = new Map(previous);
+        next.delete(memberIndex);
+        return next;
+      });
+      if (!isAtomCommandInterrupted(result)) {
+        setError(formatEnvironmentQueryError(result.cause, m));
+      }
+      return;
+    }
+    refreshDiscussionDetail();
+  };
+
   const openPickerAfterClosingSheet = (open: () => void) => {
     setSheetOpen(false);
     scheduleDiscussionModelPicker(ownerKey, open);
@@ -3460,6 +3609,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     const member = members[memberIndex];
     const currentSelection = selections[memberIndex];
     if (!member || !currentSelection) return;
+    let latestSelection = currentSelection;
     const launch = () => {
       openDiscussionModelPicker(navigation, {
         ownerKey,
@@ -3472,27 +3622,22 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         runtimeMode: effectiveRuntimeMode,
         onSelectModel: (selection) => {
           if (selection.instanceId !== member.instanceId) return;
-          setMemberSelectionOverrides((previous) => {
-            const next = new Map(previous);
-            next.set(memberIndex, {
-              instanceId: member.instanceId,
-              model: selection.model,
-              ...(selection.options?.length ? { options: selection.options } : {}),
-            });
-            return next;
-          });
+          const previousSelection = latestSelection;
+          latestSelection = {
+            instanceId: member.instanceId,
+            model: selection.model,
+            ...(selection.options?.length ? { options: selection.options } : {}),
+          };
+          void handleSetMemberModel(memberIndex, latestSelection, previousSelection);
         },
         onUpdateOptionSelections: (options: ReadonlyArray<ProviderOptionSelection>) => {
-          setMemberSelectionOverrides((previous) => {
-            const next = new Map(previous);
-            const existing = previous.get(memberIndex) ?? currentSelection;
-            next.set(memberIndex, {
-              instanceId: member.instanceId,
-              model: existing.model,
-              ...(options.length > 0 ? { options } : {}),
-            });
-            return next;
-          });
+          const previousSelection = latestSelection;
+          latestSelection = {
+            instanceId: member.instanceId,
+            model: latestSelection.model,
+            ...(options.length > 0 ? { options } : {}),
+          };
+          void handleSetMemberModel(memberIndex, latestSelection, previousSelection);
         },
         onUpdateRuntimeMode: setRuntimeMode,
       });
@@ -3706,7 +3851,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       selectedMemberIndex: defaults.selectedMemberIndex,
       customModelSelection: null,
       workspaceMode: "worktree",
-      startBranch: null,
+      startBranch: input?.handoff?.sourceBranch ?? null,
+      includeHandoffReferences: handoffReferences.length > 0 ? true : null,
       inheritMemberMemory: true,
       useSwarm: false,
       stageReviewEnabled: false,
@@ -3773,7 +3919,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       selectedMemberIndex: initialMemberIndex,
       customModelSelection: initialMemberIndex === null ? (prev?.modelSelection ?? null) : null,
       workspace: prev?.workspace ?? "worktree",
-      startBranch: null,
+      startBranch: input.handoff?.sourceBranch ?? null,
+      includeHandoffReferences: handoffReferences.length > 0 ? true : null,
       runtimeMode:
         prev?.runtimeMode ??
         projectDefaults.projectSettings.settings.defaultRuntimeMode ??
@@ -3781,6 +3928,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       inheritMemberMemory: prev?.inheritMemberMemory ?? true,
       followUps: prev?.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
       useSwarm: prev?.useSwarm === true,
+      pauseAfterStagePass: autopilotRecord?.pauseAfterStagePass ?? false,
       pauseRule: autopilotRecord?.pauseRule ?? "",
     });
     setAutopilotError(null);
@@ -3904,6 +4052,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           inheritMemberMemory: false,
           followUps: autopilotDraft.followUps,
         },
+        pauseAfterStagePass: autopilotDraft.pauseAfterStagePass,
         pauseRule: autopilotDraft.pauseRule,
         resolve: m,
       });
@@ -3983,8 +4132,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           memberIndex !== null &&
           autopilotDraft.inheritMemberMemory,
         followUps: autopilotDraft.followUps,
+        ...(autopilotDraft.includeHandoffReferences ? { includeHandoffReferences: true } : {}),
         ...(useSwarm ? { useSwarm: true } : {}),
       },
+      pauseAfterStagePass: autopilotDraft.pauseAfterStagePass,
       pauseRule: autopilotDraft.pauseRule,
       resolve: m,
     });
@@ -4009,6 +4160,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       const result = await updateDiscussionAutopilotRule({
         environmentId,
         runId: run.runId,
+        pauseAfterStagePass: autopilotDraft.pauseAfterStagePass,
         pauseRule: trimmed ? trimmed : null,
         resolve: m,
       });
@@ -4075,6 +4227,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       environmentId,
       runId: run.runId,
       idempotencyKey: autopilotDraft.idempotencyKey,
+      pauseAfterStagePass: autopilotDraft.pauseAfterStagePass,
       pauseRule: trimmed ? trimmed : null,
       expectedAutopilotId,
       expectedPausedSeq,
@@ -4588,6 +4741,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         discussionTitle: publicDiscussionTitle,
         brief: implementDraft.brief,
         summaryMarkdown,
+        ...(implementDraft.includeHandoffReferences ? { handoffReferences } : {}),
         modelSelection,
         runtimeMode: implRuntimeMode,
         driverKind,
@@ -5290,6 +5444,37 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   }
 
   const roomMenuItems: AppBarMenuItem[] = [];
+  if (canStartDiscussion && run && project && roster && input?.mode === "chat") {
+    roomMenuItems.push({
+      id: "handoff",
+      title: gt`Hand off to new discussion`,
+      icon: "bubble.left.and.bubble.right",
+      onPress: () => {
+        void Haptics.selectionAsync();
+        navigation.dispatch(
+          StackActions.push("Discussion", {
+            mode: "new",
+            environmentId,
+            projectId: project.id,
+            handoff: buildDiscussionHandoffSeed({
+              environmentId,
+              projectId: project.id,
+              runId: run.runId,
+              title: publicDiscussionTitle,
+              implementations: resolvedImplementations,
+              activeMembers,
+              selections,
+              summaryModel,
+              runtimeMode: effectiveRuntimeMode,
+              responseMode,
+              followUps,
+              autoSummarize,
+            }),
+          } satisfies DiscussionRouteParams),
+        );
+      },
+    });
+  }
   if (run) {
     roomMenuItems.push({
       id: "copy-link",
@@ -7272,6 +7457,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                           </View>
                         ) : null}
 
+                        {autopilotRecord.pauseAfterStagePass ? (
+                          <Text className="text-2xs text-foreground-muted">
+                            {gt`Pause before starting the next stage`}
+                          </Text>
+                        ) : null}
+
                         {autopilotRecord.pauseRule ? (
                           <Text
                             className={`text-2xs ${
@@ -7282,7 +7473,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                           >
                             {gt`Pause rule: ${{ rule: autopilotRecord.pauseRule }}`}
                           </Text>
-                        ) : autopilotDisplay.canEditRule ? (
+                        ) : autopilotDisplay.canEditRule && !autopilotRecord.pauseAfterStagePass ? (
                           <Text
                             className={`text-2xs ${
                               autopilotDisplay.tone === "warning"
@@ -7801,6 +7992,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 startPointPreview={implementationStartPointPreview}
                 startPointPreviewLoading={implementationStartPointLoading}
                 startPointPreviewError={implementationStartPointError}
+                handoffBranchWarning={handoffBranchWarning}
                 forceStartNew={autopilotSheetForceNew}
                 supportsContinue={supportsDiscussionAutopilotContinue}
                 existingThreadBranch={
@@ -7894,6 +8086,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 startPointPreview={implementationStartPointPreview}
                 startPointPreviewLoading={implementationStartPointLoading}
                 startPointPreviewError={implementationStartPointError}
+                handoffBranchWarning={handoffBranchWarning}
                 submitting={implementSubmitting}
                 error={implementError}
                 pendingLinkThreadId={
@@ -8000,9 +8193,19 @@ export function DiscussionRoomRouteScreen({ route }: StaticScreenProps<Discussio
     );
   }
 
+  const handoff = route.params.handoff;
   return (
     <DiscussionNewView
-      key={`${validated.environmentId}:new:${validated.projectId ?? ""}:${validated.sourceThreadId ?? ""}`}
+      key={`${validated.environmentId}:new:${validated.projectId ?? ""}:${validated.sourceThreadId ?? ""}:${handoff?.draftId ?? ""}`}
+      handoff={
+        validated.mode === "new" &&
+        handoff?.discussion?.environmentId === validated.environmentId &&
+        handoff.projectId === validated.projectId &&
+        !validated.sourceThreadId &&
+        !validated.baseRef
+          ? handoff
+          : undefined
+      }
       environmentId={validated.environmentId}
       projectId={validated.projectId}
       initialBaseRef={validated.baseRef}

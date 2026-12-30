@@ -100,7 +100,6 @@ import {
 } from "@t3tools/contracts/threadPullRequest";
 import { DISCUSSION_WORKFLOW } from "@t3tools/contracts/workflow";
 import {
-  hasIndependentRunOrUserSteerSinceAnchor,
   latestExecutedRun,
   latestRootProviderFailure,
   orchestrationV2WorktreePending,
@@ -9626,23 +9625,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "requireIdleAfterRun is reserved for server-initiated immediate dispatches.",
         });
       }
-      const latestRunForGuard = latestStartedRun(projection.runs);
-      if (
-        latestRunForGuard !== undefined &&
-        (yield* isCheckpointCapturePendingOrFail(command, latestRunForGuard))
-      ) {
+      const anchor = latestExecutedRun(projection.runs);
+      if (anchor !== null && (yield* isCheckpointCapturePendingOrFail(command, anchor))) {
         return yield* new OrchestratorRequireIdleReadError({
           commandId: command.commandId,
           commandType: command.type,
           threadId: command.threadId,
-          cause: new Error(`Checkpoint capture for run ${latestRunForGuard.id} is still settling.`),
+          cause: new Error(`Checkpoint capture for run ${anchor.id} is still settling.`),
         });
       }
-      const anchor = projection.runs.find((run) => run.id === guard.afterRunId);
-      const implementationAnchor =
-        guard.implementationRunId === undefined
-          ? anchor
-          : projection.runs.find((run) => run.id === guard.implementationRunId);
       const hasBusyOrQueuedRun =
         projection.runs.some(
           (run) =>
@@ -9654,18 +9645,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.providerThreads.some((thread) =>
           backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
         );
-      const hasInterferenceSinceAnchor =
-        anchor !== undefined &&
-        hasIndependentRunOrUserSteerSinceAnchor({
-          runs: projection.runs,
-          messages: projection.messages,
-          turnItems: projection.turnItems,
-          implementationRunId: guard.implementationRunId ?? guard.afterRunId,
-          settledRunId: guard.afterRunId,
-          ...(guard.allowTerminalNonCompletedAnchor === true
-            ? { allowTerminalNonCompletedAnchor: true }
-            : {}),
-        });
       const hasPendingUserMessage = projection.messages.some(
         (message) =>
           message.role === "user" && message.runId === null && message.id !== command.messageId,
@@ -9674,7 +9653,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (request) => request.status === "pending",
       );
       const anchorSettledForGuard =
-        anchor !== undefined &&
+        anchor?.id === guard.afterRunId &&
         (anchor.status === "completed" ||
           (guard.allowTerminalNonCompletedAnchor === true &&
             (anchor.status === "failed" ||
@@ -9683,9 +9662,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const workspaceHeld = yield* worktreeSetupTracker.workspaceIsHeld(command.threadId);
       if (
         !anchorSettledForGuard ||
-        implementationAnchor === undefined ||
         hasBusyOrQueuedRun ||
-        hasInterferenceSinceAnchor ||
         hasPendingUserMessage ||
         hasPendingRequest ||
         workspaceHeld ||

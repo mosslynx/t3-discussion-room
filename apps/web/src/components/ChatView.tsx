@@ -413,6 +413,11 @@ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
 import { DiscussionTitle } from "./chat/DiscussionChat";
+import { prepareDiscussionHandoffDraft } from "./chat/discussionLoopState";
+import {
+  resolveDiscussionHandoffBase,
+  type DiscussionHandoffSeed,
+} from "@t3tools/client-runtime/discussion";
 import { DiscussionRoomSidebarHost } from "./chat/DiscussionRoomSidebarHost";
 import {
   DISCUSSION_NEW_PARAM,
@@ -705,6 +710,7 @@ export default function ChatView(props: ChatViewProps) {
     readonly threadKey: string;
     readonly runId: string | null;
     readonly draft: DiscussionState["draft"];
+    readonly handoff?: DiscussionHandoffSeed | undefined;
     readonly backgroundOpen: boolean;
     readonly inheritThreadBaseRef: boolean;
   } | null>(null);
@@ -717,6 +723,7 @@ export default function ChatView(props: ChatViewProps) {
   );
   const discussionControls = useRef<DiscussionHandle>(null);
   const routeDiscussionParam = useRouteDiscussionParam(routeKind, environmentId, threadId, draftId);
+  const routeHandoff = useLocation({ select: (location) => location.state.discussionHandoff });
   const routeDiscussionSourceParam = useRouteDiscussionSourceParam(
     routeKind,
     environmentId,
@@ -1425,11 +1432,20 @@ export default function ChatView(props: ChatViewProps) {
       urlRunId === null &&
       routeKind === "server" &&
       routeDiscussionSourceParam === DISCUSSION_THREAD_SOURCE_PARAM;
+    const handoff =
+      urlRunId === null &&
+      routeHandoff?.discussion.environmentId === environmentId &&
+      routeHandoff.projectId === activeProject?.id
+        ? routeHandoff
+        : undefined;
     const retainedDraft =
-      currentDiscussion && currentDiscussion.runId === urlRunId ? currentDiscussion.draft : null;
+      currentDiscussion && currentDiscussion.runId === urlRunId && !handoff
+        ? currentDiscussion.draft
+        : null;
     if (
       currentDiscussion === null ||
       currentDiscussion.runId !== urlRunId ||
+      currentDiscussion.handoff !== handoff ||
       currentDiscussion.inheritThreadBaseRef !== urlInheritThreadBaseRef ||
       !currentDiscussion.backgroundOpen
     ) {
@@ -1437,6 +1453,7 @@ export default function ChatView(props: ChatViewProps) {
         threadKey: routeThreadKey,
         runId: urlRunId,
         draft: retainedDraft,
+        handoff,
         backgroundOpen: true,
         inheritThreadBaseRef: urlInheritThreadBaseRef,
       });
@@ -1446,6 +1463,7 @@ export default function ChatView(props: ChatViewProps) {
       open: true,
       runId: urlRunId,
       draft: retainedDraft,
+      handoff,
       inheritThreadBaseRef: urlInheritThreadBaseRef,
     };
   } else if (effectiveDiscussionParam === null) {
@@ -1464,6 +1482,7 @@ export default function ChatView(props: ChatViewProps) {
           open: true,
           runId: currentDiscussion.runId,
           draft: currentDiscussion.draft,
+          handoff: currentDiscussion.handoff,
           inheritThreadBaseRef: currentDiscussion.inheritThreadBaseRef,
         }
       : null;
@@ -1586,13 +1605,16 @@ export default function ChatView(props: ChatViewProps) {
     nextDiscussion: string | null,
     replace = false,
     discussionSource?: DiscussionSourceParam,
+    handoff?: DiscussionHandoffSeed,
   ) => {
+    const state = handoff ? { discussionHandoff: handoff } : {};
     if (routeKind === "draft" && draftId !== null) {
       const search = nextDiscussion === null ? {} : { discussion: nextDiscussion };
       return navigate({
         to: "/draft/$draftId",
         params: { draftId },
         search,
+        state,
         replace,
       });
     }
@@ -1607,6 +1629,7 @@ export default function ChatView(props: ChatViewProps) {
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(routeThreadRef),
       search,
+      state,
       replace,
     });
   };
@@ -2371,12 +2394,34 @@ export default function ChatView(props: ChatViewProps) {
       ? chatGitStatusAtom(discussionProjectGitStatusAtom)
       : NO_CHAT_GIT_STATUS_ATOM,
   );
-  const discussionBaseRef =
+  const discussionStatus =
     discussionBaseRefCwd === null
       ? null
-      : ((discussionProjectGitStatusAtom
-          ? discussionProjectGitStatus?.headSha
-          : gitStatusQuery.data?.headSha) ?? null);
+      : discussionProjectGitStatusAtom
+        ? discussionProjectGitStatus
+        : gitStatusQuery.data;
+  const handoff = openDiscussion?.handoff;
+  const handoffWorktree = useEnvironmentQuery(
+    handoff?.worktreePath
+      ? vcsEnvironment.status({
+          environmentId,
+          input: { cwd: handoff.worktreePath, includeRemote: false, omitWorkingTreeFiles: true },
+        })
+      : null,
+  );
+  const handoffWorktreePending =
+    !!handoff?.worktreePath && !handoffWorktree.error && !handoffWorktree.isSuccess;
+  const handoffBase = handoff
+    ? {
+        ...resolveDiscussionHandoffBase(
+          handoff,
+          handoffWorktree.error ? null : handoffWorktree.data,
+          handoffWorktreePending ? null : discussionStatus,
+        ),
+        pending: handoffWorktreePending || discussionStatus === null,
+      }
+    : undefined;
+  const discussionBaseRef = handoffBase ? handoffBase.baseRef : (discussionStatus?.headSha ?? null);
   // A checkout, reset or pull changes files without a workspace mutation, so Files also keys on
   // Git's HEAD commit, or on its branch from a server that does not send the commit.
   const filesHead = gitStatusQuery.data?.headSha ?? gitStatusQuery.data?.refName ?? null;
@@ -4652,6 +4697,11 @@ export default function ChatView(props: ChatViewProps) {
     serverConfig?.settings.workflowsEnabled
       ? activeProject
       : null;
+  const openHandoff = (seed: DiscussionHandoffSeed) => {
+    prepareDiscussionHandoffDraft(seed);
+    discussionSidebarSlot?.setPeekedDiscussionKey(null);
+    void navigateDiscussionSearch(DISCUSSION_NEW_PARAM, false, undefined, seed);
+  };
   const changeDiscussion = (runId: string | null) => {
     if (!openDiscussion) return;
     discussionSidebarSlot?.setPeekedDiscussionKey(null);
@@ -4845,6 +4895,7 @@ export default function ChatView(props: ChatViewProps) {
           handleNewThread={handleNewThread}
           onOpenProviderSetup={openProviderSetupStable}
           onInvalidDiscussionRoom={handleInvalidDiscussionRoomStable}
+          onHandoff={openHandoff}
         />
       ) : null}
       {embedded ? null : (
@@ -5022,8 +5073,10 @@ export default function ChatView(props: ChatViewProps) {
                   environmentId,
                   project: discussionProject.id,
                   baseRef: discussionBaseRef,
+                  handoffBase,
                   providers: discussionProviderInstanceEntries,
                   onRunChange: changeDiscussion,
+                  onHandoff: openHandoff,
                   findOpen: discussionFindOpen,
                   onFindOpenChange: setDiscussionFindOpenStable,
                   onOpenProviderSetup: openProviderSetupStable,

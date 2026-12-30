@@ -18,6 +18,7 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TurnId,
 } from "@t3tools/contracts/baseSchemas";
@@ -63,6 +64,7 @@ import {
   resolveDiscussionAutopilotWithSeq,
   resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
+  resolveDiscussionMemberModels,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviews,
@@ -400,6 +402,7 @@ function makeMockServices(input: {
       getThreadRecords: (id: ThreadId) =>
         Effect.succeed({
           thread: input.threads.get(id)!,
+          runs: [],
           messages: input.messagesByThread?.get(id) ?? [],
         }),
     } as unknown as ThreadManagement.ThreadManagementService["Service"]),
@@ -5077,7 +5080,7 @@ it.live(
           );
 
           // Regression P2-02: all-empty / [[PASS]] review replies must transition to failed, not awaiting_confirmation.
-          const passStage = yield* workflows.startDiscussionImplementation({
+          const passInput = {
             idempotencyKey: "stage-phase-pass-only",
             runId,
             turn: 1,
@@ -5088,11 +5091,34 @@ it.live(
             workspace: "worktree",
             continueThreadId: launched.threadId,
             stageReview: { stage: "Phase Pass", followUps: 0 },
-          });
-          const passRunId = passStage.implementationRunId!;
+          } as const;
+          const missing = yield* workflows.startDiscussionImplementation(passInput);
+          const passRunId = missing.implementationRunId!;
           const passRun = (runsByThread.get(launched.threadId) ?? []).find(
             (r) => r.id === passRunId,
           )!;
+          // A late report on an idle thread can be reviewed without a second implementer turn.
+          const settled = {
+            ...passRun,
+            status: "completed" as const,
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:04:00.000Z"),
+          };
+          runsByThread.set(
+            launched.threadId,
+            runsByThread.get(launched.threadId)!.map((r) => (r.id === passRunId ? settled : r)),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(passRunId)!, settled);
+          yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+            Stream.mapEffect(() => workflows.get(runId)),
+            Stream.filter((detail) =>
+              resolveDiscussionStageReviews(detail.steps).some(
+                (review) =>
+                  review.reviewId === missing.stageReviewId &&
+                  review.reasonCode === "missing_stage_report",
+              ),
+            ),
+            Stream.runHead,
+          );
           const completedPassRun: OrchestrationV2Run = {
             ...passRun,
             status: "completed",
@@ -5113,7 +5139,14 @@ it.live(
               r.id === passRunId ? completedPassRun : r,
             ),
           );
-          yield* Deferred.succeed(waitDeferredByRunId.get(passRunId)!, completedPassRun);
+          const sendsBeforeRearm = capturedSendModes.length;
+          const passStage = yield* workflows.startDiscussionImplementation({
+            ...passInput,
+            idempotencyKey: "stage-phase-pass-rearm",
+            resolveStageReviewId: missing.stageReviewId!,
+          });
+          expect(passStage.implementationRunId).toBe(passRunId);
+          expect(capturedSendModes).toHaveLength(sendsBeforeRearm);
 
           const r2a = yield* Queue.take(starts);
           const r2b = yield* Queue.take(starts);
@@ -9660,9 +9693,7 @@ it.live(
             action: { _tag: "cancelStageReview", reviewId: restartedDerived.stageReviewId },
           });
 
-          // R5 P1-2: detectNewerRunInRecords MUST catch both user steer into run A and an
-          // independent user run U interleaved between A and A's delegated wake W, while allowing
-          // a clean A -> W cohort!
+          // Only work after the frozen run invalidates its review.
           const runA = {
             id: RunId.make("r5-run-a"),
             ordinal: 1,
@@ -9684,106 +9715,13 @@ it.live(
             startedAt: DateTime.makeUnsafe("2026-06-01T10:21:25.000Z"),
             completedAt: DateTime.makeUnsafe("2026-06-01T10:21:30.000Z"),
           } as unknown as OrchestrationV2Run;
-          const chain = [runA, runU, runW].map((run, i) => ({ ...run, ordinal: 6 + i }));
-          const wakes = [runU, runW].map(
-            (run, i) =>
-              ({
-                role: "user",
-                createdBy: "agent",
-                runId: run.id,
-                notification: { source: { kind: "background_task" }, sourceRunId: chain[i]!.id },
-              }) as unknown as OrchestrationV2ConversationMessage,
-          );
           const anchor = { implementationRunId: runA.id, settledRunId: runW.id };
-          expect(detectNewerRunInRecords(chain, anchor, { messages: wakes })).toBe(false);
-          const limited = { ...runA, status: "failed" as const };
-          const resumed = { ...runU, usageLimitContinuationOfRunId: limited.id };
+          expect(detectNewerRunInRecords([runA, runU, runW], anchor)).toBe(false);
           expect(
-            detectNewerRunInRecords([limited, resumed, runW], anchor, { messages: [wakes[1]!] }),
-          ).toBe(false);
-          expect(detectNewerRunInRecords([limited, runU, runW], anchor, { messages: wakes })).toBe(
-            true,
-          );
-          expect(
-            detectNewerRunInRecords(
-              [
-                { ...runA, status: "cancelled" },
-                { ...runU, restartContinuationOfRunId: runA.id },
-                runW,
-              ],
-              anchor,
-              { messages: [wakes[1]!] },
-            ),
-          ).toBe(false);
-          expect(
-            detectNewerRunInRecords(chain, anchor, {
-              messages: [
-                wakes[0]!,
-                {
-                  ...wakes[1]!,
-                  notification: {
-                    source: { kind: "background_task" },
-                    outcome: "updated",
-                    summary: "Unknown origin",
-                  },
-                },
-              ],
-            }),
+            detectNewerRunInRecords([runA, runU, runW], { ...anchor, settledRunId: runU.id }),
           ).toBe(true);
           expect(
-            detectNewerRunInRecords(chain, anchor, {
-              messages: [
-                ...wakes,
-                {
-                  role: "user",
-                  createdBy: "user",
-                  runId: runU.id,
-                } as OrchestrationV2ConversationMessage,
-              ],
-            }),
-          ).toBe(true);
-          const wakeMsgW = {
-            id: MessageId.make("r5-msg-w"),
-            role: "user",
-            runId: runW.id,
-            createdBy: "system",
-            delegatedCompletion: { parentRunId: runA.id, generation: 1, taskIds: [] },
-          } as unknown as OrchestrationV2ConversationMessage;
-          expect(
-            detectNewerRunInRecords(
-              [runA, runW],
-              { implementationRunId: runA.id, settledRunId: runW.id },
-              { messages: [wakeMsgW] },
-            ),
-          ).toBe(false);
-          expect(
-            detectNewerRunInRecords(
-              [runA, runU, runW],
-              { implementationRunId: runA.id, settledRunId: runW.id },
-              { messages: [wakeMsgW] },
-            ),
-          ).toBe(true);
-          expect(
-            detectNewerRunInRecords(
-              [runA],
-              { implementationRunId: runA.id, settledRunId: runA.id },
-              {
-                messages: [
-                  {
-                    id: MessageId.make("r5-msg-a-init"),
-                    role: "user",
-                    runId: runA.id,
-                    createdBy: "user",
-                  } as unknown as OrchestrationV2ConversationMessage,
-                  {
-                    id: MessageId.make("r5-msg-a-steer"),
-                    role: "user",
-                    runId: runA.id,
-                    createdBy: "user",
-                  } as unknown as OrchestrationV2ConversationMessage,
-                ],
-              },
-            ),
+            detectNewerRunInRecords([runA, runU, runW, { ...runU, status: "queued" }], anchor),
           ).toBe(true);
 
           // R5 P1-3: Archiving while a pre-armed StageReviewLaunchIntent is pending MUST persist
@@ -10303,19 +10241,9 @@ it.live(
             boundWorktreePath: implDir,
             activeAttemptId: null,
             contextHandoffId: null,
-            outputSchema: DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA as never,
             createdAt: DateTime.makeUnsafe("2026-06-01T11:20:00.000Z"),
             startedAt: DateTime.makeUnsafe("2026-06-01T11:20:01.000Z"),
             completedAt: DateTime.makeUnsafe("2026-06-01T11:20:10.000Z"),
-            output: {
-              value: {
-                stage: "Independent user work",
-                status: "ready_for_review",
-                completed: ["User task U"],
-                verification: ["Manual check"],
-              },
-              submittedAt: "2026-06-01T11:20:09.000Z",
-            },
           } as unknown as OrchestrationV2Run;
           runsByThread.set(p12aAttempt1.threadId, [restartedRunA, runU]);
 
@@ -10333,7 +10261,7 @@ it.live(
           );
           expect(p12aArmed?.implementationRunId).toBe(runAId);
 
-          // Completing run A with newer user run U present fails closed with newer_run_started and blocks auto-revise on U.
+          // Stop on the latest follow-up must take precedence over A's report.
           const completedRunA: OrchestrationV2Run = {
             ...restartedRunA,
             status: "completed",
@@ -10348,10 +10276,13 @@ it.live(
               submittedAt: "2026-06-01T11:18:55.000Z",
             },
           } as unknown as OrchestrationV2Run;
-          runsByThread.set(p12aAttempt1.threadId, [completedRunA, runU]);
+          runsByThread.set(p12aAttempt1.threadId, [
+            completedRunA,
+            { ...runU, status: "interrupted" },
+          ]);
           const sendsBeforeP12a = capturedSends.length;
           yield* Deferred.succeed(waitDeferredByRunId.get(runAId)!, completedRunA);
-          const p12aFailed = Option.getOrNull(
+          const p12aStopped = Option.getOrNull(
             yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
               Stream.mapEffect(() => workflows.get(runId)),
               Stream.map((detail) =>
@@ -10359,15 +10290,13 @@ it.live(
                   (item) => item.reviewId === p12aDerived.stageReviewId,
                 ),
               ),
-              Stream.filter((review) => review?.status === "failed"),
+              Stream.filter((review) => review?.status !== "armed"),
               Stream.runHead,
             ),
           );
-          expect(p12aFailed?.status).toBe("failed");
-          expect(p12aFailed?.reasonCode).toBe("newer_run_started");
-          expect(p12aFailed?.implementationRunId).toBe(runAId);
-          expect(p12aFailed?.settledRunId).toBe(runAId);
-          expect(p12aFailed?.reviewTurn).toBeUndefined();
+          expect(p12aStopped?.implementationRunId).toBe(runAId);
+          expect(p12aStopped?.settledRunId).toBe(runUId);
+          expect(p12aStopped?.reasonCode).toBe("implementation_stopped");
           expect(capturedSends.length).toBe(sendsBeforeP12a);
 
           // R6 P1-2b: Existing deterministic thread with only unrelated runs MUST return
@@ -10592,7 +10521,28 @@ it.live(
               submittedAt: "2026-06-01T11:24:55.000Z",
             },
           } as unknown as OrchestrationV2Run;
-          runsByThread.set(p21Launched.threadId, [p21CompletedRun1]);
+          // The follow-up submits its report on the previous run that owns the schema.
+          const followUp = {
+            ...makeMockRun(p21Launched.threadId, MessageId.make("r6-p21-follow-up")),
+            status: "completed" as const,
+            startedAt: DateTime.makeUnsafe("2026-06-01T11:24:30.000Z"),
+            completedAt: DateTime.makeUnsafe("2026-06-01T11:25:00.000Z"),
+          };
+          runsByThread.set(p21Launched.threadId, [
+            { ...p21CompletedRun1, completedAt: DateTime.makeUnsafe("2026-06-01T11:24:20.000Z") },
+            followUp,
+          ]);
+          const userAt = DateTime.makeUnsafe("2026-06-01T11:24:30.000Z");
+          messagesByThread.get(p21Launched.threadId)!.push({
+            id: MessageId.make("r6-p21-follow-up"),
+            runId: followUp.id,
+            role: "user",
+            createdBy: "user",
+            creationSource: "web",
+            text: "Also adjust the layout",
+            createdAt: userAt,
+            updatedAt: userAt,
+          } as OrchestrationV2ConversationMessage);
           yield* Deferred.succeed(waitDeferredByRunId.get(p21Run1Id)!, p21CompletedRun1);
 
           const r1a = yield* Queue.take(starts);
@@ -10660,6 +10610,7 @@ it.live(
             ),
           );
           expect(p21Completed?.status).toBe("completed");
+          expect(p21Completed?.settledRunId).toBe(followUp.id);
           expect(yield* rawKv.get(p21IntentKey)).toBeUndefined();
           expect(capturedSends.length).toBe(sendsBeforeP21Recovery + 1);
           const p21ReviewsAfterRecovery = resolveDiscussionStageReviews(
@@ -12918,6 +12869,29 @@ it.live(
           const launchCountBeforeRerun = launchCount;
           const sendCountBeforeRerun = capturedSends.length;
 
+          // Persist a member model switch while waiting at message-5 and verify automatic stage re-review uses it.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 5,
+            action: {
+              _tag: "setMemberModel",
+              member: 1,
+              model: "gemini-3.1-pro",
+              options: [{ id: "thinkingLevel", value: "high" }],
+            },
+          });
+          const preRerunDetail = yield* workflows.get(runId);
+          expect(
+            resolveDiscussionMemberModels(
+              preRerunDetail.discussion!.participants,
+              preRerunDetail.steps,
+            ).selections[1],
+          ).toEqual({
+            instanceId: PROVIDER_B,
+            model: "gemini-3.1-pro",
+            options: [{ id: "thinkingLevel", value: "high" }],
+          });
+
           // Re-run stage review from frozen snapshot!
           yield* workflows.updateDiscussion(
             {
@@ -12969,6 +12943,14 @@ it.live(
           // Verify both reviewers receive the reused snapshot + cloned PNG screenshot (distinct ID!).
           const rev2a = yield* Queue.take(starts);
           const rev2b = yield* Queue.take(starts);
+          const bobRerunStart = [rev2a, rev2b].find(
+            (item) => item.model?.instanceId === PROVIDER_B,
+          );
+          expect(bobRerunStart?.model).toEqual({
+            instanceId: PROVIDER_B,
+            model: "gemini-3.1-pro",
+            options: [{ id: "thinkingLevel", value: "high" }],
+          });
           // Re-review must inherit compareBase so reviewers get the real diff, never "No code changes".
           expect(rev2a.prompt).not.toContain("No code changes");
           expect(rev2a.prompt).toContain("app.ts");
@@ -13016,6 +12998,17 @@ it.live(
           );
           expect(settledRerun).not.toBeNull();
           expect(capturedSends).toHaveLength(sendCountBeforeRerun);
+          const postRerunDetail = yield* workflows.get(runId);
+          expect(
+            resolveDiscussionMemberModels(
+              postRerunDetail.discussion!.participants,
+              postRerunDetail.steps,
+            ).selections[1],
+          ).toEqual({
+            instanceId: PROVIDER_B,
+            model: "gemini-3.1-pro",
+            options: [{ id: "thinkingLevel", value: "high" }],
+          });
 
           const store = yield* WorkflowStore.WorkflowStore;
           const recordCancelledSnapshot = (targetReviewId: string, anchorRunId: RunId) =>
@@ -14358,6 +14351,7 @@ it.live(
 
         const completeRun = (threadId: ThreadId, runId: RunId, output?: DiscussionStageReport) =>
           Effect.gen(function* () {
+            const submittedAt = DateTime.formatIso(yield* DateTime.now);
             const list = runsByThread.get(threadId) ?? [];
             let updated: OrchestrationV2Run | undefined;
             const next = list.map((candidate) => {
@@ -14366,11 +14360,12 @@ it.live(
                 ...candidate,
                 status: "completed" as const,
                 completedAt: NOW,
-                ...(output === undefined ? {} : { output: { value: output } }),
+                ...(output === undefined ? {} : { output: { value: output, submittedAt } }),
               } as unknown as OrchestrationV2Run;
               return updated;
             });
             runsByThread.set(threadId, next);
+            threads.set(threadId, { ...threads.get(threadId)!, latestRunId: runId });
             const deferred = waitDeferredByRunId.get(runId);
             if (deferred && updated) {
               yield* Deferred.succeed(deferred, updated);
@@ -14732,6 +14727,7 @@ it.live(
               action: {
                 _tag: "startAutopilot",
                 idempotencyKey: "ap-e2e-start",
+                pauseAfterStagePass: true,
                 implementer: {
                   member: 0,
                   workspace: "worktree",
@@ -14798,6 +14794,7 @@ it.live(
           expect(apAfterLaunch?.stageCount).toBe(1);
           expect(apAfterLaunch?.discussionRoundCount).toBe(3);
           expect(apAfterLaunch?.initialBaseRef).toBe(baseSha);
+          expect(apAfterLaunch?.pauseAfterStagePass).toBe(true);
           // Private auth secrets must NEVER leak in public autopilot step payload.
           expect(JSON.stringify(detailAfterLaunch.steps)).not.toContain(sessionId);
 
@@ -14812,7 +14809,35 @@ it.live(
           expect(duringBg.at(-1)?.status).toBe("armed");
           expect(yield* Queue.size(runStartedQueue)).toBe(0);
 
-          // Clear background task -> thread is genuinely idle with missing report -> engine sends subordinate collect_report!
+          // A steer after the report invalidates it, even on the very same run.
+          const steerAt = yield* DateTime.now;
+          const userText = "Place both controls on the sides";
+          const inputMessages = messagesByThread.get(implThreadId)!;
+          inputMessages.push({
+            ...inputMessages[0]!,
+            id: MessageId.make("user:layout-steer"),
+            createdBy: "user",
+            creationSource: "mobile",
+            text: userText,
+            createdAt: steerAt,
+            updatedAt: steerAt,
+          });
+          const originalRun = runsByThread.get(implThreadId)![0]!;
+          runsByThread.set(implThreadId, [
+            {
+              ...originalRun,
+              output: {
+                submittedAt: NOW_ISO,
+                value: {
+                  stage: "Stage 1",
+                  status: "ready_for_review",
+                  completed: ["Old layout"],
+                  verification: ["Checked"],
+                },
+              },
+            },
+          ]);
+          // Once background work settles the stale report triggers a collect_report request.
           pendingBgByThread.set(implThreadId, []);
           const collectNudge = yield* Queue.take(runStartedQueue);
           expect(collectNudge.threadId).toBe(implThreadId);
@@ -14843,6 +14868,8 @@ it.live(
           });
           const review1Sum = yield* Queue.take(starts);
           expect(review1Sum.origin.step).toBe("summary-4");
+          expect(review1Replies[0]!.prompt).toContain(userText);
+          expect(review1Sum.prompt).toContain(userText);
           yield* finishAgent(
             review1Sum,
             "Review 1 summary\n```stage-verdict\n" +
@@ -14865,7 +14892,26 @@ it.live(
           yield* runGit(implDir, ["add", "."]);
           yield* runGit(implDir, ["commit", "-m", "stage 1 revision"]);
 
-          // Submit partial + pass -> Autopilot MUST advance to Stage 2 (NOT stop on partial+pass)!
+          // Editing one rule keeps the other intact.
+          yield* workflows.updateDiscussion(
+            {
+              runId,
+              turn: 4,
+              action: { _tag: "updateAutopilotRule", pauseAfterStagePass: true },
+            },
+            callerAuth,
+          );
+          expect(resolveDiscussionAutopilot((yield* workflows.get(runId)).steps)?.pauseRule).toBe(
+            "Pause if migrating production database",
+          );
+          yield* workflows.updateDiscussion(
+            {
+              runId,
+              turn: 4,
+              action: { _tag: "updateAutopilotRule", pauseRule: null },
+            },
+            callerAuth,
+          );
           yield* completeRun(implThreadId, reviseRun.run.id, {
             stage: "Stage 1",
             status: "partial",
@@ -14889,7 +14935,34 @@ it.live(
               "\n```",
           );
 
-          // Stage 2 advance dispatched on same thread with stageCount === 2 and revisionCount reset to 0!
+          const paused = Option.getOrThrow(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.filter(
+                (detail) => resolveDiscussionAutopilot(detail.steps)?.status === "paused",
+              ),
+              Stream.runHead,
+            ),
+          );
+          expect(resolveDiscussionAutopilot(paused.steps)).toMatchObject({
+            stageCount: 1,
+            pauseAfterStagePass: true,
+            pauseReason: "Stage passed. Confirm before starting the next stage.",
+          });
+          expect(resolveDiscussionStageReviews(paused.steps).at(-1)?.status).toBe(
+            "awaiting_confirmation",
+          );
+          expect(yield* Queue.size(runStartedQueue)).toBe(0);
+          yield* workflows.updateDiscussion(
+            {
+              runId,
+              turn: 5,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "confirm-next-stage" },
+            },
+            callerAuth,
+          );
+
+          // Stage 2 starts on the same thread after a single confirmation.
           const stage2Run = yield* Queue.take(runStartedQueue);
           expect(stage2Run.threadId).toBe(implThreadId);
           const apStage2 = resolveDiscussionAutopilot((yield* workflows.get(runId)).steps);
@@ -20051,7 +20124,7 @@ it.live(
             filter?: { readonly messageIds?: ReadonlyArray<MessageId> },
           ) =>
             Effect.suspend(() => {
-              if (failNextGetThreadRecordsFor === id) {
+              if (failNextGetThreadRecordsFor === id && fields?.includes("runtimeRequests")) {
                 failNextGetThreadRecordsFor = null;
                 transientRecheckFailureCount += 1;
                 return Effect.fail(
@@ -22808,6 +22881,10 @@ interface MockTimelineEntry {
   readonly type: "user_message" | "assistant_message" | "proposed_plan" | "activity";
   readonly text: string;
   readonly position?: number;
+  readonly sender?: Pick<
+    OrchestrationV2ConversationMessage,
+    "createdBy" | "creationSource" | "scheduledTaskId"
+  >;
 }
 
 function paginateMockTimelineEntries(
@@ -22865,6 +22942,7 @@ function paginateMockTimelineEntries(
             }
           : {
               type: entry.type,
+              ...entry.sender,
               messageId: MessageId.make(`msg-${idx}`),
               runId: RunId.make(`run-${idx}`),
               status: "completed",
@@ -22985,10 +23063,33 @@ it.effect(
           [
             implThreadId,
             [
-              { type: "user_message", text: "Implement the token rotation migration." },
+              {
+                type: "user_message",
+                text: "Implement the token rotation migration.",
+                sender: { createdBy: "user", creationSource: "mobile" },
+              },
               {
                 type: "assistant_message",
                 text: "Added migration 042_refresh_tokens and passing tests.",
+              },
+              {
+                type: "user_message",
+                text: "Revise after stage review.",
+                sender: { createdBy: "system", creationSource: "server" },
+              },
+              {
+                type: "user_message",
+                text: "Review the migration.",
+                sender: { createdBy: "agent", creationSource: "mcp" },
+              },
+              {
+                type: "user_message",
+                text: "Check for regressions.",
+                sender: {
+                  createdBy: "system",
+                  creationSource: "server",
+                  scheduledTaskId: ScheduledTaskId.make("daily-check"),
+                },
               },
             ],
           ],
@@ -23447,6 +23548,10 @@ it.effect(
             const content = NodeFS.readFileSync(savedPath!, "utf8");
             expect(content).toContain("SHA-256 hashed refresh tokens");
             expect(content).toContain("migration 042_refresh_tokens");
+            expect(content).toContain("### Message 1: User\n\nImplement the token rotation");
+            expect(content).toContain("### Message 3: System\n\nRevise after stage review.");
+            expect(content).toContain("### Message 4: Agent\n\nReview the migration.");
+            expect(content).toContain("### Message 5: Scheduled Task\n\nCheck for regressions.");
             expect(content).toContain("Public architecture decision: use WAL mode.");
             expect(content).not.toContain("SECRET_PRIVATE_SIDECHAT_NOTE");
             expect(content).not.toContain("SECRET_PRIVATE_REPLY_DATA");

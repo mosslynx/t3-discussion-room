@@ -1,3 +1,4 @@
+import type { DiscussionHandoffSeed } from "@t3tools/client-runtime/discussion";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderOptionSelection } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -12,6 +13,7 @@ export type DiscussionRouteParams = {
   readonly projectId?: string;
   readonly baseRef?: string;
   readonly sourceThreadId?: string;
+  readonly handoff?: DiscussionHandoffSeed;
   readonly invalidLinkReason?: string;
 };
 

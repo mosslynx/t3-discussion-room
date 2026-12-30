@@ -1,3 +1,7 @@
+import {
+  buildDiscussionHandoffSeed,
+  type DiscussionHandoffSeed,
+} from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -9,6 +13,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   isDiscussionArchived,
+  resolveDiscussionMemberModels,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
   WorkflowRequestError,
@@ -77,6 +82,7 @@ export interface DiscussionRoomSidebarHostProps {
   readonly handleNewThread: NewThreadHandler;
   readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
   readonly onInvalidDiscussionRoom?: ((runId: string) => void) | undefined;
+  readonly onHandoff?: ((seed: DiscussionHandoffSeed) => void) | undefined;
 }
 
 export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps) {
@@ -199,24 +205,8 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
   const removedMembers = roster?.removedMembers ?? [];
   const timeline =
     input && data ? discussionTimeline(input, data.steps, data.discussionHistory) : [];
-  const latest = timeline.at(-1)?.message;
-  const selections: ReadonlyArray<ModelSelection> = roster
-    ? roster.participants.map((participant, index) => {
-        const latestModel = latest?.models[index];
-        if (latestModel) {
-          return {
-            instanceId: participant.instanceId,
-            model: latestModel.model,
-            ...(latestModel.options ? { options: latestModel.options } : {}),
-          };
-        }
-        return {
-          instanceId: participant.instanceId,
-          model: participant.model,
-          ...(participant.options ? { options: participant.options } : {}),
-        };
-      })
-    : [];
+  const selections: ReadonlyArray<ModelSelection> =
+    roster && data ? resolveDiscussionMemberModels(roster.participants, data.steps).selections : [];
   const visibleProviders = providers.filter(isProviderInstancePickerVisible);
   const readyProviders = providers.filter(isProviderInstancePickerReady);
   const options = new Map(
@@ -276,6 +266,32 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
       return;
     }
     detail.refresh();
+  };
+
+  const handleHandoff = () => {
+    if (!input || !roster) return;
+    const latest = timeline.at(-1)?.message;
+    props.onHandoff?.(
+      buildDiscussionHandoffSeed({
+        environmentId,
+        projectId,
+        runId,
+        title: publicDiscussionTitle,
+        activeMembers: roster.activeMembers,
+        implementations: linkableImplementations,
+        selections,
+        summaryModel,
+        runtimeMode: latest?.runtimeMode ?? input.runtimeMode ?? "approval-required",
+        responseMode:
+          latest?.visibility === "independent"
+            ? "independent"
+            : latest?.automatic
+              ? "free"
+              : "normal",
+        followUps: latest?.followUps ?? 3,
+        autoSummarize: latest?.autoSummarize === true || typeof latest?.autoSummarize === "number",
+      }),
+    );
   };
 
   const handleBackToAllThreads = () => {
@@ -447,6 +463,7 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
       onViewAudience={handleViewAudience}
       onOpenProviderSetup={onOpenProviderSetup}
       onBackToAllThreads={handleBackToAllThreads}
+      onHandoff={input && props.onHandoff ? handleHandoff : undefined}
       isArchived={archived}
       isEnded={ended}
       isPaused={paused}

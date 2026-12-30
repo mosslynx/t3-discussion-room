@@ -3,6 +3,7 @@ import {
   buildDiscussionReviewDefaultPrompt,
   resolveDiscussionActiveMemberThreadIds,
   resolveDiscussionLinkableImplementations,
+  type DiscussionHandoffSeed,
   type DiscussionImplementationThreadShell,
   type DiscussionJumpTarget,
   type DiscussionStageReviewRearmPlan,
@@ -71,6 +72,7 @@ export interface StagedDiscussionReview {
 }
 
 export interface DiscussionImplementMenuController {
+  readonly handoff: (() => void) | undefined;
   readonly canImplement: boolean;
   readonly hasContinueTarget: boolean;
   readonly openImplement: () => void;
@@ -160,6 +162,29 @@ export function discussionMainRoomDraftKey(runId: string): string {
 
 export function discussionMainRoomDraftTarget(environmentId: EnvironmentId, runId: string) {
   return scopeThreadRef(environmentId, ThreadId.make(discussionMainRoomDraftKey(runId)));
+}
+
+export function discussionHandoffDraftOwner(seed: DiscussionHandoffSeed) {
+  return `handoff-${seed.draftId}`;
+}
+
+export function prepareDiscussionHandoffDraft(seed: DiscussionHandoffSeed) {
+  const target = discussionMainRoomDraftTarget(
+    seed.discussion.environmentId,
+    discussionHandoffDraftOwner(seed),
+  );
+  const store = useComposerDraftStore.getState();
+  const existing = store.getComposerDraft(target);
+  if (
+    existing &&
+    (existing.prompt ||
+      existing.images.length ||
+      existing.files.length ||
+      existing.persistedAttachments.length)
+  )
+    return;
+  store.addDiscussionContexts(target, [seed.discussion], { insertAtCaret: false });
+  if (seed.thread) store.addThreadContexts(target, [seed.thread], { insertAtCaret: false });
 }
 
 let nextStagedReviewToken = 0;
@@ -543,10 +568,11 @@ export function toDiscussionImplementationThreadShell(
 ): DiscussionImplementationThreadShell {
   return {
     id: shell.id,
+    projectId: shell.projectId,
     title: shell.title,
     branch: shell.branch,
     worktreePath: shell.worktreePath,
-    deletedAt: null,
+    deletedAt: shell.deletedAt,
     archivedAt: shell.archivedAt,
     settledOverride: shell.settledOverride,
     settledAt: shell.settledAt,
@@ -936,6 +962,9 @@ export async function rearmDiscussionStageReview(input: {
         useSwarm: false,
         continueThreadId: input.threadId,
         stageReview: input.plan.request,
+        ...(input.plan.resolveStageReviewId === undefined
+          ? {}
+          : { resolveStageReviewId: input.plan.resolveStageReviewId }),
       },
     },
     { reportFailure: false },
@@ -1470,6 +1499,7 @@ export async function startDiscussionAutopilot(input: {
   readonly runId: string;
   readonly idempotencyKey: string;
   readonly implementer: DiscussionAutopilotImplementerConfig;
+  readonly pauseAfterStagePass: boolean;
   readonly pauseRule?: string | undefined;
   readonly onUpdated?: (() => void) | undefined;
 }): Promise<DiscussionAutopilotCommandResult> {
@@ -1493,6 +1523,7 @@ export async function startDiscussionAutopilot(input: {
           _tag: "startAutopilot",
           idempotencyKey: input.idempotencyKey,
           implementer: input.implementer,
+          pauseAfterStagePass: input.pauseAfterStagePass,
           ...(trimmedRule ? { pauseRule: trimmedRule } : {}),
         },
       },
@@ -1614,6 +1645,7 @@ export async function resumeDiscussionAutopilot(input: {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
   readonly idempotencyKey?: string | undefined;
+  readonly pauseAfterStagePass?: boolean | undefined;
   readonly pauseRule?: string | null | undefined;
   readonly expectedAutopilotId?: string | undefined;
   readonly expectedPausedSeq?: number | undefined;
@@ -1652,6 +1684,9 @@ export async function resumeDiscussionAutopilot(input: {
         action: {
           _tag: "resumeAutopilot",
           idempotencyKey: input.idempotencyKey ?? randomUUID(),
+          ...(input.pauseAfterStagePass === undefined
+            ? {}
+            : { pauseAfterStagePass: input.pauseAfterStagePass }),
           ...(normalizedRule !== undefined ? { pauseRule: normalizedRule } : {}),
           ...(input.expectedAutopilotId !== undefined
             ? { expectedAutopilotId: input.expectedAutopilotId }
@@ -1750,6 +1785,7 @@ export async function stopDiscussionAutopilot(input: {
 export async function updateDiscussionAutopilotRule(input: {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
+  readonly pauseAfterStagePass: boolean;
   readonly pauseRule: string | null;
   readonly onUpdated?: (() => void) | undefined;
 }): Promise<DiscussionAutopilotCommandResult> {
@@ -1771,6 +1807,7 @@ export async function updateDiscussionAutopilotRule(input: {
         turn: 0,
         action: {
           _tag: "updateAutopilotRule",
+          pauseAfterStagePass: input.pauseAfterStagePass,
           pauseRule: trimmedRule ? trimmedRule : null,
         },
       },

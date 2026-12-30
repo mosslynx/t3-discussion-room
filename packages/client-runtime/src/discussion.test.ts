@@ -1,7 +1,10 @@
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   discussionContextRecord,
+  discussionHandoffReferences,
   formatComposerContextReference,
+  projectComposerContextForProvider,
+  threadContextRecord,
   toKindScopedComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
 import {
@@ -52,6 +55,7 @@ import {
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   annotateDiscussionMemberMentionsMarkdown,
   appendDiscussionDraftQuotes,
+  buildDiscussionHandoffSeed,
   buildDiscussionImplementationPrompt,
   buildDiscussionReviewDefaultPrompt,
   buildSidebarDiscussionMenuItems,
@@ -135,6 +139,7 @@ import {
   formatDiscussionStageReviewAutoStopReason,
   formatDiscussionStageReviewStage,
   groupSidebarProjectEntries,
+  hasDiscussionHandoffText,
   hasDiscussionReviewAfterFailedStageReview,
   independentTurnState,
   isDiscussionAutopilotOwningStageReviewBanner,
@@ -152,6 +157,7 @@ import {
   resolveDiscussionActiveMemberThreadIds,
   resolveDiscussionAutopilot,
   resolveDiscussionAutopilotWithSeq,
+  resolveDiscussionHandoffBase,
   resolveDiscussionPublicTitle,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionMemberDelivery,
@@ -1677,6 +1683,53 @@ describe("client-runtime discussion logic", () => {
     });
   });
 
+  it("projects only the handoff chips actually sent into a fresh implementer's prompt", () => {
+    const thread = threadContextRecord(
+      { environmentId: ENV_LOCAL, threadId: ThreadId.make("original-implementation") },
+      "Implementation",
+    );
+    const token = formatComposerContextReference(thread);
+    expect(hasDiscussionHandoffText(` ${token}\n`)).toBe(false);
+    const sent: DiscussionInput = {
+      ...discussionInput(PROJ_A, SHA, `Continue ${token}`, "chat", [codex, agy], names)!,
+      handoff: { sourceRunId: "removed-source-discussion" },
+      chat: {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        materials: { attachments: [], context: { version: 1, records: [thread] } },
+      },
+    };
+    const prompt = buildDiscussionImplementationPrompt({
+      mode: "new",
+      brief: "Finish the migration",
+      discussionRef: { environmentId: ENV_LOCAL, runId: "new-discussion" },
+      discussionTitle: "Migration",
+      driverKind: "codex",
+      handoffReferences: discussionHandoffReferences(sent),
+    });
+    const projected = projectComposerContextForProvider({
+      text: prompt.text,
+      records: prompt.context!.records,
+    });
+    expect(projected).toContain("runId: new-discussion");
+    expect(projected).toContain("threadId: original-implementation");
+    expect(projected).not.toContain("removed-source-discussion");
+    expect(
+      discussionHandoffReferences({
+        ...sent,
+        chat: { ...sent.chat!, visibility: "single", recipients: [0] },
+      }),
+    ).toEqual([]);
+    expect(
+      discussionHandoffReferences({
+        ...sent,
+        chat: { ...sent.chat!, audience: [0] },
+      }),
+    ).toEqual([]);
+  });
+
   it("resolves linkable implementations, Step C staged review state, and 0-RTT discussion source from messages", () => {
     const tLive = ThreadId.make("impl-live");
     const tArchived = ThreadId.make("impl-archived");
@@ -1752,6 +1805,7 @@ describe("client-runtime discussion logic", () => {
       [
         tRunning,
         makeImplShell(tRunning, {
+          projectId: PROJ_A,
           runtime: {
             status: "running",
             activeRunId: null,
@@ -1778,6 +1832,46 @@ describe("client-runtime discussion logic", () => {
       tLive,
     ]);
     expect(resolved.byTurn.get(1)?.map((item) => item.link.threadId)).toEqual([tLive, tRunning]);
+
+    const updated = { ...claude, options: [{ id: "effort", value: "high" }] };
+    const handoff = (projectId: ProjectId, history = steps) =>
+      buildDiscussionHandoffSeed({
+        environmentId: ENV_LOCAL,
+        projectId,
+        runId: "source",
+        title: "Original discussion",
+        activeMembers: [1, 3],
+        selections: [agy, codex, claude, updated],
+        summaryModel: agy,
+        runtimeMode: "approval-required",
+        responseMode: "free",
+        followUps: 4,
+        autoSummarize: true,
+        implementations: resolveDiscussionLinkableImplementations({ steps: history, threadsById }),
+      });
+    const seed = handoff(PROJ_A);
+    expect(seed.draftId).not.toBe(handoff(PROJ_A).draftId);
+    expect(seed.selections).toEqual([codex, updated]);
+    expect(seed.thread?.threadId).toBe(tRunning);
+    expect(seed.running).toBe(true);
+    expect(seed.worktreePath).toBe(`/worktrees/${tRunning}`);
+    const root = { headSha: SHA, refName: "main", hasWorkingTreeChanges: false };
+    const worktree = { headSha: "b".repeat(40), refName: "t3/impl", hasWorkingTreeChanges: true };
+    expect(resolveDiscussionHandoffBase(seed, worktree, root)).toMatchObject({
+      baseRef: worktree.headSha,
+      dirty: true,
+      handoff: { sourceRunId: "source", sourceBranch: "t3/impl" },
+    });
+    expect(
+      resolveDiscussionHandoffBase(seed, { ...worktree, refName: "HEAD" }, root).handoff,
+    ).toEqual({ sourceRunId: "source" });
+    expect(resolveDiscussionHandoffBase(seed, null, root)).toMatchObject({
+      baseRef: SHA,
+      fallback: true,
+    });
+    expect(handoff(PROJ_B).worktreePath).toBeNull();
+    expect(handoff(PROJ_A, steps.slice(0, 3)).thread?.threadId).toBe(tSettled);
+    expect(handoff(PROJ_A, steps.slice(0, 1)).thread).toBeNull();
 
     // Guard #3: explicit preferredMember=1 routes to AGY's live thread, and preferredMember=2 falls back to New (null).
     expect(
@@ -2251,6 +2345,7 @@ describe("client-runtime discussion logic", () => {
       resolve,
     });
     expect(missingReport).toMatchObject({
+      resolveStageReviewId: failedRecord.reviewId,
       mode: "failed_idle",
       actionLabel: "Submit report & auto-review",
       request: {
@@ -2289,6 +2384,7 @@ describe("client-runtime discussion logic", () => {
       resolve,
     });
     expect(completedAfterFailure).toMatchObject({
+      resolveStageReviewId: failedRecord.reviewId,
       mode: "completed_after_failure",
       bannerTone: "default",
       actionLabel: "Submit report & auto-review",

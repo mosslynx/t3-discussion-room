@@ -11,6 +11,7 @@ import {
   type ThreadContextRecord,
 } from "@t3tools/contracts/composerContext";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { DiscussionInput } from "@t3tools/contracts/workflow";
 
 import type { Nodes } from "mdast";
 import remarkParse from "remark-parse";
@@ -123,6 +124,49 @@ export function discussionContextRecord(
     runId: ref.runId,
     title: label,
   };
+}
+
+export function discussionHandoffReferences(
+  discussion: DiscussionInput | null | undefined,
+): ReadonlyArray<DiscussionContextRecord | ThreadContextRecord> {
+  if (!discussion?.handoff) return [];
+  const chat = discussion.chat;
+  if (
+    !chat ||
+    (chat.visibility !== "public" && chat.visibility !== "independent") ||
+    (chat.audience?.length ?? 0) > 0
+  ) {
+    return [];
+  }
+  return (chat.materials?.context?.records ?? []).filter(
+    (record): record is DiscussionContextRecord | ThreadContextRecord =>
+      (record.kind === "thread" && "threadId" in record) ||
+      (record.kind === "discussion" && "runId" in record),
+  );
+}
+
+export function discussionImplementationReferences(
+  discussion: DiscussionContextRecord,
+  sources: ReadonlyArray<DiscussionContextRecord | ThreadContextRecord> = [],
+): ReadonlyArray<DiscussionContextRecord | ThreadContextRecord> {
+  const records: Array<DiscussionContextRecord | ThreadContextRecord> = [discussion];
+  for (const source of sources) {
+    if (!records.some((item) => item.contextId === source.contextId)) records.push(source);
+  }
+  return records;
+}
+
+export function missingDiscussionReferenceTokens(
+  text: string,
+  records: ReadonlyArray<DiscussionContextRecord | ThreadContextRecord>,
+): string {
+  const inline = collectComposerContextReferences(text);
+  return records
+    .filter(
+      (item) => !inline.some((ref) => ref.kind === item.kind && ref.contextId === item.contextId),
+    )
+    .map(formatComposerContextReference)
+    .join("\n\n");
 }
 
 /**
@@ -483,6 +527,19 @@ export function replaceComposerContextReferences(
     cursor = occurrence.end;
   }
   return result + text.slice(cursor);
+}
+
+export function stripLeadingConversationContextReferences(text: string): string {
+  if (!text.includes("](t3-context:")) return text;
+  let cursor = 0;
+  for (const occurrence of collectComposerContextReferences(text)) {
+    if (occurrence.kind !== "discussion" && occurrence.kind !== "thread") break;
+    if (text.slice(cursor, occurrence.start).trim().length > 0) break;
+    cursor = occurrence.end;
+  }
+  if (cursor === 0) return text;
+  const remainder = text.slice(cursor);
+  return remainder.trim().length > 0 ? remainder : text;
 }
 
 const CONTEXT_ENVELOPE_TAG = "t3_context";

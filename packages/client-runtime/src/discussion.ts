@@ -8,6 +8,7 @@ import type {
   DiscussionContextRecord,
   OrchestrationMessageContext,
   ResponseContextRecord,
+  ThreadContextRecord,
 } from "@t3tools/contracts/composerContext";
 import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
@@ -27,6 +28,7 @@ import {
   type VcsMergeBranchInput,
   type VcsMergeBranchResult,
   type VcsMergeBranchStrategy,
+  type VcsStatusResult,
 } from "@t3tools/contracts/git";
 import type { ContextMenuItem } from "@t3tools/contracts/ipc";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -98,6 +100,7 @@ import {
   type DiscussionDeliveryMemberRecord,
   type DiscussionHistoryMeta,
   type DiscussionImplementationLink,
+  type DiscussionImplementationStartPointResult,
   type DiscussionInput,
   type DiscussionMemberLatestThread,
   type DiscussionReviewTarget,
@@ -121,9 +124,12 @@ import { renderCodexDirectivesForCopy } from "@t3tools/shared/codexMarkdownDirec
 import {
   collectComposerContextReferences,
   discussionContextRecord,
-  formatComposerContextReference,
+  discussionImplementationReferences,
   isAttachmentOnlyBootstrapPrompt,
+  missingDiscussionReferenceTokens,
   replaceComposerContextReferences,
+  stripLeadingConversationContextReferences,
+  threadContextRecord,
 } from "@t3tools/shared/composerContextReferences";
 import type { DiscussionLinkRef } from "@t3tools/shared/discussionLinks";
 import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
@@ -302,7 +308,7 @@ export function discussionMentions(
   const names = participants
     .map(({ name }, index) => ({ name, index }))
     .sort((a, b) => b.name.length - a.name.length);
-  let rest = question.trimStart();
+  let rest = stripLeadingConversationContextReferences(question).trimStart();
   const recipients = new Set<number>();
   while (rest.startsWith("@")) {
     const match = names.find(
@@ -327,7 +333,7 @@ export function isTypingLeadingDiscussionMention(
     .map(({ name }) => name)
     .filter(Boolean)
     .sort((a, b) => b.length - a.length);
-  let rest = question.trimStart();
+  let rest = stripLeadingConversationContextReferences(question).trimStart();
   while (rest.startsWith("@")) {
     const match = names.find(
       (name) =>
@@ -2777,7 +2783,10 @@ function stripLeadingDiscussionMentions(
 }
 
 export function discussionDisplayTitle(title: string): string {
-  const plain = replaceComposerContextReferences(title, (entry) => entry.label);
+  const plain = replaceComposerContextReferences(
+    stripLeadingConversationContextReferences(title),
+    (entry) => entry.label,
+  );
   const firstLine = plain.split(/\r?\n/).find((line) => line.trim()) ?? "";
   return firstLine.replace(/\s+/g, " ").trim();
 }
@@ -4637,7 +4646,10 @@ export function discussionQueuedSummary(
   }
   const plain = discussionPlainSummary(
     composerFileLinksToPlainText(
-      replaceComposerContextReferences(message.question, (entry) => entry.label),
+      replaceComposerContextReferences(
+        stripLeadingConversationContextReferences(message.question),
+        (entry) => entry.label,
+      ),
     ),
   )
     .replace(/\s+/g, " ")
@@ -6237,6 +6249,9 @@ function truncateDiscussionImplementationSummary(summary: string): string {
 
 export interface BuildDiscussionImplementationPromptInput {
   readonly mode: DiscussionImplementationMode;
+  readonly handoffReferences?:
+    | ReadonlyArray<DiscussionContextRecord | ThreadContextRecord>
+    | undefined;
   readonly brief: string;
   readonly summaryMarkdown?: string | null | undefined;
   readonly discussionRef: DiscussionLinkRef;
@@ -6248,7 +6263,7 @@ export interface BuildDiscussionImplementationPromptInput {
 export interface BuiltDiscussionImplementationPrompt {
   readonly text: string;
   readonly context: OrchestrationMessageContext | undefined;
-  readonly records: ReadonlyArray<DiscussionContextRecord>;
+  readonly records: ReadonlyArray<DiscussionContextRecord | ThreadContextRecord>;
   readonly usedSwarm: boolean;
 }
 
@@ -6269,7 +6284,7 @@ export function buildDiscussionImplementationPrompt(
   }
 
   const record = discussionContextRecord(input.discussionRef, input.discussionTitle);
-  const refToken = formatComposerContextReference(record);
+  const records = discussionImplementationReferences(record, input.handoffReferences);
   const rawSummary = input.summaryMarkdown?.trim() ?? "";
   const truncatedSummary = rawSummary ? truncateDiscussionImplementationSummary(rawSummary) : "";
   const alreadyIncludesSummary =
@@ -6281,17 +6296,15 @@ export function buildDiscussionImplementationPrompt(
   if (truncatedSummary.length > 0 && !alreadyIncludesSummary) parts.push(truncatedSummary);
 
   const combined = parts.join("\n\n");
-  const alreadyHasDiscussionRef = collectComposerContextReferences(combined).some(
-    (occurrence) => occurrence.kind === "discussion" && occurrence.contextId === record.contextId,
-  );
-  if (!alreadyHasDiscussionRef) parts.push(refToken);
+  const tokens = missingDiscussionReferenceTokens(combined, records);
+  if (tokens) parts.push(tokens);
 
   const body = parts.join("\n\n");
   const text = usedSwarm ? (body ? `/swarm ${body}` : "/swarm") : body;
   return {
     text,
-    context: { version: 1, records: [record] },
-    records: [record],
+    context: { version: 1, records },
+    records,
     usedSwarm,
   };
 }
@@ -6357,6 +6370,7 @@ export type DiscussionImplementationThreadStatus =
 
 export interface DiscussionImplementationThreadShell {
   readonly id: ThreadId;
+  readonly projectId?: ProjectId | undefined;
   readonly title: string;
   readonly branch: string | null;
   readonly worktreePath: string | null;
@@ -6515,6 +6529,118 @@ export function resolveDiscussionLinkableImplementations(
   };
 }
 
+interface DiscussionHandoffSettings {
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly summaryModel: ModelSelection | null;
+  readonly runtimeMode: RuntimeMode;
+  readonly responseMode: "normal" | "free" | "independent";
+  readonly followUps: number;
+  readonly autoSummarize: boolean;
+}
+
+export interface DiscussionHandoffSeed extends DiscussionHandoffSettings {
+  readonly draftId: string;
+  readonly projectId: ProjectId;
+  readonly discussion: DiscussionContextRecord;
+  readonly thread: ThreadContextRecord | null;
+  readonly worktreePath: string | null;
+  readonly worktreeUnavailable: boolean;
+  readonly running: boolean;
+}
+
+let nextDiscussionHandoffSeq = 0;
+
+export function buildDiscussionHandoffSeed(
+  input: Omit<DiscussionHandoffSettings, "responseMode"> & {
+    readonly draftId?: string | undefined;
+    readonly responseMode: DiscussionHandoffSettings["responseMode"] | "share";
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+    readonly runId: string;
+    readonly title: string;
+    readonly activeMembers: ReadonlyArray<number>;
+    readonly implementations: ResolvedDiscussionLinkableImplementations;
+  },
+): DiscussionHandoffSeed {
+  const target =
+    input.implementations.defaultContinueTarget ??
+    input.implementations.implementations.findLast((item) => item.thread?.deletedAt === null);
+  const thread = target?.thread;
+  const worktreePath =
+    thread?.projectId === input.projectId ? thread.worktreePath?.trim() || null : null;
+  return {
+    draftId: input.draftId ?? `${input.runId}:${(nextDiscussionHandoffSeq += 1)}`,
+    projectId: input.projectId,
+    discussion: discussionContextRecord(input, input.title),
+    thread: thread
+      ? threadContextRecord(
+          { environmentId: input.environmentId, threadId: thread.id },
+          thread.title,
+        )
+      : null,
+    worktreePath,
+    worktreeUnavailable:
+      worktreePath === null &&
+      (target?.link.workspace === "worktree" ||
+        (target?.link.workspace === undefined && Boolean(thread?.branch)) ||
+        Boolean(thread?.worktreePath)),
+    running: target?.isRunning ?? false,
+    selections: input.activeMembers.map((index) => input.selections[index]!),
+    summaryModel: input.summaryModel,
+    runtimeMode: input.runtimeMode,
+    responseMode: input.responseMode === "share" ? "normal" : input.responseMode,
+    followUps: input.followUps,
+    autoSummarize: input.autoSummarize,
+  };
+}
+
+type HandoffStatus = Pick<VcsStatusResult, "headSha" | "refName" | "hasWorkingTreeChanges">;
+
+export function resolveDiscussionHandoffBase(
+  seed: DiscussionHandoffSeed,
+  worktree: HandoffStatus | null | undefined,
+  root: HandoffStatus | null | undefined,
+) {
+  const validSha = (sha: string | undefined): sha is string =>
+    sha !== undefined && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha);
+  const source = seed.worktreePath && validSha(worktree?.headSha) ? worktree : null;
+  const status = source ?? root;
+  const rawBranch = status?.refName?.trim() || null;
+  const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
+  return {
+    baseRef: validSha(status?.headSha) ? status.headSha : null,
+    branch,
+    dirty: status?.hasWorkingTreeChanges === true,
+    fallback: seed.worktreeUnavailable || (seed.worktreePath !== null && !source && !!root),
+    handoff: {
+      sourceRunId: seed.discussion.runId,
+      ...(source && branch ? { sourceBranch: branch } : {}),
+    },
+  };
+}
+
+export function hasDiscussionHandoffText(prompt: string): boolean {
+  return replaceComposerContextReferences(prompt, () => "").trim().length > 0;
+}
+
+export function discussionHandoffBranchWarning(
+  discussion: Pick<DiscussionInput, "handoff" | "baseRef"> | null | undefined,
+  selectedBranch: string | null | undefined,
+  preview:
+    | Pick<DiscussionImplementationStartPointResult, "source" | "branch" | "commitOid">
+    | null
+    | undefined,
+): "unavailable" | "changed" | null {
+  if (!selectedBranch || discussion?.handoff?.sourceBranch !== selectedBranch) return null;
+  if (preview?.source === "unavailable") return "unavailable";
+  return preview?.source === "selected_ref" &&
+    preview.branch === selectedBranch &&
+    preview.commitOid &&
+    preview.commitOid.toLowerCase() !== discussion.baseRef.toLowerCase()
+    ? "changed"
+    : null;
+}
+
 export interface ResolveDiscussionReviewStagedStateInput {
   readonly thread: DiscussionImplementationThreadShell | null;
   readonly link?: DiscussionImplementationLink | null | undefined;
@@ -6582,7 +6708,10 @@ function isDiscussionContextRecord(
 }
 
 function formatDiscussionPublicQuestionTitle(question: string, maxChars = 48): string {
-  const plain = replaceComposerContextReferences(question, (entry) => entry.label);
+  const plain = replaceComposerContextReferences(
+    stripLeadingConversationContextReferences(question),
+    (entry) => entry.label,
+  );
   const firstLine = plain.split(/\r?\n/).find((line) => line.trim()) ?? "";
   const normalized = firstLine.replace(/\s+/g, " ").trim();
   const body = normalized.replace(/^(?:@[\p{L}\p{N}_.-]+[\s,:，：]*)+/u, "").trim() || normalized;
@@ -7584,6 +7713,7 @@ export type DiscussionStageReviewRearmMode =
 
 export interface DiscussionStageReviewRearmPlan {
   readonly mode: DiscussionStageReviewRearmMode;
+  readonly resolveStageReviewId?: string;
   readonly record: DiscussionStageReviewRecord;
   readonly request: DiscussionStageReviewRequest;
   readonly promptText: string;
@@ -7682,6 +7812,7 @@ export function resolveDiscussionStageReviewRearmPlan(input: {
       mode: "failed_idle",
       record,
       request,
+      ...(isMissingReport ? { resolveStageReviewId: record.reviewId } : {}),
       promptText: isMissingReport
         ? STAGE_REVIEW_REARM_MISSING_REPORT_PROMPT
         : isInterruptedOrFailed
@@ -7702,6 +7833,7 @@ export function resolveDiscussionStageReviewRearmPlan(input: {
     mode: "completed_after_failure",
     record,
     request,
+    ...(record.report === undefined ? { resolveStageReviewId: record.reviewId } : {}),
     promptText: STAGE_REVIEW_REARM_MISSING_REPORT_PROMPT,
     bannerTone: "default",
     bannerTitle: resolve(msg`Auto-review skipped · ${{ stage }}`),
@@ -8137,6 +8269,8 @@ export function formatDiscussionAutopilotPauseReason(
       );
     case "Implementation thread was unlinked.":
       return resolve(msg("Autopilot paused because the implementation thread was unlinked."));
+    case "Stage passed. Confirm before starting the next stage.":
+      return resolve(msg("Stage passed. Confirm before starting the next stage."));
     case "Paused by user.":
       return resolve(msg("Paused by you."));
     case "Stopped by user.":

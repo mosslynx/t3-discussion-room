@@ -3,9 +3,12 @@ import {
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PINNED_TAG,
   DISCUSSION_WORKFLOW,
+  type DiscussionMemberModelChange,
   discussionMessageStep,
+  type DiscussionParticipant,
   discussionProjectTag,
   type DiscussionSummaryModel,
+  resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
   type WorkflowCounts,
   type WorkflowRunProgress,
@@ -361,6 +364,11 @@ export class WorkflowStore extends Context.Service<
       name: string,
       change: Schema.Json,
     ) => Effect.Effect<void>;
+    readonly recordDiscussionMemberModelChange: (
+      runId: string,
+      name: string,
+      change: DiscussionMemberModelChange,
+    ) => Effect.Effect<void>;
     readonly recordDiscussionBatch: (
       runId: string,
       changes: ReadonlyArray<{ readonly name: string; readonly change: Schema.Json }>,
@@ -378,6 +386,14 @@ export class WorkflowStore extends Context.Service<
       runId: string,
       initial: DiscussionSummaryModel | undefined,
     ) => Effect.Effect<ReturnType<typeof resolveDiscussionSummaryModel>>;
+    readonly discussionMemberModelConfig: (
+      runId: string,
+      initialParticipants: ReadonlyArray<DiscussionParticipant>,
+    ) => Effect.Effect<{
+      readonly roster: ReturnType<typeof resolveDiscussionRoster>;
+      readonly nextStepSeq: number;
+      readonly latestCompletedTurn: number;
+    }>;
     readonly reopenDiscussion: (
       runId: string,
       nextTurn: number,
@@ -1387,6 +1403,69 @@ export const make = Effect.gen(function* () {
         ),
       );
     }, Effect.uninterruptible),
+    recordDiscussionMemberModelChange: Effect.fn("WorkflowStore.recordDiscussionMemberModelChange")(
+      function* (runId, name, change) {
+        const at = yield* now;
+        const mailPrefix = jsonText(["run", runId]).slice(0, -1) + ",";
+        const nextModel = {
+          model: change.model,
+          ...(change.options?.length ? { options: change.options } : {}),
+        };
+        yield* write(
+          runId,
+          withDiscussionChange(
+            runId,
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO workflow_steps (run_id, name, kind, status, attempts, started_at, ended_at, result_json)
+                VALUES (${runId}, ${name}, 'step', 'completed', 1, ${at}, ${at}, ${jsonText(change)})
+              `;
+              const mailRows = yield* sql<{
+                readonly signal_id: string;
+                readonly address: string;
+                readonly value_json: string;
+              }>`
+                SELECT signal_id, address, value_json FROM workflow_mail
+                WHERE address >= ${mailPrefix}
+                  AND address < ${prefixUpperBound(mailPrefix)}
+                  AND expires_at > ${at}
+              `;
+              for (const row of mailRows) {
+                const parsedAddress = jsonValue(row.address);
+                if (
+                  !Array.isArray(parsedAddress) ||
+                  parsedAddress[0] !== "run" ||
+                  parsedAddress[1] !== runId ||
+                  typeof parsedAddress[2] !== "string" ||
+                  !/^message-\d+$/.test(parsedAddress[2])
+                ) {
+                  continue;
+                }
+                const parsedValue = jsonValue(row.value_json);
+                if (
+                  typeof parsedValue !== "object" ||
+                  parsedValue === null ||
+                  !("models" in parsedValue) ||
+                  !Array.isArray(parsedValue.models) ||
+                  change.member >= parsedValue.models.length
+                ) {
+                  continue;
+                }
+                const nextModels = parsedValue.models.map((item: Schema.Json, idx: number) =>
+                  idx === change.member ? nextModel : item,
+                );
+                yield* sql`
+                  UPDATE workflow_mail
+                  SET value_json = ${jsonText({ ...parsedValue, models: nextModels })}
+                  WHERE signal_id = ${row.signal_id}
+                `;
+              }
+            }),
+          ),
+        );
+      },
+      Effect.uninterruptible,
+    ),
     recordDiscussionBatch: Effect.fn("WorkflowStore.recordDiscussionBatch")(function* (
       runId,
       stepChanges,
@@ -1493,6 +1572,52 @@ export const make = Effect.gen(function* () {
         );
       },
     ),
+    discussionMemberModelConfig: Effect.fn("WorkflowStore.discussionMemberModelConfig")(function* (
+      runId,
+      initialParticipants,
+    ) {
+      const memberRows = yield* sql<Pick<StepRow, "name" | "status" | "result_json">>`
+          SELECT name, status, result_json FROM workflow_steps
+          WHERE run_id = ${runId} AND name GLOB 'member-*'
+        `;
+      const messageRows = yield* sql<{ name: string }>`
+          SELECT name FROM workflow_steps
+          WHERE run_id = ${runId}
+            AND name GLOB 'message-[0-9]*'
+            AND status = 'completed'
+            AND result_json IS NOT NULL
+            AND SUBSTR(result_json, 1, 1) = '{'
+            AND json_type(result_json, '$.models') = 'array'
+          UNION
+          SELECT name FROM workflow_waits
+          WHERE run_id = ${runId}
+            AND woke_json IS NOT NULL
+            AND name GLOB 'message-[0-9]*'
+        `;
+      const memberSteps = memberRows.map(({ name, status, result_json }) => ({
+        name,
+        status,
+        result: result_json === null ? null : jsonValue(result_json),
+      }));
+      const roster = resolveDiscussionRoster(initialParticipants, memberSteps);
+      let nextStepSeq = 0;
+      for (const step of memberSteps) {
+        const match = /^member-model-(\d+)$/.exec(step.name);
+        if (!match) continue;
+        const seq = Number(match[1]);
+        if (Number.isSafeInteger(seq)) nextStepSeq = Math.max(nextStepSeq, seq + 1);
+      }
+      let latestCompletedTurn = -1;
+      for (const row of messageRows) {
+        const match = /^message-(\d+)$/.exec(row.name);
+        if (!match) continue;
+        const turn = Number(match[1]);
+        if (Number.isSafeInteger(turn) && turn > latestCompletedTurn) {
+          latestCompletedTurn = turn;
+        }
+      }
+      return { roster, nextStepSeq, latestCompletedTurn };
+    }, Effect.orDie),
     discussionExecutionId: Effect.fn("WorkflowStore.discussionExecutionId")(function* (runId) {
       const [mark] = yield* sql<{ name: string }>`
         SELECT name FROM workflow_marks WHERE run_id = ${runId} AND name GLOB ${DISCUSSION_REOPEN + "*"}

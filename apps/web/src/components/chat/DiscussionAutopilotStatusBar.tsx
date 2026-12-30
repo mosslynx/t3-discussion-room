@@ -284,11 +284,17 @@ export function DiscussionAutopilotStatusBar({
   const hasActions =
     showMerge || showOpenThread || showEditRule || showPause || showResume || showStop || showStart;
 
+  const pauseRule = [
+    record.pauseAfterStagePass ? gt`Pause before starting the next stage` : null,
+    record.pauseRule,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const hasBodyContent = Boolean(
     display.description ||
     bindingChanges.length > 0 ||
     record.pauseEvidence ||
-    record.pauseRule ||
+    pauseRule ||
     display.canEditRule,
   );
 
@@ -446,7 +452,7 @@ export function DiscussionAutopilotStatusBar({
                 {record.pauseEvidence}
               </p>
             ) : null}
-            {record.pauseRule ? (
+            {pauseRule ? (
               <p
                 data-discussion-autopilot-rule="true"
                 dir="auto"
@@ -455,7 +461,7 @@ export function DiscussionAutopilotStatusBar({
                 <span className="font-medium text-foreground/85">
                   <T>Pause rule:</T>
                 </span>{" "}
-                {record.pauseRule}
+                {pauseRule}
               </p>
             ) : display.canEditRule ? (
               <p className="text-muted-foreground/80">

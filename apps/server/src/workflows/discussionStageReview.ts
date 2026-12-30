@@ -10,11 +10,7 @@ import {
   type ChatAttachment,
 } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type {
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2Run,
-  OrchestrationV2TurnItem,
-} from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
   DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS,
@@ -25,7 +21,7 @@ import {
   type DiscussionStageVerdict,
 } from "@t3tools/contracts/workflow";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { hasIndependentRunOrUserSteerSinceAnchor } from "@t3tools/shared/orchestrationV2ThreadError";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -611,9 +607,7 @@ export const verifyReusableStageReviewSnapshot = Effect.fn(
   ) {
     const recordsResult = yield* Effect.result(
       threads
-        .getThreadRecords(input.threadId, ["runs", "messages", "turnItems"], {
-          turnItemTypes: ["user_message"],
-        })
+        .getThreadRecords(input.threadId, ["runs"])
         .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
     );
     if (Result.isFailure(recordsResult)) {
@@ -626,12 +620,7 @@ export const verifyReusableStageReviewSnapshot = Effect.fn(
       implementationRunId: input.implementationRunId,
       settledRunId: input.settledRunId,
     };
-    if (
-      detectNewerRunInRecords(recordsResult.success.runs, anchor, {
-        messages: recordsResult.success.messages ?? [],
-        turnItems: recordsResult.success.turnItems ?? [],
-      })
-    ) {
+    if (detectNewerRunInRecords(recordsResult.success.runs, anchor)) {
       return {
         ok: false,
         reason:
@@ -879,18 +868,16 @@ export function detectNewerRunInRecords(
     readonly implementationRunId?: RunId | undefined;
     readonly settledRunId?: RunId | undefined;
   },
-  options?: {
-    readonly messages?: ReadonlyArray<OrchestrationV2ConversationMessage>;
-    readonly turnItems?: ReadonlyArray<OrchestrationV2TurnItem>;
-  },
 ): boolean {
-  return hasIndependentRunOrUserSteerSinceAnchor({
-    runs,
-    ...(options?.messages === undefined ? {} : { messages: options.messages }),
-    ...(options?.turnItems === undefined ? {} : { turnItems: options.turnItems }),
-    implementationRunId: anchor.implementationRunId,
-    settledRunId: anchor.settledRunId,
-  });
+  return (
+    latestExecutedRun(runs)?.id !== (anchor.settledRunId ?? anchor.implementationRunId) ||
+    runs.some(
+      (run) =>
+        run.status === "queued" ||
+        ThreadManagement.isActiveRun(run) ||
+        run.delegatedCompletion?.delivery != null,
+    )
+  );
 }
 
 export const checkNewerImplementationRun = Effect.fn(
@@ -915,20 +902,13 @@ export const checkNewerImplementationRun = Effect.fn(
   }
   const result = yield* Effect.result(
     threads
-      .getThreadRecords(threadId, ["runs", "messages", "turnItems"], {
-        turnItemTypes: ["user_message"],
-      })
+      .getThreadRecords(threadId, ["runs"])
       .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
   );
   if (Result.isFailure(result)) {
     return "transient_error";
   }
-  return detectNewerRunInRecords(result.success.runs, anchor, {
-    messages: result.success.messages ?? [],
-    turnItems: result.success.turnItems ?? [],
-  })
-    ? "newer"
-    : "none";
+  return detectNewerRunInRecords(result.success.runs, anchor) ? "newer" : "none";
 });
 
 export const hasNewerImplementationRun = Effect.fn(
@@ -1099,9 +1079,7 @@ export const freezeDiscussionStageReviewSnapshot = Effect.fn(
       (anchor.implementationRunId !== undefined || anchor.settledRunId !== undefined)
         ? yield* Effect.result(
             threads
-              .getThreadRecords(input.threadId, ["runs", "attempts", "messages", "turnItems"], {
-                turnItemTypes: ["user_message"],
-              })
+              .getThreadRecords(input.threadId, ["runs", "attempts"])
               .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
           )
         : null;
@@ -1154,10 +1132,7 @@ export const freezeDiscussionStageReviewSnapshot = Effect.fn(
     const workspaceMoved = worktreeMoved || projectRootMoved;
     const preFreezeNewer =
       threadRecords !== null && Result.isSuccess(threadRecords)
-        ? detectNewerRunInRecords(threadRecords.success.runs, anchor, {
-            messages: threadRecords.success.messages ?? [],
-            turnItems: threadRecords.success.turnItems ?? [],
-          })
+        ? detectNewerRunInRecords(threadRecords.success.runs, anchor)
         : false;
     if (workspaceMoved || preFreezeNewer) {
       return {

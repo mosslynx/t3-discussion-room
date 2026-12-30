@@ -26,6 +26,7 @@ import {
   discussionScope,
   indexDiscussionStageReviews,
   isDiscussionArchived,
+  resolveDiscussionMemberModels,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
   discussionMessageStep,
@@ -35,10 +36,12 @@ import {
   type WorkflowRunDetail,
 } from "@t3tools/contracts/workflow";
 import {
+  buildDiscussionHandoffSeed,
   deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
   formatDiscussionAutopilotResumeUnrecoverableReason,
   formatDiscussionStageReviewStage,
+  hasDiscussionHandoffText,
   isDiscussionAutopilotActive,
   isDiscussionAutopilotOwningStageReviewBanner,
   reconcileDraftAutopilotOnMemberRemoved,
@@ -72,6 +75,7 @@ import {
 } from "@t3tools/client-runtime/providerSkills";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import {
   ignoredBareMentionNames,
@@ -246,6 +250,7 @@ import {
   cancelDiscussionStageReview,
   clearStagedDiscussionAudience,
   clearStagedDiscussionReview,
+  discussionHandoffDraftOwner,
   pauseDiscussionAutopilot,
   preflightDiscussionAutopilotResume,
   readStagedDiscussionAudience,
@@ -694,9 +699,11 @@ export function DiscussionComposer({
   environmentId,
   project,
   baseRef,
+  handoffBase,
   providers,
-  state: { draft, runId, threadKey },
+  state: { draft, runId, threadKey: routeThreadKey, handoff },
   onRunChange,
+  onHandoff,
   controls,
   workspaceHost,
   findOpen,
@@ -723,6 +730,7 @@ export function DiscussionComposer({
   const managedPolicy = useManagedPolicy(environmentId);
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const input = data?.discussion;
+  const threadKey = handoff ? discussionHandoffDraftOwner(handoff) : routeThreadKey;
   const roster = input && data ? resolveDiscussionRoster(input.participants, data.steps) : null;
   const timeline =
     input && data ? discussionTimeline(input, data.steps, data.discussionHistory) : [];
@@ -760,6 +768,8 @@ export function DiscussionComposer({
     environmentServerConfig?.environment.capabilities.discussionStageReviewRerun === true;
   const supportsDiscussionAutopilot =
     environmentServerConfig?.environment.capabilities.discussionAutopilot === true;
+  const supportsDiscussionMemberModelUpdates =
+    environmentServerConfig?.environment.capabilities.discussionMemberModelUpdates === true;
   const canResume = useAtomValue(serverEnvironment.resumeWorkflowRun.permissionAtom(environmentId));
   const start = useAtomCommand(serverEnvironment.startDiscussion, { reportFailure: false });
   const update = useAtomCommand(serverEnvironment.updateDiscussion, { reportFailure: false });
@@ -876,6 +886,12 @@ export function DiscussionComposer({
   };
   const attempt = useRef<{ id: string; payload: string } | null>(null);
   const composerRef = useRef<ChatComposerHandle>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Set the editor caret after the originating menu restores focus.
+  useEffect(() => {
+    if (!handoff) return;
+    const frame = requestAnimationFrame(() => composerRef.current?.focusAt(0));
+    return () => cancelAnimationFrame(frame);
+  }, [handoff]);
   const promptRef = useRef("");
   const composerImagesRef = useRef<ChatComposerProps["composerImagesRef"]["current"]>([]);
   const composerFilesRef = useRef<ChatComposerProps["composerFilesRef"]["current"]>([]);
@@ -896,6 +912,7 @@ export function DiscussionComposer({
       : (latest?.audience ?? (latest?.visibility === "single" ? latest.recipients : null));
   });
   const [response, setResponse] = useState<ResponseMode>(() => {
+    if (handoff) return handoff.responseMode;
     const initialStagedAudience = readStagedDiscussionAudience(environmentId, run?.runId ?? runId);
     if (initialStagedAudience?.audience?.length === 1) return "normal";
     return latest?.visibility === "independent"
@@ -943,17 +960,18 @@ export function DiscussionComposer({
     }
   }
   const [lastGroupResponse, setLastGroupResponse] = useState<"normal" | "free">(
-    latest?.automatic ? "free" : "normal",
+    handoff?.responseMode === "free" || latest?.automatic ? "free" : "normal",
   );
   const [followUps, setFollowUps] = useState(() =>
-    clampDiscussionFollowUps(latest?.followUps ?? 3),
+    clampDiscussionFollowUps(handoff?.followUps ?? latest?.followUps ?? 3),
   );
   const [autoSummarize, setAutoSummarize] = useState(
-    latest?.autoSummarize === true || typeof latest?.autoSummarize === "number",
+    handoff?.autoSummarize ??
+      (latest?.autoSummarize === true || typeof latest?.autoSummarize === "number"),
   );
   const [includeHistory, setIncludeHistory] = useState(latest?.includeHistory ?? false);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
-    latest?.runtimeMode ?? input?.runtimeMode ?? "approval-required",
+    handoff?.runtimeMode ?? latest?.runtimeMode ?? input?.runtimeMode ?? "approval-required",
   );
   const [replyQuotesByScope, setReplyQuotesByScope] = useState<
     ReadonlyMap<string, readonly DiscussionDraftQuote[]>
@@ -993,6 +1011,7 @@ export function DiscussionComposer({
   );
   const [draftSelections, setDraftSelections] = useState<ReadonlyArray<ModelSelection>>(() => {
     if (input) return [];
+    if (handoff) return handoff.selections;
     const initial = draft?.multipleModelSelections ?? (draft ? [draft.selectedModelSelection] : []);
     return initial.filter((item) =>
       options
@@ -1000,7 +1019,9 @@ export function DiscussionComposer({
         ?.some((model) => !model.isUnavailable && model.slug === item.model),
     );
   });
-  const [draftSummaryModel, setDraftSummaryModel] = useState<ModelSelection | null>(null);
+  const [draftSummaryModel, setDraftSummaryModel] = useState<ModelSelection | null>(
+    handoff?.summaryModel ?? null,
+  );
   const [pendingSummaryModel, setPendingSummaryModel] = useState<{
     readonly id: number;
     readonly value: ModelSelection | null;
@@ -1019,32 +1040,46 @@ export function DiscussionComposer({
       ? activePendingSummaryModel.value
       : (serverSummaryResolution?.summaryModel ?? null)
     : draftSummaryModel;
-  const [memberSelectionOverrides, setMemberSelectionOverrides] = useState<
-    ReadonlyMap<number, ModelSelection>
+  const [pendingMemberModels, setPendingMemberModels] = useState<
+    ReadonlyMap<
+      number,
+      {
+        readonly runId: string;
+        readonly id: string;
+        readonly value: ModelSelection;
+        readonly expectedStepSeq: number;
+      }
+    >
   >(() => new Map());
+  const [memberSelectionOverrides, setMemberSelectionOverrides] = useState<
+    ReadonlyMap<number, { readonly runId: string; readonly value: ModelSelection }>
+  >(() => new Map());
+  const serverMemberModelResolution =
+    roster && data ? resolveDiscussionMemberModels(roster.participants, data.steps) : null;
+  const serverMemberModelStepSeq = serverMemberModelResolution?.nextStepSeq ?? 0;
   const selections: ReadonlyArray<ModelSelection> = roster
     ? roster.participants.map((participant, index) => {
-        const override = memberSelectionOverrides.get(index);
-        if (override) {
-          return {
-            instanceId: participant.instanceId,
-            model: override.model,
-            ...(override.options ? { options: override.options } : {}),
-          };
+        const pending = pendingMemberModels.get(index);
+        if (
+          pending !== undefined &&
+          pending.runId === currentRunKey &&
+          serverMemberModelStepSeq < pending.expectedStepSeq
+        ) {
+          return pending.value;
         }
-        const latestModel = latest?.models[index];
-        if (latestModel) {
-          return {
-            instanceId: participant.instanceId,
-            model: latestModel.model,
-            ...(latestModel.options ? { options: latestModel.options } : {}),
-          };
+        const legacyOverride = !supportsDiscussionMemberModelUpdates
+          ? memberSelectionOverrides.get(index)
+          : undefined;
+        if (legacyOverride !== undefined && legacyOverride.runId === currentRunKey) {
+          return legacyOverride.value;
         }
-        return {
-          instanceId: participant.instanceId,
-          model: participant.model,
-          ...(participant.options ? { options: participant.options } : {}),
-        };
+        return (
+          serverMemberModelResolution?.selections[index] ?? {
+            instanceId: participant.instanceId,
+            model: participant.model,
+            ...(participant.options ? { options: participant.options } : {}),
+          }
+        );
       })
     : draftSelections;
   const members = roster?.participants ?? discussionMembers(draftSelections, names);
@@ -1381,6 +1416,12 @@ export function DiscussionComposer({
             : mutatingMembers
               ? gt`Updating members…`
               : gt`Wait for the current round to finish before changing members`;
+  const canEditModels =
+    (input ? canUpdate : canStart) &&
+    !ended &&
+    !busy &&
+    !mutatingMembers &&
+    run?.status !== "paused";
   const canEditSummaryModel = !input ? !busy : !ended && run?.status !== "paused" && canUpdate;
   const summaryModelDisabledReason = !input
     ? busy
@@ -1443,16 +1484,84 @@ export function DiscussionComposer({
     refresh();
   };
   const updateMemberSelection = (index: number, next: ModelSelection) => {
+    const normalizedNext: ModelSelection = {
+      instanceId: next.instanceId,
+      model: next.model,
+      ...(next.options?.length ? { options: next.options } : {}),
+    };
     if (roster) {
-      setMemberSelectionOverrides((previous) => new Map(previous).set(index, next));
+      const currentSelection = selections[index];
+      if (currentSelection && modelSelectionsEqual(currentSelection, normalizedNext)) return;
+      if (!supportsDiscussionMemberModelUpdates) {
+        setMemberSelectionOverrides((previous) =>
+          new Map(previous).set(index, { runId: currentRunKey, value: normalizedNext }),
+        );
+        return;
+      }
+      if (!run || !canEditModels) return;
+      const targetRunId = run.runId;
+      const requestId = randomUUID();
+      setPendingMemberModels((previous) => {
+        let maxPendingSeq = serverMemberModelStepSeq;
+        for (const entry of previous.values()) {
+          if (entry.runId === targetRunId && serverMemberModelStepSeq < entry.expectedStepSeq) {
+            maxPendingSeq = Math.max(maxPendingSeq, entry.expectedStepSeq);
+          }
+        }
+        const updated = new Map(previous);
+        updated.set(index, {
+          runId: targetRunId,
+          id: requestId,
+          value: normalizedNext,
+          expectedStepSeq: maxPendingSeq + 1,
+        });
+        return updated;
+      });
+      setError(null);
+      void update({
+        environmentId,
+        input: {
+          runId: targetRunId,
+          turn,
+          action: {
+            _tag: "setMemberModel",
+            member: index,
+            model: normalizedNext.model,
+            ...(normalizedNext.options?.length ? { options: normalizedNext.options } : {}),
+          },
+        },
+      }).then((result) => {
+        if (result._tag === "Failure") {
+          setPendingMemberModels((previous) => {
+            const current = previous.get(index);
+            if (!current || current.id !== requestId) return previous;
+            const updated = new Map(previous);
+            updated.delete(index);
+            return updated;
+          });
+          if (!isAtomCommandInterrupted(result)) {
+            const failureMessage = formatEnvironmentQueryError(result.cause, m);
+            setError(failureMessage);
+            toastManager.add({
+              type: "error",
+              title: gt`Could not update member model`,
+              description: failureMessage,
+            });
+          }
+          return;
+        }
+        refresh();
+      });
       return;
     }
-    setDraftSelections((previous) => previous.map((item, i) => (i === index ? next : item)));
+    setDraftSelections((previous) =>
+      previous.map((item, i) => (i === index ? normalizedNext : item)),
+    );
     setDraftAutopilotConfig((previous) => {
       if (previous === null || previous.implementer.member !== index) return previous;
       if (
         previous.implementer.modelSelection &&
-        previous.implementer.modelSelection.instanceId !== next.instanceId
+        previous.implementer.modelSelection.instanceId !== normalizedNext.instanceId
       ) {
         return null;
       }
@@ -1460,7 +1569,7 @@ export function DiscussionComposer({
         ...previous,
         implementer: {
           ...previous.implementer,
-          modelSelection: next,
+          modelSelection: normalizedNext,
         },
       };
     });
@@ -1794,6 +1903,8 @@ export function DiscussionComposer({
     currentDraft.images.length +
     currentDraft.files.length +
     currentDraft.persistedAttachments.length;
+  const emptyHandoff =
+    !!handoff && !totalDraftAttachmentCount && !hasDiscussionHandoffText(question);
   const hasUnsupportedConversationRef =
     currentDraft.environmentContexts.length > 0 ||
     activeThreadRefs.some((record) => {
@@ -2125,17 +2236,39 @@ export function DiscussionComposer({
   const openImplementFromTitleMenuStable = useStableCallback(() =>
     openImplementDialogFromMenu(null),
   );
+  const handoffStable = useStableCallback(() => {
+    if (!run || !roster || !canStart) return;
+    onHandoff(
+      buildDiscussionHandoffSeed({
+        environmentId,
+        projectId: project,
+        runId: run.runId,
+        title: publicDiscussionTitle,
+        activeMembers: roster.activeMembers,
+        implementations: linkableImplementations,
+        selections,
+        summaryModel: effectiveSummaryModel,
+        runtimeMode: compatibleRuntimeMode,
+        responseMode: response,
+        followUps,
+        autoSummarize,
+      }),
+    );
+  });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the active discussion's implement trigger for DiscussionTitle's overflow menu
   useEffect(() => {
     if (!run) return;
     return registerDiscussionImplementController(environmentId, run.runId, {
+      handoff: canStart ? handoffStable : undefined,
       canImplement: canDispatchImplementation,
       hasContinueTarget,
       openImplement: openImplementFromTitleMenuStable,
     });
   }, [
     canDispatchImplementation,
+    canStart,
     environmentId,
+    handoffStable,
     hasContinueTarget,
     openImplementFromTitleMenuStable,
     run,
@@ -2586,6 +2719,7 @@ export function DiscussionComposer({
     setBusy(false);
   };
   const send = async (options?: { readonly interrupt?: boolean }) => {
+    if (emptyHandoff) return;
     const targetKey = composerTargetKey(target);
     if (notifyIfDraftWorkPending(targetKey, m)) return;
     if (discussionUsageLimitsCommand && isUsageLimitsCommand(question)) {
@@ -2766,7 +2900,13 @@ export function DiscussionComposer({
             draftSummaryModel,
           );
       if (!run && !initial) return;
-      const payload = JSON.stringify([turn, interrupt, message, initial]);
+      const payload = JSON.stringify([
+        turn,
+        interrupt,
+        message,
+        initial,
+        audience === null ? handoffBase?.handoff : null,
+      ]);
       const id = attempt.current?.payload === payload ? attempt.current.id : randomUUID();
       attempt.current = { payload, id };
       setError(null);
@@ -2774,7 +2914,14 @@ export function DiscussionComposer({
         const armedAutopilot = audience === null ? draftAutopilotConfig : null;
         const result = await start({
           environmentId,
-          input: { idempotencyKey: id, discussion: { ...initial, chat: routing } },
+          input: {
+            idempotencyKey: id,
+            discussion: {
+              ...initial,
+              chat: routing,
+              ...(handoffBase && audience === null ? { handoff: handoffBase.handoff } : {}),
+            },
+          },
         });
         if (result._tag === "Failure") setError(formatEnvironmentQueryError(result.cause, m));
         else {
@@ -2800,6 +2947,7 @@ export function DiscussionComposer({
               runId: result.value.runId,
               idempotencyKey: randomUUID(),
               implementer: resolvedImplementer,
+              pauseAfterStagePass: armedAutopilot.pauseAfterStagePass,
               pauseRule: armedAutopilot.pauseRule,
             });
             if (!autopilotOutcome.ok && !autopilotOutcome.cancelled && autopilotOutcome.error) {
@@ -3049,7 +3197,8 @@ export function DiscussionComposer({
     invalidMentionError !== null &&
     blocked === invalidMentionError &&
     isTypingLeadingDiscussionMention(question, members, activeEligible);
-  const problem = (suppressMentionAlert ? null : blocked) ?? error;
+  const problem =
+    (suppressMentionAlert || (handoffBase?.pending && !baseRef) ? null : blocked) ?? error;
   const controlsBar = (
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
       {members.length > 0 && (input || members.length > 1) ? (
@@ -3732,6 +3881,15 @@ export function DiscussionComposer({
           gitCwd={gitCwd ?? null}
           runId={run ? run.runId : null}
           discussionInput={input ?? null}
+          draftHandoff={
+            handoff
+              ? {
+                  handoff: handoffBase?.handoff ?? { sourceRunId: handoff.discussion.runId },
+                  baseRef: baseRef ?? "",
+                  hasReferences: audience === null && distinctConversationRefCount > 0,
+                }
+              : undefined
+          }
           steps={data?.steps ?? []}
           discussionHistory={data?.discussionHistory}
           threadsById={run ? implementationThreadsById : undefined}
@@ -4340,7 +4498,11 @@ export function DiscussionComposer({
                         sendDisabledReason: localCommandDraft
                           ? null
                           : (blocked ??
-                            (selections.length < 2 ? gt`Choose at least two models` : null)),
+                            (selections.length < 2
+                              ? gt`Choose at least two models`
+                              : emptyHandoff
+                                ? gt`Add a message or attachment`
+                                : null)),
                         onSend: (event, dispatchMode, submissionIntent) => {
                           event?.preventDefault();
                           const interrupt =
@@ -4437,7 +4599,33 @@ export function DiscussionComposer({
               ) : skillNotice ? (
                 <p className="mt-2 px-2 text-xs text-muted-foreground">{skillNotice}</p>
               ) : null}
-              {!input ? (
+              {handoff && handoffBase ? (
+                <div
+                  role="status"
+                  className="mt-2 flex min-w-0 items-center justify-center gap-1.5 overflow-hidden px-2 text-xs whitespace-nowrap text-muted-foreground"
+                >
+                  <GitBranchIcon className="size-3 shrink-0" aria-hidden />
+                  <span className="shrink-0">{gt`Code baseline`}</span>
+                  <SharedTooltipTrigger
+                    label={handoffBase.branch ?? "HEAD"}
+                    render={
+                      <span className="truncate font-mono" dir="ltr">
+                        {handoffBase.branch ?? "HEAD"}
+                      </span>
+                    }
+                  />
+                  <span className="shrink-0 font-mono">{baseRef?.slice(0, 7) ?? "…"}</span>
+                  {handoffBase.fallback ? (
+                    <span className="truncate text-warning">{gt`Worktree unavailable, using project HEAD`}</span>
+                  ) : null}
+                  {handoffBase.dirty ? (
+                    <span className="truncate text-warning">{gt`Uncommitted changes excluded`}</span>
+                  ) : null}
+                  {handoff.running ? (
+                    <span className="truncate text-warning">{gt`Implementation in progress`}</span>
+                  ) : null}
+                </div>
+              ) : !input ? (
                 <p className="mt-3 px-3 text-center text-xs text-muted-foreground">
                   <T>
                     Each model uses your quota and a separate worktree at commit{" "}
@@ -4492,13 +4680,7 @@ export function DiscussionComposer({
               }
               runActive={!!run && !ended}
               isStarted={Boolean(input)}
-              canEditModels={
-                (input ? canUpdate : canStart) &&
-                !ended &&
-                !busy &&
-                !mutatingMembers &&
-                run?.status !== "paused"
-              }
+              canEditModels={canEditModels}
               canManageMembers={canManageMembers}
               memberManageDisabledReason={memberManageDisabledReason}
               summaryModel={effectiveSummaryModel}
@@ -4527,6 +4709,7 @@ export function DiscussionComposer({
               }
               compactingMemberIndices={compactingMemberIndices}
               isDiscussionRunning={canStop || busy}
+              onHandoff={run && canStart ? handoffStable : undefined}
               onBackToAllThreads={() =>
                 discussionSidebarSlot.setPeekedDiscussionKey(currentDiscussionKey)
               }

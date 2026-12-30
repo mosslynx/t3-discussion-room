@@ -30,7 +30,6 @@ import {
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   collectImplementationRunCohort,
-  hasIndependentRunOrUserSteerSinceAnchor,
   parseStageReviewCollectReportParentRunId,
   stageReviewCollectReportMessageId,
 } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -244,7 +243,8 @@ describe("decideAutopilot", () => {
       stageCount: 2,
     });
 
-    const freshRevise = decideAutopilot(record, {
+    const gated = { ...record, pauseAfterStagePass: true };
+    const freshRevise = decideAutopilot(gated, {
       phase: "implementing",
       report: baseReport,
       verdict: reviseVerdict,
@@ -280,7 +280,9 @@ describe("decideAutopilot", () => {
       initialBaseRef: "a".repeat(40),
     });
 
-    // partial + pass => advance (never pause/stop!)
+    const gated = { ...record, pauseAfterStagePass: true };
+
+    // With the default setting a partial pass advances automatically.
     expect(
       decideAutopilot(record, {
         phase: "implementing",
@@ -319,9 +321,23 @@ describe("decideAutopilot", () => {
       nextHint: "Stage 2: UI wiring",
     });
 
+    expect(
+      decideAutopilot(gated, {
+        phase: "implementing",
+        report: { ...baseReport, remainingStages: ["Stage 2: UI wiring"] },
+        verdict: passVerdict,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: false,
+      }),
+    ).toMatchObject({
+      _tag: "pause",
+      reason: "Stage passed. Confirm before starting the next stage.",
+    });
+
     // goalCompleted on normal review => triggers final_audit first
     expect(
-      decideAutopilot(record, {
+      decideAutopilot(gated, {
         phase: "implementing",
         report: { ...baseReport, goalCompleted: true },
         verdict: passVerdict,
@@ -344,7 +360,7 @@ describe("decideAutopilot", () => {
     ).toMatchObject({ _tag: "final_audit" });
 
     // final_audit + pass + independent coverage => deliver!
-    const delivered = decideAutopilot(record, {
+    const delivered = decideAutopilot(gated, {
       phase: "implementing",
       report: { ...baseReport, goalCompleted: true },
       verdict: { ...passVerdict, goalCompleted: true },
@@ -960,16 +976,6 @@ describe("prompts, coverage, and cohort tracking", () => {
     expect(cohort.has(run1)).toBe(true);
     expect(cohort.has(collectRun)).toBe(true);
 
-    // Subordinate collect_report run does NOT trigger interference when settling on collectRun
-    expect(
-      hasIndependentRunOrUserSteerSinceAnchor({
-        runs,
-        messages,
-        implementationRunId: run1,
-        settledRunId: collectRun,
-      }),
-    ).toBe(false);
-
     // A later stage's collect_report run belongs ONLY to otherStageRun, NOT run1
     const otherCollectMsgId = stageReviewCollectReportMessageId({
       parentRunId: otherStageRun,
@@ -998,42 +1004,12 @@ describe("prompts, coverage, and cohort tracking", () => {
     // A user-authored message spoofing the collect prefix MUST NOT join the cohort
     const forgedMessages = [messages[0]!, { ...messages[1]!, createdBy: "user" as const }];
     expect(
-      hasIndependentRunOrUserSteerSinceAnchor({
+      collectImplementationRunCohort({
         runs,
         messages: forgedMessages,
         implementationRunId: run1,
-        settledRunId: run1,
-      }),
-    ).toBe(true);
-
-    // Failed anchor is rejected for unattended auto-revise, but permitted when user explicitly resumes.
-    const failedRun = { ...makeRun(run1, 1), status: "failed" as const };
-    expect(
-      hasIndependentRunOrUserSteerSinceAnchor({
-        runs: [failedRun],
-        messages: [messages[0]!],
-        implementationRunId: run1,
-        settledRunId: run1,
-      }),
-    ).toBe(true);
-    expect(
-      hasIndependentRunOrUserSteerSinceAnchor({
-        runs: [failedRun],
-        messages: [messages[0]!],
-        implementationRunId: run1,
-        settledRunId: run1,
-        allowTerminalNonCompletedAnchor: true,
-      }),
+      }).has(collectRun),
     ).toBe(false);
-    expect(
-      hasIndependentRunOrUserSteerSinceAnchor({
-        runs: [failedRun, makeRun(otherStageRun, 2)],
-        messages: [messages[0]!],
-        implementationRunId: run1,
-        settledRunId: run1,
-        allowTerminalNonCompletedAnchor: true,
-      }),
-    ).toBe(true);
   });
 });
 

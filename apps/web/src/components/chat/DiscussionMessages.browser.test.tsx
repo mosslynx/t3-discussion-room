@@ -4,6 +4,10 @@ import {
   decodeComposerContextClipboardHtml,
   decodeComposerContextFragment,
 } from "@t3tools/shared/composerContextClipboard";
+import {
+  formatComposerContextReference,
+  threadContextRecord,
+} from "@t3tools/shared/composerContextReferences";
 import appCss from "../../index.css?inline";
 import { AuthFilesystemReadScope, AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -4459,6 +4463,7 @@ it("DiscussionAutopilotStatusBar renders live status, evidence, delivery summary
       status: "running",
       phase: "implementing",
       implementer: baseImplementer,
+      pauseAfterStagePass: true,
       pauseRule: "Pause before touching production DB migrations",
       activeThreadId: ThreadId.make("impl-auto-1"),
       stageCount: 2,
@@ -4482,6 +4487,7 @@ it("DiscussionAutopilotStatusBar renders live status, evidence, delivery summary
 
     await expect.element(page.getByText("Autopilot · Implementing")).toBeVisible();
     await expect.element(page.getByText("Stage 2 · Rev 1")).toBeVisible();
+    await expect.element(page.getByText(/Pause before starting the next stage/)).toBeVisible();
     await expect
       .element(page.getByText(/Pause before touching production DB migrations/))
       .toBeVisible();
@@ -4798,6 +4804,7 @@ it("DiscussionAutopilotDialog configures start options with approval-required wa
         followUps: 2,
       },
       pauseRule: "Ask before deleting files",
+      pauseAfterStagePass: true,
       stageCount: 0,
       revisionCount: 0,
       discussionRoundCount: 1,
@@ -4840,12 +4847,18 @@ it("DiscussionAutopilotDialog configures start options with approval-required wa
       .element(page.getByLabelText("Pause and ask me when…"))
       .toHaveValue("Ask before deleting files");
     await expect.element(page.getByRole("button", { name: "Update rule" })).toBeVisible();
+    const pauseAfterStage = page.getByRole("checkbox", {
+      name: "Pause before starting the next stage",
+    });
+    await expect.element(pauseAfterStage).toBeChecked();
+    await userEvent.click(pauseAfterStage);
     await userEvent.click(page.getByRole("button", { name: "Save & resume" }));
     await expect.poll(() => updateDiscussionSpy.mock.calls.length).toBe(1);
     expect(updateDiscussionSpy.mock.calls[0]?.[1]?.input).toMatchObject({
       runId: "run-autopilot-edit",
       action: {
         _tag: "resumeAutopilot",
+        pauseAfterStagePass: false,
         pauseRule: "Ask before deleting files",
         expectedAutopilotId: "autopilot:live",
         expectedPausedSeq: 4,
@@ -7835,6 +7848,19 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
     ],
   };
 
+  const sourceThread = threadContextRecord(
+    { environmentId, threadId: ThreadId.make("source-implementation") },
+    "Original implementation",
+  );
+  const handoffDiscussion: DiscussionInput = {
+    ...discussion,
+    handoff: { sourceRunId: "prior-discussion", sourceBranch: "feat/base" },
+    chat: {
+      ...discussion.chat!,
+      materials: { attachments: [], context: { version: 1, records: [sourceThread] } },
+    },
+  };
+
   // 1. DiscussionImplementDialog: select feat/base -> updates OID preview + uncommitted reminder -> forwards baseRef + expectedStartOid.
   {
     await using _screen = await render(
@@ -7846,7 +7872,7 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
             gitCwd="/repo"
             baseRef={mainOid}
             runId="run-start-branch-impl"
-            discussionInput={discussion}
+            discussionInput={{ ...handoffDiscussion, handoff: { sourceRunId: "prior-discussion" } }}
             discussionTitle="Pick start branch"
             request={{ turn: 0 }}
             steps={[]}
@@ -7883,6 +7909,8 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
     await expect.poll(() => startImplSpy.mock.calls.length).toBe(1);
     expect(startImplSpy.mock.calls[0]?.[1]?.input).toMatchObject({
       runId: "run-start-branch-impl",
+      text: expect.stringContaining(formatComposerContextReference(sourceThread)),
+      context: { records: expect.arrayContaining([sourceThread]) },
       workspace: "worktree",
       baseRef: "feat/base",
       expectedStartOid: featBaseOid,
@@ -7899,7 +7927,7 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
             projectId={ProjectId.make("project-1")}
             gitCwd="/repo"
             runId="run-start-branch-autopilot"
-            discussionInput={discussion}
+            discussionInput={handoffDiscussion}
             steps={[]}
             members={discussion.participants}
             activeMemberIndices={[0, 1]}
@@ -7920,6 +7948,13 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
       { router: `/${environmentId}/host-thread?discussion=run-start-branch-autopilot` },
     );
 
+    await expect.element(page.getByText("The branch has changed since handoff.")).toBeVisible();
+    const includeSources = page.getByRole("checkbox", { name: "Include handoff references" });
+    await expect.element(includeSources).toBeChecked();
+    await userEvent.click(includeSources);
+    await userEvent.click(page.getByRole("combobox", { name: "Start branch" }));
+    await userEvent.click(page.getByRole("option", { name: /main/ }));
+    await expect.element(page.getByText("(1111111)")).toBeVisible();
     await userEvent.click(page.getByRole("combobox", { name: "Start branch" }));
     await userEvent.click(page.getByRole("option", { name: "feat/base" }));
 
@@ -7927,15 +7962,22 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
     await expect.element(page.getByText(/Delivery comparison target:/)).toBeVisible();
     await expect.element(page.getByText("1111111")).toBeVisible();
 
+    const pauseAfterStage = page.getByRole("checkbox", {
+      name: "Pause before starting the next stage",
+    });
+    await expect.element(pauseAfterStage).not.toBeChecked();
+    await userEvent.click(pauseAfterStage);
     await userEvent.click(page.getByRole("button", { name: "Start Autopilot" }));
     await expect.poll(() => updateDiscussionSpy.mock.calls.length).toBe(1);
     const startAction = updateDiscussionSpy.mock.calls[0]?.[1]?.input.action;
     expect(startAction).toMatchObject({
       _tag: "startAutopilot",
+      pauseAfterStagePass: true,
       implementer: {
         workspace: "worktree",
         baseRef: "feat/base",
         expectedStartOid: featBaseOid,
+        includeHandoffReferences: false,
       },
     });
     if (startAction && startAction._tag === "startAutopilot") {
@@ -7960,7 +8002,12 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
         deliveryCompareOid: mainOid,
       }),
     );
-    _startPointSpy.mockImplementation(() => detachedStartPointAtom as never);
+    const missingBranch = Atom.make(
+      AsyncResult.success({ source: "unavailable", commitOid: null }),
+    );
+    _startPointSpy.mockImplementation(
+      ({ input }) => (input.baseRef ? missingBranch : detachedStartPointAtom) as never,
+    );
 
     await using _screen = await render(
       <ToastProvider timeout={0}>
@@ -7971,7 +8018,7 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
             gitCwd="/repo"
             baseRef={staleDiscussionBaseRef}
             runId="run-start-branch-detached"
-            discussionInput={discussion}
+            discussionInput={handoffDiscussion}
             discussionTitle="Detached HEAD start"
             request={{ turn: 0 }}
             steps={[]}
@@ -7994,6 +8041,7 @@ it("allows selecting a local start branch in DiscussionImplementDialog and Discu
     );
 
     await expect.element(page.getByText(/3333333/)).toBeVisible();
+    await expect.element(page.getByText(/Handoff branch unavailable/)).toBeVisible();
     await expect.element(page.getByText(/detached HEAD/)).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Start implementation" }));
     await expect.poll(() => startImplSpy.mock.calls.length).toBe(2);
