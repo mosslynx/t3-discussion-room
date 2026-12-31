@@ -38,6 +38,7 @@ import {
   stageReviewNeedsOverride,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { DiscussionHistoryViewState } from "@t3tools/client-runtime/state/discussion-history";
 import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
@@ -1554,6 +1555,7 @@ function DiscussionImplementationMilestoneStrip({
 export function DiscussionMessages({
   environmentId,
   workspaceRoot,
+  hostThreadRef,
   data,
   jumpToEnd,
   timeline,
@@ -1612,6 +1614,7 @@ export function DiscussionMessages({
 }: {
   environmentId: EnvironmentId;
   workspaceRoot?: string | null | undefined;
+  hostThreadRef?: ScopedThreadRef | null | undefined;
   data: WorkflowRunDetail;
   jumpToEnd: RefObject<(() => void) | null>;
   timeline: DiscussionTimeline;
@@ -1707,11 +1710,16 @@ export function DiscussionMessages({
   const [mergeTarget, setMergeTarget] = useState<DiscussionImplementationMergeTarget | null>(null);
   const markdownPropsForStep = (step: WorkflowStep) => {
     const stepEnvId = discussionStepEnvironmentId(step.environmentId, environmentId);
-    const threadRef = step.threadId
+    const stepThreadRef = step.threadId
       ? scopeThreadRef(stepEnvId, ThreadId.make(step.threadId))
       : undefined;
+    const fallbackThreadRef =
+      hostThreadRef && hostThreadRef.environmentId === stepEnvId ? hostThreadRef : undefined;
+    const threadRef = stepThreadRef ?? fallbackThreadRef;
     const stepCwd =
-      (threadRef ? readThreadShell(threadRef)?.worktreePath : null) ?? workspaceRoot ?? undefined;
+      (stepThreadRef ? readThreadShell(stepThreadRef)?.worktreePath : null) ??
+      workspaceRoot ??
+      undefined;
     return {
       environmentId: stepEnvId,
       threadRef,
@@ -3579,6 +3587,7 @@ export function DiscussionMessages({
                           status={summaryInfo.status}
                           summary={summaryInfo.summary}
                           timestamp={discussionStepTimestamp(summaryInfo.step)}
+                          markdownProps={markdownPropsForStep(summaryInfo.step)}
                           members={members}
                           audienceMembers={turnAudienceMembers}
                           defaultMemberIndex={defaultSummaryMember}

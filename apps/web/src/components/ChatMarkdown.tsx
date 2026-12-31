@@ -875,6 +875,7 @@ function useChatMarkdownState(
         source,
         resolvedFilePath: await resolveFilePath?.(),
         cwd,
+        environmentId,
         threadRef,
         // Read the connection on click; reconnect replaces it, and subscriptions would refresh every markdown
         // context.
@@ -1349,7 +1350,7 @@ function useChatMarkdownState(
         onOpenInPanel={(path, isDirectory) => openFileInPanel(fileLinkMeta, path, isDirectory)}
         resolveOpenInDiff={() => resolveOpenInDiff(fileLinkMeta)}
         onOpenMedia={
-          threadRef && canPreviewMedia
+          (threadRef || (environmentId !== null && Boolean(cwd?.trim()))) && canPreviewMedia
             ? () => openMarkdownMedia(mediaPath, async () => (await resolveHostPath()).absolutePath)
             : undefined
         }

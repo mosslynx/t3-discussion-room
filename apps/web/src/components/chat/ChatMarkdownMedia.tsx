@@ -33,6 +33,7 @@ import {
 import type { MessageResolver } from "../../i18n/messages";
 import { cn } from "../../lib/utils";
 import { DRIVE_COLON } from "@t3tools/shared/markdownClipboard";
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { rightPanelHostRef, useRightPanelStore } from "../../rightPanelStore";
 import { readProject, readThreadShell } from "../../state/entities";
 import { cancelDetachedImage } from "../media/cancelDetachedImage";
@@ -412,12 +413,20 @@ type ChatMarkdownAssetResource = Extract<
 
 export function threadPanelRoot(ref: ScopedThreadRef): string | undefined {
   const shell = readThreadShell(ref);
-  if (!shell) return undefined;
+  if (shell) {
+    return (
+      shell.worktreePath ??
+      (shell.projectId
+        ? readProject({ environmentId: ref.environmentId, projectId: shell.projectId })
+            ?.workspaceRoot
+        : undefined)
+    );
+  }
+  const draft = useComposerDraftStore.getState().getDraftThreadByRef(ref);
+  if (!draft) return undefined;
   return (
-    shell.worktreePath ??
-    (shell.projectId
-      ? readProject({ environmentId: ref.environmentId, projectId: shell.projectId })?.workspaceRoot
-      : undefined)
+    draft.worktreePath ??
+    readProject({ environmentId: ref.environmentId, projectId: draft.projectId })?.workspaceRoot
   );
 }
 

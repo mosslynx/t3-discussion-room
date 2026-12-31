@@ -16,7 +16,7 @@ import {
   PlayIcon,
   RefreshCwIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { type ComponentProps, useState } from "react";
 import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
@@ -130,6 +130,7 @@ export function DiscussionRoundSummaryCard({
   status,
   summary,
   timestamp,
+  markdownProps,
   members,
   audienceMembers,
   defaultMemberIndex,
@@ -150,6 +151,12 @@ export function DiscussionRoundSummaryCard({
   readonly status: WorkflowStep["status"];
   readonly summary: DiscussionRoundSummary | null;
   readonly timestamp?: string | null | undefined;
+  readonly markdownProps?:
+    | Pick<
+        ComponentProps<typeof ChatMarkdown>,
+        "environmentId" | "threadRef" | "cwd" | "onImageExpand"
+      >
+    | undefined;
   readonly members: DiscussionInput["participants"];
   readonly audienceMembers: readonly number[];
   readonly defaultMemberIndex: number;
@@ -367,7 +374,12 @@ export function DiscussionRoundSummaryCard({
           data-discussion-quote-author={gt`Round summary`}
           className="mt-3 min-w-0"
         >
-          <ChatMarkdown text={markdown} cwd={undefined} className="text-sm leading-relaxed" />
+          <ChatMarkdown
+            text={markdown}
+            cwd={undefined}
+            {...markdownProps}
+            className="text-sm leading-relaxed"
+          />
         </div>
       ) : null}
       {canImplement && onImplement ? (

@@ -29,7 +29,6 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { cn } from "../../lib/cn";
-import { tryOpenWebLink } from "../../lib/openExternalUrl";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useEnvironmentScope } from "../../state/session";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
@@ -41,6 +40,7 @@ import {
   createDiscussionMentionLinkCustomization,
   handleDiscussionMarkdownLinkPress,
 } from "./discussionMemberColors";
+import { useDiscussionMarkdownLinkOpener } from "./DiscussionMarkdownLinkContext";
 
 const EMPTY_MEMBERS: ReadonlyArray<{ readonly name: string }> = [];
 
@@ -111,6 +111,10 @@ export function DiscussionMemberRequests(props: DiscussionMemberRequestsProps) {
   const gt = useGT();
   const m = useMessages();
   const markdownStyles = useMarkdownPreviewStyles();
+  const openMarkdownLink = useDiscussionMarkdownLinkOpener({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+  });
   const members = props.members ?? EMPTY_MEMBERS;
   const mentionLinkCustomization = createDiscussionMentionLinkCustomization(members);
   const threadRef = scopeThreadRef(props.environmentId, ThreadId.make(props.threadId));
@@ -320,7 +324,7 @@ export function DiscussionMemberRequests(props: DiscussionMemberRequestsProps) {
                     textStyle={markdownStyles.nativeTextStyle}
                     linkCustomization={mentionLinkCustomization}
                     onLinkPress={(href) =>
-                      handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
+                      handleDiscussionMarkdownLinkPress(href, openMarkdownLink)
                     }
                   />
                   {question.options.length > 0 ? (

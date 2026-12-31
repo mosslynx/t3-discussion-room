@@ -5069,6 +5069,7 @@ export default function ChatView(props: ChatViewProps) {
                   state: openDiscussion,
                   renderComposer,
                   gitCwd: discussionGitCwd,
+                  hostThreadRef: activeThreadRef,
                   controls: discussionControls,
                   environmentId,
                   project: discussionProject.id,

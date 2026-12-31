@@ -63,7 +63,6 @@ import { Menu } from "../../components/ui/Menu";
 import { assetImageSource } from "../../lib/assetImageSource";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { tryOpenWebLink } from "../../lib/openExternalUrl";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useAssetUrl } from "../../state/assets";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
@@ -92,6 +91,7 @@ import {
   findDiscussionMemberIndexByName,
   handleDiscussionMarkdownLinkPress,
 } from "./discussionMemberColors";
+import { useDiscussionMarkdownLinkOpener } from "./DiscussionMarkdownLinkContext";
 import { DiscussionMemberRequests } from "./DiscussionMemberRequests";
 import { DiscussionSummaryCard } from "./DiscussionSummaryCard";
 
@@ -349,25 +349,24 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
     displayQuestion,
     props.members,
   );
+  const openPromptMarkdownLink = useDiscussionMarkdownLinkOpener({
+    environmentId: props.environmentId,
+  });
   const handlePromptLinkPress = (href: string) => {
-    handleDiscussionMarkdownLinkPress(
-      href,
-      (url) => void tryOpenWebLink(url),
-      (memberIndex) => {
-        const target = jumpItems.find((item) => item.member === memberIndex);
-        if (!target) return;
-        void Haptics.selectionAsync();
-        if (
-          isIndependentComparison &&
-          props.activeIndependentMember !== "all" &&
-          props.activeIndependentMember !== target.member
-        ) {
-          props.onSelectIndependentTab(turn, target.member);
-        } else {
-          props.onJumpToRow(target.rowKey);
-        }
-      },
-    );
+    handleDiscussionMarkdownLinkPress(href, openPromptMarkdownLink, (memberIndex) => {
+      const target = jumpItems.find((item) => item.member === memberIndex);
+      if (!target) return;
+      void Haptics.selectionAsync();
+      if (
+        isIndependentComparison &&
+        props.activeIndependentMember !== "all" &&
+        props.activeIndependentMember !== target.member
+      ) {
+        props.onSelectIndependentTab(turn, target.member);
+      } else {
+        props.onJumpToRow(target.rowKey);
+      }
+    });
   };
 
   return (
@@ -1105,6 +1104,10 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
   const stepEnvironmentId = step
     ? discussionStepEnvironmentId(step.environmentId, props.environmentId)
     : props.environmentId;
+  const openReplyMarkdownLink = useDiscussionMarkdownLinkOpener({
+    environmentId: stepEnvironmentId,
+    threadId: step?.threadId,
+  });
   const stepThreadKey = step?.threadId ? `${stepEnvironmentId}:${step.threadId}` : null;
   const isLatestTurnForThread =
     stepThreadKey !== null && props.latestReplyKeyByThreadMap.get(stepThreadKey) === name;
@@ -1506,7 +1509,7 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
                 textStyle={markdownStyles.nativeTextStyle}
                 linkCustomization={mentionLinkCustomization}
                 onLinkPress={(href) =>
-                  handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
+                  handleDiscussionMarkdownLinkPress(href, openReplyMarkdownLink)
                 }
               />
               {replyTimestampLabel || completedText.length >= LONG_REPLY_COLLAPSE_THRESHOLD ? (

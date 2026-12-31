@@ -1,10 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
+import { discussionStepEnvironmentId } from "@t3tools/client-runtime/discussion";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { workflowRunState } from "@t3tools/client-runtime/workflows";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { WorkflowRunDetail } from "@t3tools/contracts/workflow";
+import { ThreadId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { WorkflowRunDetail, WorkflowStep } from "@t3tools/contracts/workflow";
 import { T, useGT, useMessages } from "gt-react";
 import { CheckIcon } from "lucide-react";
 import { useState } from "react";
+import { readThreadShell } from "../../state/entities";
 import { formatEnvironmentQueryError } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -15,13 +19,32 @@ import { discussionRounds } from "./discussion.logic";
 
 export function DiscussionRounds({
   environmentId,
+  gitCwd,
+  hostThreadRef,
   data,
   onBack,
 }: {
   readonly environmentId: EnvironmentId;
+  readonly gitCwd?: string | null | undefined;
+  readonly hostThreadRef?: ScopedThreadRef | null | undefined;
   readonly data: WorkflowRunDetail;
   readonly onBack: () => void;
 }) {
+  const markdownPropsForStep = (step: WorkflowStep) => {
+    const stepEnvId = discussionStepEnvironmentId(step.environmentId, environmentId);
+    const stepThreadRef = step.threadId
+      ? scopeThreadRef(stepEnvId, ThreadId.make(step.threadId))
+      : undefined;
+    const fallbackThreadRef =
+      hostThreadRef && hostThreadRef.environmentId === stepEnvId ? hostThreadRef : undefined;
+    const stepCwd =
+      (stepThreadRef ? readThreadShell(stepThreadRef)?.worktreePath : null) ?? gitCwd ?? undefined;
+    return {
+      environmentId: stepEnvId,
+      threadRef: stepThreadRef ?? fallbackThreadRef,
+      cwd: stepCwd,
+    };
+  };
   const gt = useGT();
   const m = useMessages();
   const runId = data.run.runId;
@@ -86,7 +109,11 @@ export function DiscussionRounds({
                         ) : null}
                       </div>
                       {typeof step?.result === "string" && step.result.trim() ? (
-                        <ChatMarkdown text={step.result} cwd={undefined} className="text-sm" />
+                        <ChatMarkdown
+                          text={step.result}
+                          {...markdownPropsForStep(step)}
+                          className="text-sm"
+                        />
                       ) : (
                         <p className="text-sm text-muted-foreground">
                           {step?.status === "failed"

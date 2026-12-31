@@ -9,6 +9,7 @@ import {
   threadContextRecord,
 } from "@t3tools/shared/composerContextReferences";
 import appCss from "../../index.css?inline";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { AuthFilesystemReadScope, AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ComposerContextId } from "@t3tools/contracts/composerContext";
@@ -43,6 +44,8 @@ import { cdp, page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
+import { hostRightPanel, rightPanelHostRef } from "../../rightPanelStore";
+import { FileLinkOpenerContext } from "../files/fileLinkOpener";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { environmentPresentations } from "../../state/presentation";
@@ -9859,4 +9862,60 @@ it("reconciles cached v1 summary to v2 (and strips deleted summary) before openi
   await expect
     .element(page.getByRole("button", { name: "Start implementation" }))
     .not.toBeInTheDocument();
+});
+
+it("opens code and media file links from round summary cards through the hosted route thread", async () => {
+  const hostRef = scopeThreadRef(environmentId, ThreadId.make("host-thread"));
+  const summaryStepRef = scopeThreadRef(environmentId, ThreadId.make("workflow:summary-0"));
+  using _hosted = { [Symbol.dispose]: hostRightPanel(summaryStepRef, hostRef) };
+
+  const fixture = makeOpenFloorFixture([
+    completedStep("summary-0", summaryStepRef.threadId, {
+      instanceId: "antigravity",
+      author: "gemini-4-neon",
+      model: "gemini-4-neon",
+      headline: "Summary with files",
+      conclusions: [],
+      disagreements: [],
+      decisions: [],
+      markdown: [
+        "- Script: [build_previews.py](file:///C:/worktrees/discussion-1/tools/build_previews.py:18)",
+        "- Video: [preview.mp4](file:///C:/worktrees/discussion-1/docs/preview.mp4)",
+      ].join("\n"),
+    }),
+  ]);
+  const allTimeline = discussionTimeline(fixture.data.discussion!, fixture.data.steps);
+  const sources = discussionSources(allTimeline, fixture.data.discussion!.participants);
+  const openedLinks: Array<{
+    readonly hostThreadId: string;
+    readonly path: string;
+    readonly line: number | undefined;
+  }> = [];
+
+  await using screen = await render(
+    <FileLinkOpenerContext
+      value={(ref, relativePath, line) => {
+        openedLinks.push({
+          hostThreadId: rightPanelHostRef(ref).threadId,
+          path: relativePath,
+          line,
+        });
+      }}
+    >
+      {renderView({ data: fixture.data, allTimeline, sources }, null, {
+        workspaceRoot: "E:/myproject/game",
+        hostThreadRef: hostRef,
+      })}
+    </FileLinkOpenerContext>,
+  );
+
+  await screen.getByRole("link", { name: /build_previews\.py/i }).click();
+  await expect.poll(() => openedLinks.length).toBe(1);
+  expect(openedLinks[0]).toEqual({
+    hostThreadId: "host-thread",
+    path: "C:/worktrees/discussion-1/tools/build_previews.py",
+    line: 18,
+  });
+
+  await expect.element(screen.getByRole("link", { name: /preview\.mp4/i })).toBeVisible();
 });

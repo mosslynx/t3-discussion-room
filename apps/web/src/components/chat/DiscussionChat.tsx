@@ -1,12 +1,19 @@
 import { useAtomValue } from "@effect/atom-react";
 import { Link, useRouter } from "@tanstack/react-router";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { discussionStepEnvironmentId } from "@t3tools/client-runtime/discussion";
+import {
+  parseScopedThreadKey,
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   DISCUSSION_WORKFLOW,
   isDiscussionArchived,
@@ -36,7 +43,7 @@ import {
   SearchIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
@@ -44,11 +51,14 @@ import { useClientSettings } from "../../hooks/useSettings";
 import { configuredHostedAppUrl } from "../../hostedPairing";
 import { copyThreadReference } from "../../lib/copyThreadReference";
 import { readLocalApi } from "../../localApi";
+import { hostRightPanel } from "../../rightPanelStore";
 import { useProject } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { buildThreadRouteParams, resolveThreadRouteTarget } from "../../threadRoutes";
+import { FileLinkOpenerContext } from "../files/fileLinkOpener";
+import { openFileLinkFromChat } from "../files/FilePreviewDialog";
 
 import {
   formatDiscussionSidebarKey,
@@ -518,6 +528,38 @@ export default function DiscussionChat(props: DiscussionProps) {
     discussionSearchParamValue(runId),
   );
   useClaimDiscussionSidebarSlot(currentDiscussionKey);
+  const hostThreadRef = props.hostThreadRef ?? null;
+  const hostedStepThreadsKey =
+    hostThreadRef && data
+      ? [
+          ...new Set(
+            data.steps.flatMap((step) => {
+              if (!step.threadId) return [];
+              const stepEnvId = discussionStepEnvironmentId(step.environmentId, environmentId);
+              if (
+                stepEnvId === hostThreadRef.environmentId &&
+                step.threadId === hostThreadRef.threadId
+              ) {
+                return [];
+              }
+              return [scopedThreadKey(scopeThreadRef(stepEnvId, ThreadId.make(step.threadId)))];
+            }),
+          ),
+        ]
+          .toSorted()
+          .join("\n")
+      : "";
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- routes discussion member and summary step threads' file and browser opens to the active route's panel
+  useEffect(() => {
+    if (!hostThreadRef || !hostedStepThreadsKey) return;
+    const cleanups = hostedStepThreadsKey.split("\n").flatMap((key) => {
+      const ref = parseScopedThreadKey(key);
+      return ref ? [hostRightPanel(ref, hostThreadRef)] : [];
+    });
+    return () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  }, [hostThreadRef, hostedStepThreadsKey]);
   const fallbackEnded = data ? data.run.endedAt !== null : false;
   const fallbackArchived = data ? !fallbackEnded && isDiscussionArchived(data.run) : false;
   const fallbackPaused = data ? !fallbackEnded && data.run.status === "paused" : false;
@@ -646,24 +688,30 @@ export default function DiscussionChat(props: DiscussionProps) {
           </p>
         </div>
       ) : data && data.discussion?.mode !== "chat" ? (
-        <div className="chat-composer-lane flex min-h-0 w-full flex-1 flex-col">
-          <div className="mx-auto flex min-h-0 w-full max-w-(--chat-content-max-width) flex-1 flex-col">
-            <DiscussionRounds
-              key={runId}
-              data={data}
-              environmentId={environmentId}
-              onBack={() => onRunChange(null)}
-            />
+        <FileLinkOpenerContext value={openFileLinkFromChat}>
+          <div className="chat-composer-lane flex min-h-0 w-full flex-1 flex-col">
+            <div className="mx-auto flex min-h-0 w-full max-w-(--chat-content-max-width) flex-1 flex-col">
+              <DiscussionRounds
+                key={runId}
+                data={data}
+                environmentId={environmentId}
+                gitCwd={props.gitCwd}
+                hostThreadRef={hostThreadRef}
+                onBack={() => onRunChange(null)}
+              />
+            </div>
           </div>
-        </div>
+        </FileLinkOpenerContext>
       ) : (
-        <DiscussionComposer
-          key={props.state.handoff ? discussionHandoffDraftOwner(props.state.handoff) : runId}
-          {...props}
-          data={data}
-          available={available}
-          refresh={detail.refresh}
-        />
+        <FileLinkOpenerContext value={openFileLinkFromChat}>
+          <DiscussionComposer
+            key={props.state.handoff ? discussionHandoffDraftOwner(props.state.handoff) : runId}
+            {...props}
+            data={data}
+            available={available}
+            refresh={detail.refresh}
+          />
+        </FileLinkOpenerContext>
       )}
       {fallbackRoomSidebar}
     </section>

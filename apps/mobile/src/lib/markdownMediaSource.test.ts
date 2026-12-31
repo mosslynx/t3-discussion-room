@@ -9,4 +9,21 @@ describe("mobile Markdown draft media", () => {
       resolveMobileMarkdownMediaSource("image.png", { threadId, workspaceRoot: "/project" }),
     ).toMatchObject({ resource: { _tag: "media-file", threadId, path: "/project/image.png" } });
   });
+
+  it("resolves absolute file:// worktree media links via draft-workspace-file when no threadId exists", () => {
+    expect(
+      resolveMobileMarkdownMediaSource(
+        "file:///C:/Users/yz/T3DiscussionRoom/profile/worktrees/game/discussion-1/preview.mp4",
+        { threadId: undefined, workspaceRoot: "E:/myproject/game" },
+      ),
+    ).toMatchObject({
+      kind: "video",
+      access: "environment",
+      resource: {
+        _tag: "draft-workspace-file",
+        cwd: "E:/myproject/game",
+        path: "C:/Users/yz/T3DiscussionRoom/profile/worktrees/game/discussion-1/preview.mp4",
+      },
+    });
+  });
 });

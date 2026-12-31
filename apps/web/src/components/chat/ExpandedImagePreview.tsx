@@ -9,8 +9,10 @@ import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
 import { getMessages, msg } from "gt-react";
 
+import { classifyMarkdownImageSource } from "@t3tools/client-runtime/markdown-images";
 import { resolveMediaSource } from "@t3tools/client-runtime/media-source";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
+import { splitFilePathPosition } from "@t3tools/shared/fileLinks";
 import {
   squashAtomCommandFailure,
   type AtomCommandResult,
@@ -47,6 +49,7 @@ export async function resolveMarkdownMediaPreview(input: {
   source: string;
   resolvedFilePath?: string | undefined;
   cwd?: string | undefined;
+  environmentId?: EnvironmentId | null | undefined;
   threadRef?: ScopedThreadRef | undefined;
   httpBaseUrl?: string | undefined;
   onOpenFile?: ((relativePath: string) => void) | undefined;
@@ -70,10 +73,30 @@ export async function resolveMarkdownMediaPreview(input: {
   if (media.access === "direct") {
     src = resolveProtocolRelativeMediaUrl(media.uri);
   } else {
-    if (media.access === "unavailable" || !input.threadRef || !input.httpBaseUrl) {
+    const environmentId = input.threadRef?.environmentId ?? input.environmentId ?? null;
+    const classified =
+      media.access === "unavailable"
+        ? input.resolvedFilePath === undefined
+          ? classifyMarkdownImageSource(input.source, input.cwd)
+          : ({ _tag: "WorkspaceFile", path: input.resolvedFilePath } as const)
+        : null;
+    const classifiedPath =
+      classified?._tag === "WorkspaceFile" ? splitFilePathPosition(classified.path).path : null;
+    const fallbackCwd = input.cwd?.trim();
+    const resource: AssetResource | null =
+      media.access === "environment"
+        ? media.resource
+        : classifiedPath && fallbackCwd
+          ? {
+              _tag: "draft-workspace-file",
+              cwd: fallbackCwd,
+              path: classifiedPath,
+            }
+          : null;
+    if (!environmentId || !resource || !input.httpBaseUrl) {
       throw new Error(m(msg("Reconnect to this environment and open the media again.")));
     }
-    asset = { environmentId: input.threadRef.environmentId, resource: media.resource };
+    asset = { environmentId, resource };
     const result = await input.createAssetUrl({
       environmentId: asset.environmentId,
       input: { resource: asset.resource },

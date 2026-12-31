@@ -696,6 +696,7 @@ function sameSummaryModelSelection(
 export function DiscussionComposer({
   renderComposer,
   gitCwd,
+  hostThreadRef,
   environmentId,
   project,
   baseRef,
@@ -3950,6 +3951,7 @@ export function DiscussionComposer({
         <DiscussionMessages
           environmentId={environmentId}
           workspaceRoot={gitCwd}
+          hostThreadRef={hostThreadRef}
           jumpToEnd={jumpToEnd}
           data={data}
           timeline={scopedTimeline}

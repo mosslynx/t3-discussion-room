@@ -23,13 +23,13 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Menu } from "../../components/ui/Menu";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { tryOpenWebLink } from "../../lib/openExternalUrl";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import {
   createDiscussionMentionLinkCustomization,
   handleDiscussionMarkdownLinkPress,
 } from "./discussionMemberColors";
+import { useDiscussionMarkdownLinkOpener } from "./DiscussionMarkdownLinkContext";
 import { DiscussionMemberRequests } from "./DiscussionMemberRequests";
 
 export interface DiscussionSummaryCardProps {
@@ -59,13 +59,16 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
   const [localCollapsed, setLocalCollapsed] = useState(false);
 
   const { summaryState } = props;
-  if (summaryState.status === null) return null;
-
   const summaryStep = summaryState.step;
   const summaryThreadId = summaryStep?.threadId ?? null;
   const summaryStepEnvId = summaryStep
     ? discussionStepEnvironmentId(summaryStep.environmentId, props.environmentId)
     : props.environmentId;
+  const openMarkdownLink = useDiscussionMarkdownLinkOpener({
+    environmentId: summaryStepEnvId,
+    threadId: summaryThreadId,
+  });
+  if (summaryState.status === null) return null;
 
   if (summaryState.status === "running") {
     return (
@@ -320,9 +323,7 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
               markdown={annotatedMarkdown}
               textStyle={markdownStyles.nativeTextStyle}
               linkCustomization={mentionLinkCustomization}
-              onLinkPress={(href) =>
-                handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
-              }
+              onLinkPress={(href) => handleDiscussionMarkdownLinkPress(href, openMarkdownLink)}
             />
             {props.timestampLabel || props.onImplement ? (
               <View className="flex-row items-center justify-between gap-2 pt-1">

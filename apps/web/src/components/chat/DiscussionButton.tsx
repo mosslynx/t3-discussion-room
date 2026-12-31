@@ -3,6 +3,7 @@ import type {
   resolveDiscussionHandoffBase,
 } from "@t3tools/client-runtime/discussion";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { useGT } from "gt-react";
 import { MessagesSquareIcon } from "lucide-react";
@@ -45,6 +46,7 @@ export interface DiscussionHandle {
 export interface DiscussionProps {
   readonly renderComposer: (overrides: Partial<ChatComposerProps>) => ReactNode;
   readonly gitCwd: ChatComposerProps["gitCwd"];
+  readonly hostThreadRef?: ScopedThreadRef | null | undefined;
   readonly controls: RefObject<DiscussionHandle | null>;
   readonly environmentId: EnvironmentId;
   readonly project: ProjectId;

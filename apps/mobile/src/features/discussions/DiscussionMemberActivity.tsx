@@ -46,7 +46,7 @@ import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/Fi
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { type HighlightedLines, withTokenStarts } from "../../lib/highlights";
-import { tryOpenExternalUrl, tryOpenWebLink } from "../../lib/openExternalUrl";
+import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import {
   SelectableMarkdownText,
   type MarkdownLinkCustomization,
@@ -76,6 +76,7 @@ import {
   createDiscussionMentionLinkCustomization,
   handleDiscussionMarkdownLinkPress,
 } from "./discussionMemberColors";
+import { useDiscussionMarkdownLinkOpener } from "./DiscussionMarkdownLinkContext";
 import { DiscussionMemberRequests } from "./DiscussionMemberRequests";
 import {
   discussionContinuationTurnItems,
@@ -325,6 +326,10 @@ function StreamingAssistantText(props: {
   readonly linkCustomization: (href: string) => MarkdownLinkCustomization | undefined;
 }) {
   const ref = scopeThreadRef(props.environmentId, ThreadId.make(props.threadId));
+  const openMarkdownLink = useDiscussionMarkdownLinkOpener({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+  });
   const rawText = useAtomValue(
     environmentThreadDetails.assistantMessageTextAtom(ref, props.itemId),
   );
@@ -335,9 +340,7 @@ function StreamingAssistantText(props: {
       markdown={annotateDiscussionMemberMentionsMarkdown(text, props.members)}
       textStyle={props.textStyle}
       linkCustomization={props.linkCustomization}
-      onLinkPress={(href) =>
-        handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
-      }
+      onLinkPress={(href) => handleDiscussionMarkdownLinkPress(href, openMarkdownLink)}
     />
   );
 }
@@ -358,6 +361,11 @@ function MemberActivityRow(props: {
   readonly onPressPreview: (source: FilePreviewSource) => void;
 }) {
   const { row, expanded } = props;
+  const openMarkdownLink = useDiscussionMarkdownLinkOpener({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+    cwd: props.cwd,
+  });
   const gt = useGT();
   const messages = useMessages();
   const serverIcon = useMcpServerIcon(row.workEntry.toolSource?.key);
@@ -730,7 +738,7 @@ function MemberActivityRow(props: {
                       textStyle={props.reasoningTextStyle}
                       linkCustomization={props.linkCustomization}
                       onLinkPress={(href) =>
-                        handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
+                        handleDiscussionMarkdownLinkPress(href, openMarkdownLink)
                       }
                     />
                   ) : null}
@@ -748,9 +756,7 @@ function MemberActivityRow(props: {
                   )}
                   textStyle={props.reasoningTextStyle}
                   linkCustomization={props.linkCustomization}
-                  onLinkPress={(href) =>
-                    handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
-                  }
+                  onLinkPress={(href) => handleDiscussionMarkdownLinkPress(href, openMarkdownLink)}
                 />
               ) : call ? (
                 [
