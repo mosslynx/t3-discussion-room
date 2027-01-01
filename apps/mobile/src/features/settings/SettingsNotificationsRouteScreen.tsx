@@ -267,7 +267,9 @@ function LocalSettingsNotificationsRouteScreen() {
       readonly liveActivitiesEnabled: boolean;
     }>,
     label: string,
+    deniedMessage?: string,
   ) => {
+    if (deniedMessage !== undefined && !(await ensureAndroidPermission(deniedMessage))) return;
     const saved = await savePreferences(patch);
     if (saved._tag === "Failure" && !isAtomCommandInterrupted(saved)) {
       reportAtomCommandResult(saved, { label });
@@ -284,52 +286,34 @@ function LocalSettingsNotificationsRouteScreen() {
   const handleDeviceNotificationsChange = async (enabled: boolean) => {
     if (savingNotifications) return;
     setSavingNotifications(true);
-    try {
-      if (enabled) {
-        const granted = await ensureAndroidPermission(
-          gt`Notifications were denied for this app. Open Settings to enable them.`,
-        );
-        if (!granted) return;
-      }
-      await saveLocalPreferencePatch(
-        { localNotificationsEnabled: enabled },
-        "local notifications preference save",
-      );
-    } finally {
-      setSavingNotifications(false);
-    }
+    await saveLocalPreferencePatch(
+      { localNotificationsEnabled: enabled },
+      "local notifications preference save",
+      enabled
+        ? gt`Notifications were denied for this app. Open Settings to enable them.`
+        : undefined,
+    ).finally(() => setSavingNotifications(false));
   };
 
   const handleOnlyWhenNeededChange = async (value: boolean) => {
     if (savingOnlyWhenNeeded) return;
     setSavingOnlyWhenNeeded(true);
-    try {
-      await saveLocalPreferencePatch(
-        { notificationsOnlyWhenNeeded: value },
-        "local notifications filter preference save",
-      );
-    } finally {
-      setSavingOnlyWhenNeeded(false);
-    }
+    await saveLocalPreferencePatch(
+      { notificationsOnlyWhenNeeded: value },
+      "local notifications filter preference save",
+    ).finally(() => setSavingOnlyWhenNeeded(false));
   };
 
   const handleLiveUpdatesChange = async (enabled: boolean) => {
     if (savingLiveUpdates) return;
     setSavingLiveUpdates(true);
-    try {
-      if (enabled) {
-        const granted = await ensureAndroidPermission(
-          gt`Enable notifications in system Settings to show ongoing agent activity.`,
-        );
-        if (!granted) return;
-      }
-      await saveLocalPreferencePatch(
-        { liveActivitiesEnabled: enabled },
-        "local live updates preference save",
-      );
-    } finally {
-      setSavingLiveUpdates(false);
-    }
+    await saveLocalPreferencePatch(
+      { liveActivitiesEnabled: enabled },
+      "local live updates preference save",
+      enabled
+        ? gt`Enable notifications in system Settings to show ongoing agent activity.`
+        : undefined,
+    ).finally(() => setSavingLiveUpdates(false));
   };
 
   return (

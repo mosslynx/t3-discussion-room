@@ -2601,6 +2601,7 @@ export function DiscussionComposer({
     id: string;
     message: DiscussionMessage;
     interrupt: boolean;
+    sentDraft: typeof currentDraft;
   }) => {
     if (!run) return;
     const result = await update({
@@ -2624,7 +2625,7 @@ export function DiscussionComposer({
         clearStagedDiscussionReview(environmentId, run.runId);
       }
       jumpToEnd.current?.();
-      clearSent(currentDraft);
+      clearSent(post.sentDraft);
       refresh();
     }
   };
@@ -2723,37 +2724,110 @@ export function DiscussionComposer({
     }
     setBusy(false);
   };
-  const send = async (options?: { readonly interrupt?: boolean }) => {
-    if (emptyHandoff) return;
+  const send = async (sendOptions?: { readonly interrupt?: boolean }) => {
+    const liveDraft = useComposerDraftStore.getState().getComposerDraft(target) ?? currentDraft;
+    const liveQuestion = liveDraft.prompt;
+    const liveTotalAttachmentCount =
+      liveDraft.images.length + liveDraft.files.length + liveDraft.persistedAttachments.length;
+    if (handoff && !liveTotalAttachmentCount && !hasDiscussionHandoffText(liveQuestion)) return;
     const targetKey = composerTargetKey(target);
     if (notifyIfDraftWorkPending(targetKey, m)) return;
-    if (discussionUsageLimitsCommand && isUsageLimitsCommand(question)) {
-      discussionUsageLimitsCommand();
-      clearSent(currentDraft);
+    const liveHasNonPromptContent =
+      liveDraft.images.length > 0 ||
+      liveDraft.files.length > 0 ||
+      liveDraft.terminalContexts.length > 0 ||
+      liveDraft.previewAnnotations.length > 0 ||
+      liveDraft.reviewComments.length > 0 ||
+      liveDraft.threadContexts.length > 0 ||
+      liveDraft.discussionContexts.length > 0 ||
+      liveDraft.environmentContexts.length > 0 ||
+      liveDraft.replyTo !== null ||
+      shares.length > 0;
+    const liveUsageLimitsCommand =
+      onUsageLimitsCommand && !liveHasNonPromptContent ? onUsageLimitsCommand : undefined;
+    const liveSideChatCommandAvailable = canStartSideChat && !liveHasNonPromptContent;
+    if (liveUsageLimitsCommand && isUsageLimitsCommand(liveQuestion)) {
+      liveUsageLimitsCommand();
+      clearSent(liveDraft);
       return;
     }
-    const sideCommand = sideChatCommandAvailable ? parseSideChatCommand(question) : null;
+    const sideCommand = liveSideChatCommandAvailable ? parseSideChatCommand(liveQuestion) : null;
     if (sideCommand !== null) {
       setPendingSideChatPrompt(sideCommand.prompt);
       setSideChatPickerOpen(true);
-      clearSent(currentDraft);
+      clearSent(liveDraft);
       return;
     }
     if (
       privateCompactTarget !== null &&
       privateCompactEnabled &&
-      !discussionHasNonPromptContent &&
-      /^\s*\/compact\s*$/i.test(question)
+      !liveHasNonPromptContent &&
+      /^\s*\/compact\s*$/i.test(liveQuestion)
     ) {
-      clearSent(currentDraft);
+      clearSent(liveDraft);
       void compactMember(privateCompactTarget);
       return;
     }
+    const liveMentioned = discussionMentions(liveQuestion, members);
+    const liveSpeakers = [...new Set([...effectiveAddressed, ...(liveMentioned ?? [])])];
+    const liveRecipients =
+      effectiveResponse === "share" || !liveSpeakers.length ? eligible : liveSpeakers;
+    const liveThreadRefs = referencedThreadContexts(liveDraft);
+    const liveDiscussionRefs = referencedDiscussionContexts(liveDraft);
+    const liveDistinctRefCount = new Set<string>([
+      ...liveThreadRefs.map((record) => `thread:${record.environmentId}/${record.threadId}`),
+      ...liveDiscussionRefs.map((record) => `discussion:${record.environmentId}/${record.runId}`),
+    ]).size;
+    const liveHasUnsupportedRef =
+      liveDraft.environmentContexts.length > 0 ||
+      liveThreadRefs.some((record) => {
+        if (record.environmentId !== environmentId) return true;
+        const shell = readThreadShell({
+          environmentId: record.environmentId,
+          threadId: record.threadId,
+        });
+        return (
+          shell !== null && (shell.deletedAt !== null || shell.workflowRun?.discussion === true)
+        );
+      }) ||
+      liveDiscussionRefs.some(
+        (record) =>
+          record.environmentId !== environmentId || (run != null && record.runId === run.runId),
+      );
+    const liveUnavailable = selections.some(
+      ({ instanceId, model }, i) =>
+        (!input || liveRecipients.includes(i) || (automatic && activeEligible.includes(i))) &&
+        !options.get(instanceId)?.some((item) => item.slug === model && !item.isUnavailable),
+    );
+    const liveBlocked =
+      liveRecipients.some((i) => !activeEligible.includes(i)) ||
+      hasUnresolvedShares ||
+      liveHasUnsupportedRef ||
+      liveDistinctRefCount > 5 ||
+      (liveDistinctRefCount > 0 &&
+        liveTotalAttachmentCount >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) ||
+      discussionUnsupportedSlashCommand({
+        question: liveQuestion,
+        allowUsageLimits: liveUsageLimitsCommand !== undefined,
+        allowSideChat: liveSideChatCommandAvailable,
+        allowCompact: privateCompactEnabled && !liveHasNonPromptContent,
+      }) ||
+      !(run ? canUpdate : canStart) ||
+      available === false ||
+      (!input && !baseRef) ||
+      !entries.length ||
+      liveUnavailable ||
+      Boolean(runtimeModeCeilingDenial) ||
+      liveMentioned === null ||
+      (selections.length >= 2 &&
+        ((mode === "single" && liveRecipients.length !== 1) ||
+          (mode === "independent" && liveRecipients.length < 2) ||
+          !liveRecipients.length));
     if (
       busy ||
       removedInAudience.length > 0 ||
       !(ready || canStop) ||
-      blocked ||
+      liveBlocked ||
       hasUnresolvedShares ||
       !available ||
       selections.length < 2 ||
@@ -2763,7 +2837,7 @@ export function DiscussionComposer({
     const actionMode = discussionSendActionMode({
       canStop,
       hasQueued: queuedDiscussion !== undefined,
-      interruptRequested: options?.interrupt === true,
+      interruptRequested: sendOptions?.interrupt === true,
     });
     if (actionMode === "blocked-by-queue") {
       setError(
@@ -2774,10 +2848,15 @@ export function DiscussionComposer({
     const interrupt = actionMode === "interrupt";
     const composer = composerRef.current;
     const content = composer?.getSendContext();
-    if (!content || !composer || composer.hasPendingAttachments() || content.prompt !== question)
+    if (
+      !content ||
+      !composer ||
+      composer.hasPendingAttachments() ||
+      content.prompt !== liveQuestion
+    )
       return;
     const { sendableTerminalContexts } = deriveComposerSendState({
-      prompt: question,
+      prompt: liveQuestion,
       imageCount: content.images.length + content.files.length,
       terminalContexts: content.terminalContexts,
       elementContextCount: content.previewAnnotations.length + content.reviewComments.length,
@@ -2788,7 +2867,7 @@ export function DiscussionComposer({
     }
     const snapshot = snapshotComposerSend({ ...content, sendableTerminalContexts, replyTo: null });
     const questionWithReply = formatDiscussionQuotedSourcesQuestion(
-      formatDiscussionReplyToQuestion(question.trim() ? question : "", currentDraft.replyTo),
+      formatDiscussionReplyToQuestion(liveQuestion.trim() ? liveQuestion : "", liveDraft.replyTo),
       replyQuotes,
     );
     const text = questionWithReply.trim()
@@ -2801,7 +2880,7 @@ export function DiscussionComposer({
     if (!text || !composer.validateProviderInput(text)) return;
     for (const resolved of resolveMultipleModelTargets(
       {
-        selections: selections.filter((_, index) => recipients.includes(index)),
+        selections: selections.filter((_, index) => liveRecipients.includes(index)),
         providerInstanceEntries: entries,
         messageText: text,
       },
@@ -2841,8 +2920,8 @@ export function DiscussionComposer({
       if (
         attachments.length !== uploaded.length ||
         composerDraftContentChanged(
-          currentDraft,
-          useComposerDraftStore.getState().getComposerDraft(target) ?? currentDraft,
+          liveDraft,
+          useComposerDraftStore.getState().getComposerDraft(target) ?? liveDraft,
         ) ||
         hasPendingKeys(targetKey)
       ) {
@@ -2872,7 +2951,7 @@ export function DiscussionComposer({
           : null;
       const routing = {
         visibility: mode,
-        recipients,
+        recipients: liveRecipients,
         automatic,
         runtimeMode: compatibleRuntimeMode,
         quotes: [],
@@ -2932,7 +3011,7 @@ export function DiscussionComposer({
         if (result._tag === "Failure") setError(formatEnvironmentQueryError(result.cause, m));
         else {
           attempt.current = null;
-          clearSent(currentDraft);
+          clearSent(liveDraft);
           if (armedAutopilot !== null) {
             setDraftAutopilotConfig(null);
             const rawImpl = armedAutopilot.implementer;
@@ -2967,7 +3046,7 @@ export function DiscussionComposer({
           onRunChange(result.value.runId);
         }
       } else if (run) {
-        await deliver({ turn, id, message, interrupt });
+        await deliver({ turn, id, message, interrupt, sentDraft: liveDraft });
       }
     });
   };
@@ -4585,6 +4664,7 @@ export function DiscussionComposer({
                               }
                             : undefined,
                           hasQueuedMessage: queuedDiscussion !== undefined,
+                          emptyDraft: emptyHandoff,
                           menuAnchor: discussionMenuAnchor,
                         },
                       })}

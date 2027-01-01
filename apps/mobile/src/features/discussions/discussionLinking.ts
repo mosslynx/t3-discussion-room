@@ -6,6 +6,11 @@ import * as Schema from "effect/Schema";
 
 import type { DiscussionRouteParams } from "./contracts";
 
+export function newDiscussionDraftKey(params: DiscussionRouteParams) {
+  const scope = [params.projectId, params.baseRef, params.sourceThreadId, params.handoff?.draftId];
+  return `${params.environmentId}:discussion:new:${JSON.stringify(scope)}`;
+}
+
 type LinkState = PartialState<NavigationState>;
 type LinkRoute = LinkState["routes"][number];
 

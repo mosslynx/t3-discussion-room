@@ -1,9 +1,20 @@
-import { NonNegativeInt, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import {
+  NonNegativeInt,
+  RunId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts/baseSchemas";
 import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
+  OrchestratorMcpModelSelection,
 } from "@t3tools/contracts/orchestratorMcp";
-import { DiscussionAction, WorkflowHook, WorkflowRunDetail } from "@t3tools/contracts/workflow";
+import {
+  DiscussionAction,
+  DiscussionStageReviewFollowUps,
+  WorkflowHook,
+  WorkflowRunDetail,
+} from "@t3tools/contracts/workflow";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as McpSchema from "effect/ai/McpSchema";
@@ -11,6 +22,7 @@ import * as Tool from "effect/ai/Tool";
 import * as Toolkit from "effect/ai/Toolkit";
 
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as Workflows from "../../../workflows/Workflows.ts";
 import { WorkflowRun, WorkflowRunStatus, WorkflowStep } from "../../../workflows/WorkflowStore.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -158,8 +170,55 @@ const DiscussionAutopilotPauseTool = Tool.make("t3_discussion_autopilot_pause", 
   .annotate(Tool.Idempotent, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileWorkflowsOff);
 
+const DiscussionImplementTool = Tool.make("t3_discussion_implement", {
+  description:
+    "Dispatch implementation work for a discussion. Members can omit `runId`. Continues the latest active linked thread or starts one (default workspace: worktree). Use `createNew: true` to start another. Choose `member` (active name, @name or zero-based index) or `modelSelection` from `orchestrator_capabilities`. On continuation these and `workspace` must match. Pass `threadId` alone to continue a specific thread as-is. Enable `stageReview: true` (optional `stage`, `focus`, `followUps`) only when the user asks for automatic stage review.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    runId: Schema.optional(TrimmedNonEmptyString),
+    prompt: TrimmedNonEmptyString,
+    threadId: Schema.optional(ThreadId),
+    createNew: Schema.optional(Schema.Boolean),
+    stageReview: Schema.optional(Schema.Boolean),
+    stage: Schema.optional(TrimmedNonEmptyString),
+    focus: Schema.optional(TrimmedNonEmptyString),
+    followUps: Schema.optional(DiscussionStageReviewFollowUps),
+    workspace: Schema.optional(Schema.Literals(["worktree", "root"])),
+    member: Schema.optional(Schema.Union([NonNegativeInt, TrimmedNonEmptyString])),
+    modelSelection: Schema.optional(OrchestratorMcpModelSelection),
+    clientRequestId: Schema.optional(TrimmedNonEmptyString),
+  }),
+  success: Schema.Struct({
+    runId: Schema.String,
+    turn: NonNegativeInt,
+    mode: Schema.Literals(["continued", "created"]),
+    threadId: ThreadId,
+    link: Schema.String,
+    implementationRunId: Schema.NullOr(RunId),
+    stageReviewArmed: Schema.Boolean,
+    stageReviewId: Schema.NullOr(Schema.String),
+    resolvedStageReviewId: Schema.NullOr(Schema.String),
+    linkError: Schema.optional(Schema.String),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return" as const,
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    Workflows.Workflows,
+    ThreadManagementService.ThreadManagementService,
+    ProviderRegistry.ProviderRegistry,
+    SecureRandom.SecureRandom,
+  ],
+})
+  .annotate(Tool.Title, "Dispatch discussion implementation")
+  .annotate(Tool.Strict, true)
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileWorkflowsOff);
+
 export const WorkflowToolkit = Toolkit.make(
   WorkflowTool,
   DiscussionReadTool,
+  DiscussionImplementTool,
   DiscussionAutopilotPauseTool,
 );

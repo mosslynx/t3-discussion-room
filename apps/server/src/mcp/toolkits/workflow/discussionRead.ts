@@ -62,11 +62,16 @@ export const DiscussionReadQuote = Schema.Struct({
 });
 export type DiscussionReadQuote = typeof DiscussionReadQuote.Type;
 
-export const DiscussionReadReply = Schema.Struct({
+const DiscussionReadInProgressReply = Schema.Struct({
   step: Schema.String,
   pass: NonNegativeInt,
   author: Schema.String,
   model: Schema.String,
+});
+type DiscussionReadInProgressReply = typeof DiscussionReadInProgressReply.Type;
+
+export const DiscussionReadReply = Schema.Struct({
+  ...DiscussionReadInProgressReply.fields,
   text: Schema.String,
   textTruncated: Schema.Boolean,
   nextTextOffset: Schema.optional(NonNegativeInt),
@@ -91,6 +96,8 @@ export const DiscussionReadTurn = Schema.Struct({
   quotes: Schema.optional(Schema.Array(DiscussionReadQuote)),
   replyCount: NonNegativeInt,
   replies: Schema.optional(Schema.Array(DiscussionReadReply)),
+  inProgressReplies: Schema.optional(Schema.Array(DiscussionReadInProgressReply)),
+  summaryInProgress: Schema.optional(Schema.Literal(true)),
   summary: Schema.optional(DiscussionReadSummary),
 });
 export type DiscussionReadTurn = typeof DiscussionReadTurn.Type;
@@ -207,11 +214,7 @@ export interface PublicDiscussionQuote {
   readonly text: string;
 }
 
-export interface PublicDiscussionReply {
-  readonly step: string;
-  readonly pass: number;
-  readonly author: string;
-  readonly model: string;
+export interface PublicDiscussionReply extends DiscussionReadInProgressReply {
   readonly text: string;
 }
 
@@ -242,6 +245,8 @@ export interface PublicDiscussionTurn {
   readonly question: string;
   readonly quotes: ReadonlyArray<PublicDiscussionQuote>;
   readonly replies: ReadonlyArray<PublicDiscussionReply>;
+  readonly inProgressReplies?: ReadonlyArray<DiscussionReadInProgressReply> | undefined;
+  readonly summaryInProgress?: true | undefined;
   readonly summary?: PublicDiscussionSummary | undefined;
   readonly review?: PublicDiscussionStageReview | undefined;
 }
@@ -285,6 +290,7 @@ const decodeMessage = Schema.decodeUnknownOption(DiscussionMessage);
 const decodeSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
 const decodeImplementationLink = Schema.decodeUnknownOption(DiscussionImplementationLink);
 const decodeImplementationUnlink = Schema.decodeUnknownOption(DiscussionImplementationUnlink);
+const decodeLegacyChoice = Schema.decodeUnknownOption(Schema.Struct({ choice: Schema.String }));
 const legacyRoundEntry = Schema.Struct({ author: Schema.String });
 const decodeLegacyResult = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -296,6 +302,7 @@ const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+const isInProgress = (status: string) => status === "running" || status === "pending";
 
 /** A cut inside a surrogate pair would leave half an emoji on each page. */
 function textPageEnd(text: string, offset: number, maxChars: number): number {
@@ -445,31 +452,36 @@ function extractChatTurns(
     readonly step: string;
     readonly pass: number;
     readonly member: number;
-    readonly text: string;
+    readonly text: string | null;
     readonly order: number;
   }
 
   const repliesByTurn = new Map<number, Array<ParsedReplyStep>>();
   const summariesByTurn = new Map<
     number,
-    { readonly step: string; readonly summary: DiscussionRoundSummary }
+    { readonly step: string; readonly summary: DiscussionRoundSummary } | null
   >();
 
   for (const [order, step] of detail.steps.entries()) {
-    if (step.status !== "completed") continue;
+    const inProgress = isInProgress(step.status);
+    if (!inProgress && step.status !== "completed") continue;
     const messageMatch = /^message-(\d+)$/.exec(step.name);
     if (messageMatch) {
       const turn = Number(messageMatch[1]);
-      if (!Number.isSafeInteger(turn) || turn === 0) continue;
+      if (inProgress || !Number.isSafeInteger(turn) || turn === 0) continue;
       const decoded = decodeMessage(step.result);
       if (Option.isSome(decoded)) messagesByTurn.set(turn, decoded.value);
       continue;
     }
     const replyMatch = /^reply-(\d+)-(\d+)-(\d+)$/.exec(step.name);
     if (replyMatch) {
-      if (typeof step.result !== "string") continue;
-      const trimmed = step.result.trim();
-      if (!trimmed || trimmed === DISCUSSION_PASS) continue;
+      let text = null;
+      if (!inProgress) {
+        if (typeof step.result !== "string") continue;
+        const trimmed = step.result.trim();
+        if (!trimmed || trimmed === DISCUSSION_PASS) continue;
+        text = step.result;
+      }
       const turn = Number(replyMatch[1]);
       const pass = Number(replyMatch[2]);
       const member = Number(replyMatch[3]);
@@ -481,7 +493,7 @@ function extractChatTurns(
         continue;
       }
       const list = repliesByTurn.get(turn) ?? [];
-      list.push({ step: step.name, pass, member, text: step.result, order });
+      list.push({ step: step.name, pass, member, text, order });
       repliesByTurn.set(turn, list);
       continue;
     }
@@ -489,6 +501,10 @@ function extractChatTurns(
     if (summaryMatch) {
       const turn = Number(summaryMatch[1]);
       if (!Number.isSafeInteger(turn)) continue;
+      if (inProgress) {
+        summariesByTurn.set(turn, null);
+        continue;
+      }
       const decoded = decodeSummary(step.result);
       if (Option.isSome(decoded)) {
         summariesByTurn.set(turn, { step: step.name, summary: decoded.value });
@@ -531,21 +547,22 @@ function extractChatTurns(
       text: safeQuestion,
     });
 
-    const turnReplies = (repliesByTurn.get(turn) ?? [])
-      .toSorted((left, right) => left.pass - right.pass || left.order - right.order)
-      .map((entry): PublicDiscussionReply => {
-        const participant = turnMembers[entry.member] ?? rosterParticipants[entry.member];
-        const author = participant?.name ?? `Member ${entry.member}`;
-        const model = message.models[entry.member]?.model ?? participant?.model ?? "unknown";
-        sources.set(entry.step, { step: entry.step, author, model, text: entry.text });
-        return {
-          step: entry.step,
-          pass: entry.pass,
-          author,
-          model,
-          text: entry.text,
-        };
-      });
+    const turnReplies: Array<PublicDiscussionReply> = [];
+    const inProgressReplies: Array<DiscussionReadInProgressReply> = [];
+    const entries = (repliesByTurn.get(turn) ?? []).toSorted(
+      (left, right) => left.pass - right.pass || left.order - right.order,
+    );
+    for (const { step, pass, member, text } of entries) {
+      const participant = turnMembers[member] ?? rosterParticipants[member];
+      const author = participant?.name ?? `Member ${member}`;
+      const model = message.models[member]?.model ?? participant?.model ?? "unknown";
+      if (text === null) {
+        if (isPublic) inProgressReplies.push({ step, pass, author, model });
+        continue;
+      }
+      sources.set(step, { step, author, model, text });
+      turnReplies.push({ step, pass, author, model, text });
+    }
 
     if (!isPublic) continue;
 
@@ -608,6 +625,8 @@ function extractChatTurns(
       question: safeQuestion,
       quotes,
       replies: turnReplies,
+      ...(inProgressReplies.length ? { inProgressReplies } : {}),
+      ...(rawSummaryEntry === null ? { summaryInProgress: true } : {}),
       ...(summary === undefined ? {} : { summary }),
       ...(review === undefined ? {} : { review }),
     });
@@ -631,43 +650,52 @@ function extractLegacyTurns(
   const participantByName = new Map(participants.map((p) => [p.name, p] as const));
   const legacyResult = decodeLegacyResult(detail.run.result);
   const secondAuthors = Option.isSome(legacyResult) ? legacyResult.value.second : undefined;
+  // A host's sole invitee runs as second-0 regardless of their original roster index.
+  const publish = detail.steps.find(
+    (step) => step.name === "publish" && step.status === "completed",
+  );
+  const choice = decodeLegacyChoice(publish?.result);
+  const invitee =
+    discussion.mode === "host" && Option.isSome(choice)
+      ? participants.find((participant) => choice.value.choice === `Only ${participant.name}`)
+      : undefined;
 
   const replies: Array<PublicDiscussionReply> = [];
+  const inProgressReplies: Array<DiscussionReadInProgressReply> = [];
+  let summaryInProgress = false;
   let summary: PublicDiscussionSummary | undefined;
 
   for (const step of detail.steps) {
-    if (step.status !== "completed") continue;
-    const firstMatch = /^first-(\d+)$/.exec(step.name);
-    if (firstMatch && typeof step.result === "string" && step.result.trim()) {
-      const index = Number(firstMatch[1]);
-      const participant = participants[index] ?? rosterParticipants[index];
-      replies.push({
-        step: step.name,
-        pass: 0,
-        author: participant?.name ?? `Member ${index}`,
-        model: participant?.model ?? "unknown",
-        text: step.result,
-      });
-      continue;
-    }
-    const secondMatch = /^second-(\d+)$/.exec(step.name);
-    if (secondMatch && typeof step.result === "string" && step.result.trim()) {
-      const index = Number(secondMatch[1]);
-      const recordedAuthor = secondAuthors?.[index]?.author;
+    const inProgress = isInProgress(step.status);
+    if (!inProgress && step.status !== "completed") continue;
+    const replyMatch = /^(first|second)-(\d+)$/.exec(step.name);
+    if (replyMatch) {
+      const index = Number(replyMatch[2]);
+      if (!Number.isSafeInteger(index)) continue;
+      const pass = replyMatch[1] === "first" ? 0 : 1;
+      const recordedAuthor = pass === 1 ? secondAuthors?.[index]?.author : undefined;
       const participant =
         (recordedAuthor ? participantByName.get(recordedAuthor) : undefined) ??
+        (pass === 1 && index === 0 ? invitee : undefined) ??
         participants[index] ??
         rosterParticipants[index];
-      replies.push({
+      const reply = {
         step: step.name,
-        pass: 1,
+        pass,
         author: recordedAuthor ?? participant?.name ?? `Member ${index}`,
         model: participant?.model ?? "unknown",
-        text: step.result,
-      });
+      };
+      if (inProgress) inProgressReplies.push(reply);
+      else if (typeof step.result === "string" && step.result.trim()) {
+        replies.push({ ...reply, text: step.result });
+      }
       continue;
     }
     if (step.name === "summary-0") {
+      if (inProgress) {
+        summaryInProgress = true;
+        continue;
+      }
       const decoded = decodeSummary(step.result);
       if (Option.isSome(decoded)) {
         summary = buildRawSummary(step.name, decoded.value, participants, rosterParticipants);
@@ -705,6 +733,8 @@ function extractLegacyTurns(
       question: sanitizeConversationReferenceText(discussion.question),
       quotes: [],
       replies,
+      ...(inProgressReplies.length ? { inProgressReplies } : {}),
+      ...(summaryInProgress ? { summaryInProgress: true } : {}),
       ...(summary === undefined ? {} : { summary }),
     },
   ];
@@ -746,6 +776,7 @@ function renderTurn(
       question: slicedQuestion.text,
       ...(slicedQuestion.textTruncated ? { questionTruncated: true as const } : {}),
       replyCount: raw.replies.length,
+      ...(raw.summaryInProgress ? { summaryInProgress: true } : {}),
       ...(summary === undefined ? {} : { summary }),
     };
   }
@@ -772,6 +803,8 @@ function renderTurn(
     ...(quotes.length > 0 ? { quotes } : {}),
     replyCount: raw.replies.length,
     replies,
+    ...(raw.inProgressReplies?.length ? { inProgressReplies: raw.inProgressReplies } : {}),
+    ...(raw.summaryInProgress ? { summaryInProgress: true } : {}),
     ...(summary === undefined ? {} : { summary }),
   };
 }
@@ -1070,7 +1103,11 @@ export function extractPublicDiscussionData(
     isTurn0Public,
     isAutoGeneratedTurn0Title,
     ...(firstPublicTurnQuestion === undefined ? {} : { firstPublicTurnQuestion }),
-    status: detail.run.status,
+    status:
+      detail.run.status === "waiting" &&
+      publicTurns.some((turn) => turn.inProgressReplies?.length || turn.summaryInProgress)
+        ? "running"
+        : detail.run.status,
     project: detail.discussion.project,
     participants,
     ...(autopilot === undefined ? {} : { autopilot }),

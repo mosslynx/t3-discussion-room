@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DISCUSSION_PASS,
@@ -9,6 +10,7 @@ import {
   type WorkflowHook,
   type WorkflowRun,
   type WorkflowRunDetail,
+  type WorkflowStartDiscussionImplementationInput,
   type WorkflowStep,
 } from "@t3tools/contracts/workflow";
 import * as Effect from "effect/Effect";
@@ -19,8 +21,10 @@ import * as McpSchema from "effect/ai/McpSchema";
 import * as McpServer from "effect/ai/McpServer";
 
 import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
+import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerMcpClient from "../../../peer/PeerMcpClient.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as Workflows from "../../../workflows/Workflows.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -41,6 +45,7 @@ const handlersWith = (
     Layer.provideMerge(
       Layer.mergeAll(
         NodeCrypto.layer,
+        ProviderRegistry.layerEmpty,
         McpToolAccessTestkit.liveThreadsLayer,
         Layer.succeed(McpInvocationContext.McpInvocationContext, {
           environmentId: EnvironmentId.make("environment:workflow"),
@@ -304,6 +309,7 @@ it.effect(
           McpHttpServer.toolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer).pipe(
             Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
             Layer.provide(NodeCrypto.layer),
+            Layer.provide(ProviderRegistry.layerEmpty),
             Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
             Layer.provide(
               Layer.succeed(
@@ -662,6 +668,93 @@ it.effect(
 );
 
 it.effect(
+  "t3_discussion_read reports active public replies and summaries while the workflow waits",
+  () =>
+    Effect.gen(function* () {
+      const participants = makeParticipants(["Alice", "Bob", "Carol"]);
+      const runId = "disc-live";
+      const detail = {
+        ...emptyRun,
+        run: { ...makeRun(runId), workflow: DISCUSSION_WORKFLOW, status: "waiting" },
+        discussion: {
+          project: "project:core",
+          baseRef: "main",
+          question: "Opening",
+          mode: "chat",
+          chat: { visibility: "public", recipients: [0], automatic: false, quotes: [] },
+          participants,
+        },
+      } satisfies WorkflowRunDetail;
+      const running = (name: string) =>
+        makeStep(name, "unfinished text", { status: "running", endedAt: null });
+      const read = (
+        steps: WorkflowStep[],
+        discussion: WorkflowRunDetail["discussion"] = detail.discussion,
+      ) =>
+        callDiscussionRead({ runId }).pipe(
+          Effect.provide(
+            handlersWith(
+              { get: () => Effect.succeed({ ...detail, discussion, steps }) },
+              { workflows: true },
+            ),
+          ),
+        );
+      const message = {
+        question: "Review",
+        recipients: [1],
+        automatic: false,
+        quotes: [],
+        models: [{ model: "model-0" }, { model: "chosen" }, { model: "model-2" }],
+      };
+      const result = (yield* read([
+        makeStep("message-32", { ...message, visibility: "public" }),
+        running("reply-32-0-1"),
+      ])) as DiscussionReadResult;
+      expect(result.status).toBe("running");
+      expect(result.turns.at(-1)).toEqual({
+        turn: 32,
+        question: "Review",
+        replyCount: 0,
+        replies: [],
+        inProgressReplies: [{ step: "reply-32-0-1", pass: 0, author: "Bob", model: "chosen" }],
+      });
+      expect(yield* read([running("summary-0")])).toMatchObject({
+        status: "running",
+        turns: [{ turn: 0, summaryInProgress: true }],
+      });
+
+      for (const scope of [
+        { visibility: "single" },
+        { visibility: "group", audience: [0, 1] },
+        { visibility: "independent", recipients: [0, 1] },
+      ]) {
+        const privateResult = (yield* read([
+          makeStep("message-1", { ...message, ...scope }),
+          running("reply-1-0-1"),
+          running("summary-1"),
+        ])) as DiscussionReadResult;
+        expect(privateResult.status).toBe("waiting");
+        expect(privateResult.turns).toEqual([
+          { turn: 0, question: "Opening", replyCount: 0, replies: [] },
+        ]);
+      }
+
+      const { chat: _, ...legacy } = detail.discussion;
+      expect(
+        yield* read(
+          [makeStep("publish", { choice: "Only Bob" }, { kind: "ask" }), running("second-0")],
+          { ...legacy, mode: "host" },
+        ),
+      ).toMatchObject({
+        status: "running",
+        turns: [
+          { inProgressReplies: [{ step: "second-0", pass: 1, author: "Bob", model: "model-1" }] },
+        ],
+      });
+    }),
+);
+
+it.effect(
   "t3_discussion_read enforces the 30 KB UTF-8 budget, pages public turns, and slices long steps safely across surrogate pairs",
   () =>
     Effect.gen(function* () {
@@ -680,6 +773,7 @@ it.effect(
       const steps: Array<WorkflowStep> = [
         makeStep("reply-0-0-0", longReply),
         makeStep("reply-0-0-1", "测".repeat(5_000)),
+        makeStep("reply-0-1-1", null, { status: "running", endedAt: null }),
       ];
       for (let turn = 1; turn <= 4; turn++) {
         steps.push(
@@ -705,7 +799,7 @@ it.effect(
           baseRef: "main",
           question: "Turn 0 question",
           mode: "chat" as const,
-          chat: { visibility: "public" as const, recipients: [0, 1], automatic: false, quotes: [] },
+          chat: { visibility: "public" as const, recipients: [0, 1], automatic: true, quotes: [] },
           participants,
         },
         references: [],
@@ -727,6 +821,11 @@ it.effect(
           DISCUSSION_READ_RESULT_MAX_BYTES,
         );
         expect(page.turns.length).toBeGreaterThan(0);
+        if (pageIndex === 0) {
+          expect(page.turns[0]?.inProgressReplies).toEqual([
+            { step: "reply-0-1-1", pass: 1, author: "Bob", model: "model-1" },
+          ]);
+        }
         seenTurns.push(...page.turns.map((turn) => turn.turn));
         if (!page.hasMore) {
           expect(page.nextAfterTurn).toBeNull();
@@ -948,6 +1047,7 @@ it.effect(
           McpHttpServer.toolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer).pipe(
             Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
             Layer.provide(NodeCrypto.layer),
+            Layer.provide(ProviderRegistry.layerEmpty),
             Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
             Layer.provide(
               Layer.succeed(
@@ -1180,4 +1280,536 @@ it.effect("MCP autopilot tools are strictly read and pause/stop-only", () =>
       { runId: "disc-ap", turn: 0, action: { _tag: "stopAutopilot", reason: "Emergency stop" } },
     ]);
   }),
+);
+
+const callImplement = (input: WorkflowCallInput) =>
+  Effect.gen(function* () {
+    const toolkit = yield* WorkflowToolkit;
+    return yield* toolkit.handle("t3_discussion_implement", input).pipe(
+      Stream.unwrap,
+      Stream.runCollect,
+      Effect.map((parts) => parts.at(-1)?.result),
+    );
+  });
+
+it.effect("t3_discussion_implement resolves active names against the current member models", () =>
+  Effect.gen(function* () {
+    const runId = "discussion";
+    const participants = makeParticipants(["Host", "Former", "Reviewer"]);
+    const captured: Array<WorkflowStartDiscussionImplementationInput> = [];
+    const env = handlersWith(
+      {
+        get: () =>
+          Effect.succeed({
+            ...emptyRun,
+            run: { ...makeRun(runId), workflow: DISCUSSION_WORKFLOW },
+            discussion: {
+              project: "project",
+              baseRef: "main",
+              question: "Plan",
+              mode: "chat",
+              participants,
+            },
+            steps: [
+              makeStep("member-0", { _tag: "remove", member: 1 }),
+              makeStep("member-model-0", { member: 2, model: "updated" }),
+            ],
+          }),
+        startDiscussionImplementation: (input) =>
+          Effect.sync(() => {
+            captured.push(input);
+            return { threadId: ThreadId.make("thread:new"), inheritanceMode: "fresh" as const };
+          }),
+      },
+      { workflows: true },
+    );
+    const modelSelection = { instanceId: "codex", model: "updated" };
+    const threadId = "thread:existing";
+    const results = yield* Effect.forEach(
+      [
+        { member: "@reVIEWer" },
+        { member: "Former" },
+        { member: "Reviewer", modelSelection },
+        { threadId, member: 0 },
+        { threadId, modelSelection },
+        { threadId, workspace: "root" },
+        { threadId, createNew: true },
+      ],
+      (target) => callImplement({ runId, prompt: "Implement", ...target }),
+    ).pipe(Effect.provide(env));
+    expect(results[0]).toMatchObject({ mode: "created" });
+    expect(results[1]).toMatchObject({
+      message: expect.stringContaining('0="Host", 2="Reviewer"'),
+    });
+    for (const refusal of results.slice(1))
+      expect(refusal).toMatchObject({ code: "invalid_request" });
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toMatchObject({ member: 2, label: "Reviewer", modelSelection });
+  }),
+);
+
+it.effect(
+  "t3_discussion_implement continues a matching implementer and only resolves its review on continuation",
+  () =>
+    Effect.gen(function* () {
+      const memberThreadId = ThreadId.make("thread:disc-member-0");
+      const implThreadId = ThreadId.make("thread:disc-impl-1");
+      const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [
+          memberThreadId,
+          {
+            ...McpToolAccessTestkit.liveThreadShell(memberThreadId),
+            workflowRun: {
+              environmentId: EnvironmentId.make("environment:workflow"),
+              runId: "disc-room-1",
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-3-0-0",
+              discussion: true,
+            },
+          },
+        ],
+        [
+          implThreadId,
+          {
+            ...McpToolAccessTestkit.liveThreadShell(implThreadId, { activeRunId: null }),
+            title: "Colab 底座整合",
+            worktreePath: "/tmp/worktrees/impl-1",
+            branch: "t3/impl-1",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-6.3-astra",
+            },
+          },
+        ],
+      ]);
+      const customThreadsLayer = Layer.effect(
+        ThreadManagement.ThreadManagementService,
+        Effect.map(ThreadManagement.ThreadManagementService, (real) =>
+          ThreadManagement.ThreadManagementService.of({
+            ...real,
+            getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+          }),
+        ),
+      ).pipe(
+        Layer.provide(McpToolkitSupport.makeMcpTestBaseLayer({ name: "mcp-disc-impl-continue" })),
+      );
+
+      const participants = [
+        { name: "Codex", instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+        {
+          name: "Antigravity",
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-carbon",
+        },
+      ];
+      const detail = {
+        run: {
+          ...makeRun("disc-room-1"),
+          workflow: DISCUSSION_WORKFLOW,
+          title: "视频配音讨论",
+          status: "running" as const,
+          endedAt: null,
+        },
+        discussion: {
+          project: "project:mcp-test",
+          baseRef: "a".repeat(40),
+          question: "初始需求",
+          mode: "chat" as const,
+          runtimeMode: "full-access" as const,
+          participants,
+        },
+        references: [],
+        questions: [],
+        steps: [
+          {
+            name: "message-3",
+            kind: "wait" as const,
+            status: "completed" as const,
+            attempts: 1,
+            detail: null,
+            threadId: null,
+            environmentId: null,
+            result: {
+              visibility: "public",
+              recipients: [0, 1],
+              automatic: true,
+              t3Tools: true,
+              quotes: [],
+              question: "@Codex 派下一步任务给实施员",
+              models: participants.map(({ model }) => ({ model })),
+            },
+            said: null,
+            startedAt: "2027-01-01T00:00:00.000Z",
+            endedAt: "2027-01-01T00:00:00.000Z",
+          },
+          {
+            name: "impl-0",
+            kind: "step" as const,
+            status: "completed" as const,
+            attempts: 1,
+            detail: null,
+            threadId: null,
+            environmentId: null,
+            result: {
+              threadId: implThreadId,
+              turn: 1,
+              label: "Codex",
+              member: 0,
+              workspace: "worktree",
+              linkedAt: "2027-01-01T00:01:00.000Z",
+            },
+            said: null,
+            startedAt: "2027-01-01T00:01:00.000Z",
+            endedAt: "2027-01-01T00:01:00.000Z",
+          },
+          {
+            name: "stage-review-0",
+            kind: "step" as const,
+            status: "completed" as const,
+            attempts: 1,
+            detail: null,
+            threadId: null,
+            environmentId: null,
+            result: {
+              reviewId: "stage-review:prev-1",
+              threadId: implThreadId,
+              stage: "Stage 1",
+              followUps: 4,
+              status: "awaiting_confirmation",
+              createdAt: "2027-01-01T00:02:00.000Z",
+              updatedAt: "2027-01-01T00:05:00.000Z",
+            },
+            said: null,
+            startedAt: "2027-01-01T00:05:00.000Z",
+            endedAt: "2027-01-01T00:05:00.000Z",
+          },
+        ],
+      };
+
+      const captured: Array<WorkflowStartDiscussionImplementationInput> = [];
+      const env = McpToolAccess.HandlersLayer.layer(WorkflowHandlers.layer).pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            NodeCrypto.layer,
+            ProviderRegistry.layerEmpty,
+            customThreadsLayer,
+            Layer.succeed(McpInvocationContext.McpInvocationContext, {
+              environmentId: EnvironmentId.make("environment:workflow"),
+              requestNamespace: "thread:disc-member-0",
+              thread: {
+                threadId: memberThreadId,
+                providerSessionId: "ps-1",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration" as const]),
+              workflows: true,
+              issuedAt: 0,
+            }),
+            Layer.succeed(
+              Workflows.Workflows,
+              Workflows.Workflows.of({
+                ...Workflows.disabled,
+                get: () => Effect.succeed(detail),
+                startDiscussionImplementation: (input) =>
+                  Effect.sync(() => {
+                    captured.push(input);
+                    return {
+                      threadId: input.continueThreadId ?? ThreadId.make("thread:new"),
+                      inheritanceMode: "fresh" as const,
+                      implementationRunId: RunId.make("run:impl-next"),
+                      ...(input.stageReview ? { stageReviewId: "stage-review:next-2" } : {}),
+                    };
+                  }),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      const crossRoom = yield* callImplement({
+        runId: "wrong-room",
+        prompt: "不应跨房间派单",
+      }).pipe(Effect.provide(env));
+      expect(crossRoom).toMatchObject({ code: "invalid_request" });
+      const mismatches = yield* Effect.forEach(
+        [
+          { member: "Antigravity" },
+          { modelSelection: { instanceId: "codex", model: "different" } },
+          { workspace: "root" },
+        ],
+        (target) => callImplement({ prompt: "Use this target", ...target }),
+      ).pipe(Effect.provide(env));
+      for (const result of mismatches) {
+        expect(result).toMatchObject({
+          code: "invalid_request",
+          message: expect.stringContaining("createNew: true"),
+        });
+      }
+      expect(captured).toHaveLength(0);
+
+      const withoutReview = yield* callImplement({
+        prompt: "默认不挂自动审查，仅发送实施跟进",
+        clientRequestId: "req-no-review",
+      }).pipe(Effect.provide(env));
+      expect(withoutReview).toMatchObject({
+        runId: "disc-room-1",
+        turn: 3,
+        mode: "continued",
+        threadId: implThreadId,
+        stageReviewArmed: false,
+        stageReviewId: null,
+        resolvedStageReviewId: "stage-review:prev-1",
+      });
+      expect(captured[0]?.stageReview).toBeUndefined();
+
+      const dispatched = yield* callImplement({
+        prompt: "执行原创游戏选声与响度返修",
+        member: 0,
+        workspace: "worktree",
+        stageReview: true,
+        stage: "Stage 2 · 原创选声",
+        focus: "核对 -16 LUFS 与盲听页角色分组",
+        clientRequestId: "req-stage-2",
+      }).pipe(Effect.provide(env));
+
+      expect(dispatched).toMatchObject({
+        runId: "disc-room-1",
+        turn: 3,
+        mode: "continued",
+        threadId: implThreadId,
+        implementationRunId: "run:impl-next",
+        stageReviewArmed: true,
+        stageReviewId: "stage-review:next-2",
+        resolvedStageReviewId: "stage-review:prev-1",
+      });
+      expect(captured).toHaveLength(2);
+      expect(captured[1]).toMatchObject({
+        idempotencyKey: "mcp:thread:disc-member-0:req-stage-2",
+        runId: "disc-room-1",
+        turn: 3,
+        continueThreadId: implThreadId,
+        text: "执行原创游戏选声与响度返修",
+        workspace: "worktree",
+        runtimeMode: "full-access",
+        resolveStageReviewId: "stage-review:prev-1",
+        stageReview: {
+          stage: "Stage 2 · 原创选声",
+          focus: "核对 -16 LUFS 与盲听页角色分组",
+          followUps: 4,
+          maxAutoRevisions: 0,
+        },
+      });
+
+      const fresh = yield* callImplement({
+        prompt: "Start a separate implementation",
+        createNew: true,
+        member: 1,
+      }).pipe(Effect.provide(env));
+      expect(fresh).toMatchObject({
+        mode: "created",
+        threadId: "thread:new",
+        stageReviewArmed: false,
+        resolvedStageReviewId: null,
+      });
+      expect(captured[2]).toMatchObject({
+        member: 1,
+        label: "Antigravity",
+        modelSelection: { instanceId: "antigravity", model: "gemini-4-carbon" },
+      });
+      expect(captured[2]?.continueThreadId).toBeUndefined();
+      expect(captured[2]?.resolveStageReviewId).toBeUndefined();
+    }),
+);
+
+it.effect(
+  "t3_discussion_implement starts a new implementer from calling member when none is linked and enforces runtime-mode limits",
+  () =>
+    Effect.gen(function* () {
+      const memberThreadId = ThreadId.make("thread:disc-member-1");
+      const privilegedImplId = ThreadId.make("thread:disc-impl-priv");
+      const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [
+          memberThreadId,
+          {
+            ...McpToolAccessTestkit.liveThreadShell(memberThreadId, {
+              runtimeMode: "approval-required",
+            }),
+            workflowRun: {
+              environmentId: EnvironmentId.make("environment:workflow"),
+              runId: "disc-room-new",
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-0-0-1",
+              discussion: true,
+            },
+          },
+        ],
+        [
+          privilegedImplId,
+          {
+            ...McpToolAccessTestkit.liveThreadShell(privilegedImplId, {
+              runtimeMode: "full-access",
+              activeRunId: null,
+            }),
+            worktreePath: "/tmp/worktrees/priv",
+          },
+        ],
+      ]);
+      const customThreadsLayer = Layer.effect(
+        ThreadManagement.ThreadManagementService,
+        Effect.map(ThreadManagement.ThreadManagementService, (real) =>
+          ThreadManagement.ThreadManagementService.of({
+            ...real,
+            getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+          }),
+        ),
+      ).pipe(Layer.provide(McpToolkitSupport.makeMcpTestBaseLayer({ name: "mcp-disc-impl-new" })));
+
+      const participants = [
+        { name: "Codex", instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.3-astra" },
+        {
+          name: "Antigravity",
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-carbon",
+        },
+      ];
+      const baseDetail = {
+        run: {
+          ...makeRun("disc-room-new"),
+          workflow: DISCUSSION_WORKFLOW,
+          title: "新讨论交接",
+          status: "running" as const,
+          endedAt: null,
+        },
+        discussion: {
+          project: "project:mcp-test",
+          baseRef: "b".repeat(40),
+          handoff: { sourceRunId: "disc-old" },
+          question: "交接需求",
+          mode: "chat" as const,
+          runtimeMode: "full-access" as const,
+          participants,
+        },
+        references: [],
+        questions: [],
+        steps: [
+          {
+            name: "reply-0-0-1",
+            kind: "agent" as const,
+            status: "running" as const,
+            attempts: 1,
+            detail: null,
+            threadId: memberThreadId,
+            environmentId: null,
+            result: null,
+            said: null,
+            startedAt: "2027-01-01T00:00:00.000Z",
+            endedAt: null,
+          },
+        ],
+      };
+
+      const captured: Array<WorkflowStartDiscussionImplementationInput> = [];
+      const makeEnv = (detail: typeof baseDetail) =>
+        McpToolAccess.HandlersLayer.layer(WorkflowHandlers.layer).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              NodeCrypto.layer,
+              ProviderRegistry.layerEmpty,
+              customThreadsLayer,
+              Layer.succeed(McpInvocationContext.McpInvocationContext, {
+                environmentId: EnvironmentId.make("environment:workflow"),
+                requestNamespace: "thread:disc-member-1",
+                thread: {
+                  threadId: memberThreadId,
+                  providerSessionId: "ps-2",
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                },
+                client: undefined,
+                capabilities: new Set(["orchestration" as const]),
+                workflows: true,
+                issuedAt: 0,
+              }),
+              Layer.succeed(
+                Workflows.Workflows,
+                Workflows.Workflows.of({
+                  ...Workflows.disabled,
+                  get: () => Effect.succeed(detail),
+                  startDiscussionImplementation: (input) =>
+                    Effect.sync(() => {
+                      captured.push(input);
+                      return {
+                        threadId: ThreadId.make("thread:spawned-impl"),
+                        inheritanceMode: "fresh" as const,
+                        implementationRunId: RunId.make("run:spawned-1"),
+                        ...(input.stageReview ? { stageReviewId: "stage-review:spawned-1" } : {}),
+                      };
+                    }),
+                }),
+              ),
+            ),
+          ),
+        );
+
+      // Refuses continuing a full-access implementer from an approval-required calling turn.
+      const refusedEscalation = yield* callImplement({
+        threadId: privilegedImplId,
+        prompt: "尝试越权续跑",
+      }).pipe(Effect.provide(makeEnv(baseDetail)));
+      expect(refusedEscalation).toMatchObject({ code: "runtime_mode_escalation_denied" });
+      expect(captured).toHaveLength(0);
+
+      // Creates a new worktree implementer capped to caller's approval-required mode using calling member 1 when stageReview: true is requested.
+      const created = yield* callImplement({
+        prompt: "开始第一阶段实现",
+        stageReview: true,
+      }).pipe(Effect.provide(makeEnv(baseDetail)));
+      expect(created).toMatchObject({
+        runId: "disc-room-new",
+        turn: 0,
+        mode: "created",
+        threadId: "thread:spawned-impl",
+        stageReviewArmed: true,
+        stageReviewId: "stage-review:spawned-1",
+        resolvedStageReviewId: null,
+      });
+      expect(captured).toHaveLength(1);
+      expect(captured[0]).toMatchObject({
+        runId: "disc-room-new",
+        turn: 0,
+        workspace: "worktree",
+        baseRef: "b".repeat(40),
+        runtimeMode: "approval-required",
+        member: 1,
+        label: "Antigravity",
+        modelSelection: {
+          instanceId: "antigravity",
+          model: "gemini-4-carbon",
+        },
+        stageReview: {
+          followUps: 2,
+          maxAutoRevisions: 0,
+        },
+      });
+      expect(captured[0]!.text).toContain("t3-context://v1/discussion/");
+      expect(captured[0]!.context?.records).toHaveLength(1);
+
+      const model = { instanceId: "other", model: "outside-roster" };
+      const denied = yield* callImplement({
+        prompt: "Change mode",
+        modelSelection: { ...model, options: [{ id: "_t3/session-mode", value: "yolo" }] },
+      }).pipe(Effect.provide(makeEnv(baseDetail)));
+      expect(denied).toMatchObject({ code: "runtime_mode_escalation_denied" });
+      expect(captured).toHaveLength(1);
+
+      const modelSelection = { ...model, options: [{ id: "effort", value: "high" }] };
+      const explicit = yield* callImplement({
+        prompt: "Use an external model",
+        modelSelection,
+      }).pipe(Effect.provide(makeEnv(baseDetail)));
+      expect(explicit).toMatchObject({ mode: "created", stageReviewArmed: false });
+      expect(captured[1]).toMatchObject({ modelSelection, runtimeMode: "approval-required" });
+      expect(captured[1]?.member).toBeUndefined();
+      expect(captured[1]?.label).toBeUndefined();
+    }),
 );

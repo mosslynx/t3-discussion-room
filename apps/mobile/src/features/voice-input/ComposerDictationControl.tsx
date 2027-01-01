@@ -22,12 +22,60 @@ import Animated, {
 import { ComposerSurface } from "../../components/ComposerSurface";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
+import * as Dialog from "../../components/ui/Dialog";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { cn } from "../../lib/cn";
+import { saveMobilePreferences } from "../../state/preferences";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
 import { VOICE_WAVEFORM_SAMPLE_COUNT } from "./voiceInputMetering";
 import { voiceInputAtom } from "./VoiceInputProvider";
+
+export function useVoiceInputStart(
+  start: () => void,
+  acceptsAudio: boolean,
+  rawAudioEnabled: boolean | undefined,
+) {
+  const gt = useGT();
+  const navigation = useNavigation();
+  const closeInspectorSheet = use(InspectorSheetContext);
+  const savePreferences = useAtomCommand(saveMobilePreferences);
+  const showingAudioHint = useRef(false);
+  return () => {
+    if (showingAudioHint.current) return;
+    if (!acceptsAudio || rawAudioEnabled !== undefined) return start();
+    showingAudioHint.current = true;
+    const dismiss = () => {
+      showingAudioHint.current = false;
+    };
+    void savePreferences({ rawAudioEnabled: false });
+    Dialog.alert(
+      gt`Raw audio`,
+      gt`This model accepts audio. You can turn on raw audio in Voice settings.`,
+      [
+        { text: gt`Cancel`, style: "cancel", onPress: dismiss },
+        {
+          text: gt`Voice settings`,
+          onPress: () => {
+            dismiss();
+            const openVoice = () => navigation.navigate("SettingsVoice");
+            if (closeInspectorSheet) closeInspectorSheet(openVoice);
+            else openVoice();
+          },
+        },
+        {
+          text: gt`Start dictation`,
+          onPress: () => {
+            dismiss();
+            start();
+          },
+        },
+      ],
+      { onDismiss: dismiss },
+    );
+  };
+}
 
 const WAVEFORM_BAR_HEIGHT = 32;
 const WAVEFORM_MIN_BAR_HEIGHT = 2;

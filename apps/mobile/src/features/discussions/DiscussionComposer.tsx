@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import {
   discussionMentions,
   discussionQueuedSummary,
@@ -6,22 +7,44 @@ import {
   hasDiscussionHandoffText,
   type resolveDiscussionHandoffBase,
 } from "@t3tools/client-runtime/discussion";
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { modelSelectionsAcceptAudio } from "@t3tools/client-runtime/voice-input";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ComposerContextId } from "@t3tools/contracts/composerContext";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import type { DiscussionInput, DiscussionMessage } from "@t3tools/contracts/workflow";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
-import { useState, type RefObject } from "react";
+import { useEffect, useEffectEvent, useState, type RefObject } from "react";
 import { Pressable, ScrollView, type TextInputInstance, View } from "react-native";
 
+import { ComposerAttachmentStrip } from "../../components/ComposerAttachmentStrip";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
 import { cn } from "../../lib/cn";
+import {
+  rememberComposerDraftSelection,
+  removeComposerDraftAttachment,
+  useComposerDraft,
+  useComposerDraftSelection,
+} from "../../state/use-composer-drafts";
 import type { RuntimeModeChoice } from "../threads/thread-settings-options";
+import {
+  ComposerDictationButton,
+  ComposerDictationError,
+  ComposerDictationLevelPill,
+  useVoiceInputStart,
+  VoiceWaveform,
+} from "../voice-input/ComposerDictationControl";
+import { attachVoiceRecording } from "../voice-input/rawAudio";
+import { useVoiceInputController } from "../voice-input/useVoiceInputController";
+import { hasEnvironmentVoiceCapture } from "../voice-input/voiceDestination";
+import { resolveVoiceComposerPresentation } from "../voice-input/voiceInputPresentation";
+import { rawAudioChoiceAtom } from "../voice-input/VoiceInputProvider";
 import type { DiscussionResponseMode } from "./contracts";
 import {
   completeLeadingMemberMention,
@@ -66,6 +89,13 @@ export interface DiscussionComposerStagedReview {
 }
 
 export interface DiscussionComposerProps {
+  readonly environmentId: EnvironmentId;
+  readonly draftKey: string;
+  readonly label: string;
+  readonly serverConfig: ServerConfig | null;
+  readonly recipientSelections: ReadonlyArray<ModelSelection>;
+  readonly readPrompt: () => string;
+  readonly onOpenDraft?: () => void;
   readonly prompt: string;
   readonly onChangePrompt: (value: string) => void;
   readonly placeholder: string;
@@ -114,10 +144,70 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
   const [mentionTrayManualOpen, setMentionTrayManualOpen] = useState(false);
   const [dismissedMentionPrompt, setDismissedMentionPrompt] = useState<string | null>(null);
 
+  const { draftKey, prompt, serverConfig, recipientSelections } = props;
+  const { attachments } = useComposerDraft(draftKey);
+  const selection = useComposerDraftSelection(draftKey, prompt);
+  const rawAudioEnabled = useAtomValue(rawAudioChoiceAtom);
+  const capabilities = serverConfig?.environment.capabilities;
+  const maxBytes = capabilities?.fileAttachments?.maxUploadBytes;
+  const providers = serverConfig?.providers;
+  const acceptsAudio =
+    hasEnvironmentVoiceCapture &&
+    maxBytes !== undefined &&
+    modelSelectionsAcceptAudio({
+      multipleModelSelections: recipientSelections,
+      selectedProviderModels: null,
+      selectedModel: null,
+      providerInstances: providers,
+    });
+  const voiceInput = useVoiceInputController({
+    ownerKey: draftKey,
+    label: props.label,
+    disabled: props.busy || props.disabledReason !== null,
+    readDraftMessage: props.readPrompt,
+    onOpenDraft: props.onOpenDraft,
+    selection: selection ?? { start: prompt.length, end: prompt.length },
+    onChangeDraftMessage: props.onChangePrompt,
+    onChangeSelection: (next) => rememberComposerDraftSelection(draftKey, props.readPrompt(), next),
+    recordingHandler:
+      acceptsAudio && rawAudioEnabled
+        ? (uri, { signal, durationMillis }) =>
+            attachVoiceRecording({
+              draftKey,
+              uri,
+              signal,
+              durationMillis,
+              maxBytes,
+              capabilities,
+              driver: providers?.find((p) => p.instanceId === recipientSelections[0]?.instanceId)
+                ?.driver,
+              selectableModels:
+                providers?.flatMap((provider) =>
+                  provider.models.map((model) => ({
+                    driver: provider.driver,
+                    supportsAudioInput: model.supportsAudioInput,
+                  })),
+                ) ?? [],
+              readExistingCount: () => 0,
+            })
+        : null,
+  });
+  const startVoiceInput = useVoiceInputStart(voiceInput.start, acceptsAudio, rawAudioEnabled);
+  const voicePresentation = resolveVoiceComposerPresentation(
+    voiceInput.state,
+    m,
+    voiceInput.rawAudio,
+  );
+  const phase = voiceInput.state.phase;
+  const showLevel =
+    phase === "recording" || phase === "transcribing" || phase === "post-processing";
+  const coverInput = showLevel && !voiceInput.draftHadText;
+  const editorLocked = props.busy || voiceInput.freezesEditor;
   const handoff = props.handoffBase;
-  const hasPrompt = handoff
-    ? hasDiscussionHandoffText(props.prompt)
-    : props.prompt.trim().length > 0;
+  const hasPrompt =
+    attachments.length > 0 ||
+    (handoff ? hasDiscussionHandoffText(prompt) : prompt.trim().length > 0);
+  const hasContent = hasPrompt || showLevel;
   const hasQueued = props.queuedMessage !== null;
   const sendActionMode = discussionSendActionMode({
     canStop: props.canStop,
@@ -158,13 +248,35 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
       : gt`Options`;
 
   const queueButtonsDisabled = props.busy || props.canMutateQueue === false;
-  const canTapSend =
-    hasPrompt &&
+  const canSubmit =
     !props.busy &&
     props.disabledReason === null &&
-    sendActionMode !== "blocked-by-queue";
-  const canTapInterrupt =
-    hasPrompt && !props.busy && props.disabledReason === null && props.canStop && !hasQueued;
+    sendActionMode !== "blocked-by-queue" &&
+    !voiceInput.sendPending;
+  const canTapSend = canSubmit && (showLevel || (hasPrompt && !voiceInput.blocksSubmission));
+  const canTapInterrupt = canTapSend && props.canStop && !hasQueued;
+  const [committedSend, setCommittedSend] = useState<{
+    draftKey: string;
+    interrupt: boolean;
+  } | null>(null);
+  const submitCommittedDraft = useEffectEvent((send: NonNullable<typeof committedSend>) => {
+    if (send.draftKey === draftKey && canSubmit && hasPrompt && !voiceInput.blocksSubmission) {
+      props.onSend({ interrupt: send.interrupt });
+    }
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Send from the render with the committed transcript, recipients and attachments.
+  useEffect(() => {
+    if (committedSend) submitCommittedDraft(committedSend);
+  }, [committedSend]);
+  const send = (interrupt: boolean) => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setMentionTrayManualOpen(false);
+    if (showLevel) {
+      voiceInput.queueSend(() => setCommittedSend({ draftKey, interrupt }));
+    } else {
+      props.onSend({ interrupt });
+    }
+  };
 
   const activeEligibleIndices = props.mentionMembers.map((member) => member.index);
   const leadingMentionQuery =
@@ -216,7 +328,7 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
     inputRef?.current?.focus();
   };
 
-  const showInterruptUtility = props.canStop && hasPrompt && !hasQueued;
+  const showInterruptUtility = props.canStop && hasContent && !hasQueued;
   const showResumeUtility = !showInterruptUtility && Boolean(props.canResume && props.onResume);
   const showPendingApprovalUtility =
     !showInterruptUtility && !showResumeUtility && props.pendingApprovalTarget != null;
@@ -231,6 +343,18 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
       className="gap-1.5 border-t border-border-subtle bg-composer-panel px-3 pt-2"
       style={{ paddingBottom: Math.max(props.bottomInset, 10) }}
     >
+      {showLevel && voiceInput.draftHadText ? (
+        <View pointerEvents="none" className="absolute inset-x-0 bottom-full z-10 pb-2">
+          <ComposerDictationLevelPill audioLevels={voiceInput.audioLevels} />
+        </View>
+      ) : null}
+      {phase === "error" ? (
+        <ComposerDictationError
+          error={voiceInput.state.error}
+          code={voiceInput.state.errorCode}
+          onDismiss={voiceInput.cancel}
+        />
+      ) : null}
       {/* Compact 1-line queued message strip */}
       {props.queuedMessage ? (
         <View className="gap-1 rounded-2xl border border-border bg-card px-3 py-2">
@@ -367,11 +491,7 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
               accessibilityLabel={gt`Interrupt and send now`}
               disabled={!canTapInterrupt}
               hitSlop={6}
-              onPress={() => {
-                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                setMentionTrayManualOpen(false);
-                props.onSend({ interrupt: true });
-              }}
+              onPress={() => send(true)}
               className={cn(
                 "rounded-full bg-primary px-2.5 py-1 active:opacity-75",
                 !canTapInterrupt && "opacity-45",
@@ -454,6 +574,7 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
               key={`mention:${member.index}`}
               accessibilityRole="button"
               accessibilityLabel={gt`Mention ${{ name: member.name }}`}
+              disabled={editorLocked}
               onPress={() => handlePickMentionMember(member.name)}
               className={cn(
                 "flex-row items-center gap-1.5 rounded-full border px-2.5 py-1.5 active:opacity-70",
@@ -591,6 +712,16 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
         </ScrollView>
       ) : null}
 
+      {attachments.length > 0 ? (
+        <ComposerAttachmentStrip
+          environmentId={props.environmentId}
+          attachments={attachments}
+          onRemove={(id) => {
+            if (!editorLocked) removeComposerDraftAttachment(draftKey, id);
+          }}
+        />
+      ) : null}
+
       {/* Clean 1-row input capsule */}
       <View className="flex-row items-end gap-1.5 rounded-3xl border border-composer-border bg-composer-surface px-2.5 py-1.5">
         {props.onOpenReferencePicker ? (
@@ -626,7 +757,7 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
             accessibilityRole="button"
             accessibilityLabel={gt`Mention a member`}
             accessibilityState={{ expanded: mentionTrayOpen }}
-            disabled={props.busy}
+            disabled={editorLocked}
             hitSlop={6}
             onPress={handleToggleMentionTray}
             className={cn(
@@ -646,28 +777,53 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
           </Pressable>
         ) : null}
 
-        <TextInput
-          ref={inputRef}
-          autoFocus={!!handoff}
-          value={props.prompt}
-          onChangeText={(nextValue) => {
-            if (mentionTrayManualOpen && nextValue !== props.prompt) {
-              setMentionTrayManualOpen(false);
-            }
-            if (dismissedMentionPrompt !== null && nextValue !== dismissedMentionPrompt) {
-              setDismissedMentionPrompt(null);
-            }
-            props.onChangePrompt(nextValue);
-          }}
-          placeholder={props.placeholder}
-          editable={!props.busy}
-          multiline
-          textAlignVertical="top"
-          className="max-h-32 min-h-10 flex-1 border-0 bg-transparent px-1 py-2 text-base text-foreground"
-        />
+        <View className="min-w-0 flex-1">
+          <TextInput
+            ref={inputRef}
+            autoFocus={!!handoff}
+            value={props.prompt}
+            selection={selection ?? undefined}
+            onSelectionChange={({ nativeEvent }) => {
+              if (!editorLocked)
+                rememberComposerDraftSelection(draftKey, props.readPrompt(), nativeEvent.selection);
+            }}
+            onChangeText={(nextValue) => {
+              if (mentionTrayManualOpen && nextValue !== props.prompt) {
+                setMentionTrayManualOpen(false);
+              }
+              if (dismissedMentionPrompt !== null && nextValue !== dismissedMentionPrompt) {
+                setDismissedMentionPrompt(null);
+              }
+              props.onChangePrompt(nextValue);
+            }}
+            placeholder={props.placeholder}
+            editable={!editorLocked}
+            multiline
+            textAlignVertical="top"
+            className={cn(
+              "max-h-32 min-h-10 border-0 bg-transparent px-1 py-2 text-base text-foreground",
+              coverInput && "opacity-0",
+            )}
+          />
+          {coverInput ? (
+            <View pointerEvents="none" className="absolute inset-0 flex-row items-center">
+              <VoiceWaveform audioLevels={voiceInput.audioLevels} />
+            </View>
+          ) : null}
+        </View>
 
-        <View className="flex-row items-center gap-1.5 pb-0.5">
-          {props.canStop && props.onStop ? (
+        <View className="flex-row items-center gap-1">
+          <ComposerDictationButton
+            state={voiceInput.state}
+            statusLabel={voicePresentation.statusLabel}
+            rawAudio={acceptsAudio && rawAudioEnabled === true}
+            isAvailable={voiceInput.isAvailable}
+            disabled={props.busy || props.disabledReason !== null}
+            onStart={startVoiceInput}
+            onStop={voiceInput.stop}
+            onCancel={voiceInput.cancel}
+          />
+          {props.canStop && props.onStop && !voiceInput.isBusy ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={gt({ context: "verb, stops the discussion round" })`Stop`}
@@ -689,7 +845,7 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
             </Pressable>
           ) : null}
 
-          {!props.canStop || hasPrompt ? (
+          {!props.canStop || hasContent ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={
@@ -700,17 +856,13 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
                     : gt`Send message`
               }
               disabled={!canTapSend}
-              onPress={() => {
-                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                setMentionTrayManualOpen(false);
-                props.onSend();
-              }}
+              onPress={() => send(false)}
               className={cn(
                 "size-9 items-center justify-center rounded-full active:opacity-75",
                 canTapSend ? "bg-primary" : "bg-subtle-strong",
               )}
             >
-              {props.busy ? (
+              {props.busy || voiceInput.sendPending ? (
                 <AppActivityIndicator colorClassName="accent-foreground-muted" />
               ) : (
                 <SymbolView

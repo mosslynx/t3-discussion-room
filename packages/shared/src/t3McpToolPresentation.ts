@@ -386,6 +386,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
   ),
   t3_workflow: tool(["Use", "Using", "Used", "workflow runs"], "thread-send"),
   t3_discussion_read: tool(["Read", "Reading", "Read", "a discussion"], "thread-read"),
+  t3_discussion_implement: tool(
+    ["Dispatch", "Dispatching", "Dispatched", "discussion implementation"],
+    "thread-send",
+  ),
   t3_discussion_autopilot_pause: tool(
     ["Pause", "Pausing", "Paused", "discussion autopilot"],
     "workflow-stop",

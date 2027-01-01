@@ -11,6 +11,7 @@ import {
 } from "./controller.ts";
 import { msg, mSource } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
+import { modelSelectionsAcceptAudio } from "./destination.ts";
 import { VoiceTranscriptionError, type PreparedVoiceTranscription } from "./transcription.ts";
 
 function deferred<T>() {
@@ -608,5 +609,55 @@ describe("VoiceInputController", () => {
     expect(signal.aborted).toBe(true);
     expect(harness.controller.currentState.error).toBe("Audio route changed");
     expect(harness.deleted).toEqual(["file:///voice.m4a", "file:///reset-empty.m4a"]);
+  });
+
+  it("enables raw audio across single-model and multi-model discussion recipients only when every recipient supports audio", () => {
+    const providerInstances = [
+      {
+        instanceId: "codex-pro",
+        models: [{ slug: "gpt-6.3-astra", supportsAudioInput: true }],
+      },
+      {
+        instanceId: "antigravity",
+        models: [{ slug: "gemini-4-carbon", supportsAudioInput: true }],
+      },
+      {
+        instanceId: "omp",
+        models: [{ slug: "kimi-k3", supportsAudioInput: false }],
+      },
+    ];
+
+    expect(
+      modelSelectionsAcceptAudio({
+        multipleModelSelections: [
+          { instanceId: "codex-pro", model: "gpt-6.3-astra" },
+          { instanceId: "antigravity", model: "gemini-4-carbon" },
+        ],
+        selectedProviderModels: null,
+        selectedModel: null,
+        providerInstances,
+      }),
+    ).toBe(true);
+
+    expect(
+      modelSelectionsAcceptAudio({
+        multipleModelSelections: [
+          { instanceId: "codex-pro", model: "gpt-6.3-astra" },
+          { instanceId: "omp", model: "kimi-k3" },
+        ],
+        selectedProviderModels: null,
+        selectedModel: null,
+        providerInstances,
+      }),
+    ).toBe(false);
+
+    expect(
+      modelSelectionsAcceptAudio({
+        multipleModelSelections: [],
+        selectedProviderModels: providerInstances[0]!.models,
+        selectedModel: "gpt-6.3-astra",
+        providerInstances,
+      }),
+    ).toBe(false);
   });
 });

@@ -104,6 +104,7 @@ import {
   discussionOutlineTurns,
   discussionPlainSummary,
   discussionPublicTurnCount,
+  discussionQuestionText,
   discussionQueuedCancelDraftRestore,
   discussionQueuedSummary,
   discussionQuotePreview,
@@ -868,6 +869,63 @@ describe("client-runtime discussion logic", () => {
       }).map((member) => member.index),
     ).toEqual([0]);
     expect(discussionRunningScopes(timeline, allMembers.length, true)).toEqual(new Set());
+  });
+
+  it("hides attached recordings in questions and shared sources while keeping other references", () => {
+    const file = {
+      type: "file",
+      id: "workflow-recording-wav",
+      name: "recording-1798792068955.wav",
+      mimeType: "audio/wav",
+      sizeBytes: 32_044,
+    } as const;
+    const record = {
+      ...file,
+      version: 1,
+      kind: "file",
+      contextId: toKindScopedComposerContextId("file", "6a613f9d"),
+      label: file.name,
+      attachmentId: file.id,
+    } as const;
+    const materials = {
+      attachments: [file],
+      context: { version: 1, records: [record] },
+    } as const;
+    const voice = `[Voice](t3-context://v1/file/${record.contextId})`;
+    const thread = "[Thread](t3-context://v1/thread/thread_1)";
+    const input: DiscussionInput = {
+      ...discussionInput(PROJ_A, SHA, `${voice} `, "chat", [codex, agy], names)!,
+      chat: { visibility: "public", recipients: [0], automatic: false, quotes: [], materials },
+    };
+    const timeline = discussionTimeline(input, []);
+    expect(discussionQuestionText(timeline[0]!.message, "links")).toBe("");
+    expect(discussionSources(timeline, input.participants)[0]).toMatchObject({
+      text: "",
+      files: [file],
+    });
+    expect(discussionOutlineTurns(timeline, [], input.participants)[0]?.title).toBe("Voice");
+
+    const mixed = { question: `Check this ${voice} please`, materials };
+    expect(discussionQuestionText(mixed)).toBe("Check this please");
+    expect(discussionQuestionText(mixed, "links")).toBe("Check this please");
+    const linked = { question: `${thread} ${voice}`, materials };
+    expect(discussionQuestionText(linked, "links")).toBe(thread);
+    expect(discussionQuestionText(linked)).toBe("Thread");
+    expect(discussionQuestionText({ question: ATTACHMENT_ONLY_BOOTSTRAP_PROMPT, materials })).toBe(
+      "",
+    );
+    expect(
+      discussionQuestionText({
+        question: `See [${file.name}](t3-context://v1/file/legacy)`,
+        materials: { attachments: [file] },
+      }),
+    ).toBe("See");
+    expect(
+      discussionQuestionText({
+        question: voice,
+        materials: { ...materials, attachments: [{ ...file, id: "other" }] },
+      }),
+    ).toBe("Voice");
   });
 
   it("handles quotes, shares, queued messages, slash commands, and scroll helpers", () => {

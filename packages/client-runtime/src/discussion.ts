@@ -122,12 +122,15 @@ import {
 } from "@t3tools/contracts/workflow";
 import { renderCodexDirectivesForCopy } from "@t3tools/shared/codexMarkdownDirectives";
 import {
+  ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   collectComposerContextReferences,
   discussionContextRecord,
   discussionImplementationReferences,
+  formatComposerContextReference,
   isAttachmentOnlyBootstrapPrompt,
   missingDiscussionReferenceTokens,
   replaceComposerContextReferences,
+  stripAttachmentOnlyBootstrapPrompt,
   stripLeadingConversationContextReferences,
   threadContextRecord,
 } from "@t3tools/shared/composerContextReferences";
@@ -2015,7 +2018,7 @@ function consumeLinkReferenceDefinition(
 }
 
 export function discussionPlainSummary(text: string): string {
-  if (!text) return "";
+  if (!text || isAttachmentOnlyBootstrapPrompt(text)) return "";
   const normalizedInput = text.startsWith("\uFEFF") ? text.slice(1) : text;
   if (!normalizedInput) return "";
 
@@ -2782,7 +2785,17 @@ function stripLeadingDiscussionMentions(
   return rest.trim();
 }
 
+// The server may have shortened an attachment-only first question into the stored room title.
+const ATTACHMENT_ONLY_DISCUSSION_TITLE = shortenDiscussionPublicTitle(
+  ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+);
+
+function isAttachmentOnlyDiscussionTitle(title: string) {
+  return title === ATTACHMENT_ONLY_DISCUSSION_TITLE || isAttachmentOnlyBootstrapPrompt(title);
+}
+
 export function discussionDisplayTitle(title: string): string {
+  if (isAttachmentOnlyDiscussionTitle(title)) return "";
   const plain = replaceComposerContextReferences(
     stripLeadingConversationContextReferences(title),
     (entry) => entry.label,
@@ -3735,7 +3748,7 @@ export function discussionFindResult(
     const scope = discussionMessageScopeKey(audience);
     const isIndependent = message.visibility === "independent";
     const questionId = discussionMessageStep(turn);
-    const questionText = sourceTextById.get(questionId) ?? message.question;
+    const questionText = sourceTextById.get(questionId) ?? discussionQuestionText(message);
     const questionOccurrences = countThreadSearchOccurrences(questionText, trimmed);
     if (questionOccurrences > 0) {
       recordMatches(
@@ -4101,33 +4114,61 @@ export type DiscussionSource = {
   context: readonly ComposerContextRecord[];
 };
 
+export function discussionQuestionText(
+  { question, materials }: Pick<DiscussionMessage, "question" | "materials">,
+  references: "labels" | "links" = "labels",
+): string {
+  if (!materials?.attachments.length) {
+    return references === "links"
+      ? question
+      : replaceComposerContextReferences(question, (entry) => entry.label);
+  }
+  const text = stripAttachmentOnlyBootstrapPrompt(question);
+  const entries = collectComposerContextReferences(text);
+  if (!entries.length) return text;
+
+  const { attachments, context } = materials;
+  const attachedContextIds = new Set(
+    context?.records.flatMap((record) =>
+      (record.kind === "file" || record.kind === "image") &&
+      "attachmentId" in record &&
+      attachments.some((file) => file.id === record.attachmentId)
+        ? [record.contextId]
+        : [],
+    ),
+  );
+  let result = "";
+  let cursor = 0;
+  for (const entry of entries) {
+    result += text.slice(cursor, entry.start);
+    cursor = entry.end;
+    const attached =
+      (entry.kind === "file" || entry.kind === "image") &&
+      (attachedContextIds.has(entry.contextId) ||
+        attachments.some((file) => file.name === entry.label));
+    if (!attached) {
+      result += references === "links" ? formatComposerContextReference(entry) : entry.label;
+      continue;
+    }
+    if (text[cursor] === " " && (!result || result.endsWith(" "))) cursor++;
+    if (cursor === text.length && result.endsWith(" ")) result = result.slice(0, -1);
+  }
+  return result + text.slice(cursor);
+}
+
 export function discussionSources(
   timeline: ReturnType<typeof discussionTimeline>,
   members: DiscussionInput["participants"],
 ) {
   return timeline.flatMap(({ turn, message, replies }): DiscussionSource[] => {
-    const scope =
-      message.visibility === "independent"
-        ? `independent-${turn}`
-        : discussionMessageScopeKey(discussionMessageAudience(message, members.length));
+    const source = discussionSourceFromMessage(
+      discussionMessageStep(turn),
+      turn,
+      message,
+      members.length,
+    );
     return [
-      {
-        id: discussionMessageStep(turn),
-        turn,
-        scope,
-        author: null,
-        text: replaceComposerContextReferences(message.question, (entry) =>
-          (entry.kind === "file" || entry.kind === "image") &&
-          message.materials?.attachments.some((file) => file.name === entry.label)
-            ? ""
-            : entry.label,
-        ),
-        files: message.materials?.attachments ?? [],
-        context:
-          message.materials?.context?.records.filter(
-            (record) => record.kind !== "image" && record.kind !== "file",
-          ) ?? [],
-      },
+      source,
       ...replies.flatMap(({ name, member, step }) =>
         step?.status === "completed" &&
         typeof step.result === "string" &&
@@ -4137,7 +4178,7 @@ export function discussionSources(
               {
                 id: name,
                 turn,
-                scope,
+                scope: source.scope,
                 author: members[member]?.name ?? "",
                 text: step.result,
                 files: [],
@@ -4164,12 +4205,7 @@ function discussionSourceFromMessage(
         ? `independent-${turn}`
         : discussionMessageScopeKey(discussionMessageAudience(message, memberCount)),
     author: null,
-    text: replaceComposerContextReferences(message.question, (entry) =>
-      (entry.kind === "file" || entry.kind === "image") &&
-      message.materials?.attachments.some((file) => file.name === entry.label)
-        ? ""
-        : entry.label,
-    ),
+    text: discussionQuestionText(message),
     files: message.materials?.attachments ?? [],
     context:
       message.materials?.context?.records.filter(
@@ -6709,13 +6745,7 @@ function isDiscussionContextRecord(
   return record.kind === "discussion" && "runId" in record && "environmentId" in record;
 }
 
-function formatDiscussionPublicQuestionTitle(question: string, maxChars = 48): string {
-  const plain = replaceComposerContextReferences(
-    stripLeadingConversationContextReferences(question),
-    (entry) => entry.label,
-  );
-  const firstLine = plain.split(/\r?\n/).find((line) => line.trim()) ?? "";
-  const normalized = firstLine.replace(/\s+/g, " ").trim();
+function shortenDiscussionPublicTitle(normalized: string, maxChars = 48): string {
   const body = normalized.replace(/^(?:@[\p{L}\p{N}_.-]+[\s,:，：]*)+/u, "").trim() || normalized;
   const chars = Array.from(body);
   if (chars.length <= maxChars) return body;
@@ -6741,26 +6771,34 @@ export function resolveDiscussionPublicTitle(input: {
   readonly discussionHistory?: Pick<DiscussionHistoryMeta, "turnIndex"> | null | undefined;
 }): string {
   const fallback = input.fallbackTitle?.trim() || "Multi-agent discussion";
+  const runTitle = isAttachmentOnlyDiscussionTitle(input.runTitle)
+    ? fallback
+    : input.runTitle.trim() || fallback;
   if (input.discussionHistory && input.discussionHistory.turnIndex.length > 0) {
     const firstPublic = input.discussionHistory.turnIndex.find(
       (entry) => entry.visibility === "public" && entry.scope === "public",
     );
     const isTurn0Public = input.mode !== "chat" || firstPublic?.turn === 0;
     if (isTurn0Public) {
-      return input.runTitle.trim() || fallback;
+      return runTitle;
     }
     if (firstPublic !== undefined) {
-      return formatDiscussionPublicQuestionTitle(firstPublic.questionPreview) || fallback;
+      return (
+        shortenDiscussionPublicTitle(discussionDisplayTitle(firstPublic.questionPreview)) ||
+        fallback
+      );
     }
     return fallback;
   }
   const firstPublicTurn = input.publicTurns[0];
   const isTurn0Public = input.mode !== "chat" || firstPublicTurn?.turn === 0;
   if (isTurn0Public) {
-    return input.runTitle.trim() || fallback;
+    return runTitle;
   }
   if (firstPublicTurn !== undefined) {
-    return formatDiscussionPublicQuestionTitle(firstPublicTurn.question) || fallback;
+    return (
+      shortenDiscussionPublicTitle(discussionDisplayTitle(firstPublicTurn.question)) || fallback
+    );
   }
   return fallback;
 }

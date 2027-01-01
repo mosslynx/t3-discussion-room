@@ -1,6 +1,7 @@
 import {
   annotateDiscussionMemberMentionsMarkdown,
   discussionPlainSummary,
+  discussionQuestionText,
   discussionReplyTo,
   discussionResolveReferencedQuote,
   discussionResolveReferencedSource,
@@ -41,7 +42,9 @@ import {
   type WorkflowRun,
   type WorkflowStep,
 } from "@t3tools/contracts/workflow";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import { imageMimeType } from "@t3tools/shared/image";
+import { voiceMessageDuration } from "@t3tools/shared/speech";
+import { useNavigation } from "@react-navigation/native";
 import type { MenuAction } from "@react-native-menu/menu";
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
@@ -63,9 +66,12 @@ import { Menu } from "../../components/ui/Menu";
 import { assetImageSource } from "../../lib/assetImageSource";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { inlineFilePreviewKind } from "../../lib/filePreview";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useAssetUrl } from "../../state/assets";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
+import { ThreadInlineFilePreview } from "../threads/ThreadInlineFilePreview";
+import { ThreadMediaVisibleContext } from "../threads/ThreadMarkdownVideo";
 import {
   buildRoundMemberJumpItems,
   discussionReplyRowKey,
@@ -155,7 +161,7 @@ function RoundMemberStatusGlyph(props: {
   );
 }
 
-function StageReviewScreenshotThumbnail(props: {
+function DiscussionImageThumbnail(props: {
   readonly environmentId: EnvironmentId;
   readonly attachment: ChatAttachment;
   readonly onPreview: () => void;
@@ -195,7 +201,7 @@ function StageReviewScreenshotThumbnail(props: {
   );
 }
 
-function StageReviewScreenshotGallery(props: {
+function DiscussionImageGallery(props: {
   readonly environmentId: EnvironmentId;
   readonly attachments: ReadonlyArray<ChatAttachment>;
 }) {
@@ -229,7 +235,7 @@ function StageReviewScreenshotGallery(props: {
         contentContainerClassName="flex-row items-start gap-2 pt-0.5"
       >
         {props.attachments.map((attachment, index) => (
-          <StageReviewScreenshotThumbnail
+          <DiscussionImageThumbnail
             key={attachment.id}
             environmentId={props.environmentId}
             attachment={attachment}
@@ -246,6 +252,63 @@ function StageReviewScreenshotGallery(props: {
       ) : null}
     </>
   );
+}
+
+function DiscussionFileAttachment(props: {
+  readonly environmentId: EnvironmentId;
+  readonly attachment: ChatAttachment;
+}) {
+  const { environmentId, attachment } = props;
+  const navigation = useNavigation();
+  const open = () =>
+    navigation.navigate("ThreadAttachment", {
+      environmentId,
+      attachmentId: attachment.id,
+      name: attachment.name,
+      mimeType: attachment.mimeType,
+      sizeBytes: String(attachment.sizeBytes),
+    });
+  if (inlineFilePreviewKind(attachment) === "audio") {
+    return (
+      <ThreadMediaVisibleContext value={true}>
+        <ThreadInlineFilePreview
+          source={{
+            kind: "document",
+            environmentId,
+            name: attachment.name,
+            mimeType: attachment.mimeType,
+            resource: {
+              _tag: "attachment",
+              attachmentId: attachment.id,
+              fileName: attachment.name,
+              mimeType: attachment.mimeType,
+              disposition: "inline",
+            },
+          }}
+          sizeBytes={attachment.sizeBytes}
+          voiceDuration={voiceMessageDuration(attachment)}
+          onOpen={open}
+        />
+      </ThreadMediaVisibleContext>
+    );
+  }
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={attachment.name}
+      onPress={open}
+      className="flex-row items-center gap-2 rounded-xl border border-border-subtle bg-card px-3 py-2.5 active:opacity-75"
+    >
+      <SymbolView name="doc" size={16} tintColorClassName="accent-icon-muted" />
+      <Text className="shrink text-sm text-foreground" numberOfLines={2}>
+        {attachment.name}
+      </Text>
+    </Pressable>
+  );
+}
+
+function isDiscussionImage(attachment: ChatAttachment) {
+  return attachment.type === "image" || imageMimeType(attachment) !== null;
 }
 
 export interface DiscussionTurnPromptRowProps {
@@ -341,10 +404,8 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
     (record): record is ThreadContextRecord | DiscussionContextRecord =>
       !("payload" in record) && (record.kind === "thread" || record.kind === "discussion"),
   );
-  const displayQuestion = replaceComposerContextReferences(
-    message.question,
-    (entry) => entry.label,
-  );
+  const attachments = message.materials?.attachments ?? [];
+  const displayQuestion = discussionQuestionText(message);
   const annotatedQuestion = annotateDiscussionMemberMentionsMarkdown(
     displayQuestion,
     props.members,
@@ -527,11 +588,9 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
               onLinkPress={handlePromptLinkPress}
             />
           )}
-          <StageReviewScreenshotGallery
+          <DiscussionImageGallery
             environmentId={props.environmentId}
-            attachments={(message.materials?.attachments ?? []).filter(
-              (attachment) => attachment.type === "image",
-            )}
+            attachments={attachments.filter(isDiscussionImage)}
           />
           {message.reviewTarget.screenshotImport ? (
             <Text className="text-2xs text-foreground-secondary">
@@ -678,7 +737,24 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
               ))}
             </View>
           ) : null}
-          {!(message.shareOnly && !annotatedQuestion.trim()) ? (
+          {attachments.length > 0 ? (
+            <>
+              <DiscussionImageGallery
+                environmentId={props.environmentId}
+                attachments={attachments.filter(isDiscussionImage)}
+              />
+              {attachments.map((attachment) =>
+                isDiscussionImage(attachment) ? null : (
+                  <DiscussionFileAttachment
+                    key={attachment.id}
+                    environmentId={props.environmentId}
+                    attachment={attachment}
+                  />
+                ),
+              )}
+            </>
+          ) : null}
+          {annotatedQuestion.trim().length > 0 || attachments.length === 0 ? (
             <SelectableMarkdownText
               markdown={annotatedQuestion}
               userMessage

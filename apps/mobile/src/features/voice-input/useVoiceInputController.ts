@@ -9,6 +9,7 @@ import {
 import type { ComposerEditorSelection } from "../../components/ComposerEditor";
 import { rootNavigationRef } from "../../lib/rootNavigation";
 import { isNewTaskDraftKey } from "../../state/new-task-draft-key";
+import { newDiscussionDraftKey } from "../discussions/discussionLinking";
 import { selectedIssueKeyOf } from "../issues/issueParams";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useGlobalVoiceInput, voiceInputAvailableAtom } from "./VoiceInputProvider";
@@ -21,6 +22,7 @@ export function useVoiceInputController(input: {
   readonly ownerKey: string | null;
   readonly label: string;
   readonly readDraftMessage: () => string | null;
+  readonly onOpenDraft?: () => void;
   readonly waitForDraft?: VoiceInputTarget["waitForDraft"];
   readonly readResetGeneration?: () => number;
   readonly selection: ComposerEditorSelection;
@@ -90,9 +92,22 @@ export function useVoiceInputController(input: {
         const root = rootNavigationRef.getRootState();
         if (!root) return;
         const { routes, index } = root;
+        captured.onOpenDraft?.();
         // Reopening a recording creates a new route key. Sidebar selection can also reuse
         // the old key for another thread, so match the draft before popping to it.
         const at = routes.findLastIndex((entry) => {
+          if (entry.name === "Discussion" && route.name === "Discussion") {
+            const current = entry.params as ReactNavigation.RootParamList["Discussion"];
+            const original = route.params as ReactNavigation.RootParamList["Discussion"];
+            if (current?.environmentId !== original.environmentId) return false;
+            if (original.runId && original.mode !== "new") {
+              return current.mode !== "new" && current.runId === original.runId;
+            }
+            return (
+              (current.mode === "new" || !current.runId) &&
+              newDiscussionDraftKey(current) === ownerKey
+            );
+          }
           if (entry.key === route.key && (entry.params === route.params || ownsDraft()))
             return true;
           if (entry.name === "Issue" && route.name === "Issue") {

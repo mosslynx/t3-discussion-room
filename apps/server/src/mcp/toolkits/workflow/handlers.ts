@@ -1,10 +1,56 @@
+import {
+  isProviderNativeSubagentThread,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { isRuntimeModeAbove } from "@t3tools/contracts/providerPolicy";
+import {
+  DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  DISCUSSION_WORKFLOW,
+  isDiscussionAutopilotActive,
+  resolveDiscussionAutopilot,
+  resolveDiscussionImplementations,
+  resolveDiscussionImplementationThreads,
+  resolveDiscussionMemberModels,
+  resolveDiscussionRoster,
+  resolveDiscussionStageReviews,
+  type DiscussionImplementationLink,
+  type DiscussionStageReviewFollowUps,
+  type WorkflowStartDiscussionImplementationInput,
+} from "@t3tools/contracts/workflow";
+import {
+  discussionContextRecord,
+  discussionHandoffReferences,
+  discussionImplementationReferences,
+  missingDiscussionReferenceTokens,
+} from "@t3tools/shared/composerContextReferences";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Ref from "effect/Ref";
 
+import {
+  DispatchModeLimit,
+  type DispatchModeRefusal,
+} from "../../../orchestration-v2/DispatchModeLimit.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as Workflows from "../../../workflows/Workflows.ts";
+import {
+  providerOptionDescriptors,
+  refuseAgentModePick,
+  resolveInteractionMode,
+  resolveRuntimeMode,
+} from "../../delegatedTaskModes.ts";
+import { assertSameLink } from "../../linkOrigin.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import {
+  assertNotInternalDiscussionThread,
+  assertSendableThread,
+  assertTargetWithinLimits,
+  readCaller,
+  threadNotFound,
+  unavailable,
+} from "../../threadAccess.ts";
 import { readPublicDiscussion, summarizePublicAutopilot } from "./discussionRead.ts";
 import { WORKFLOW_READ_ACTIONS, WorkflowToolkit } from "./tools.ts";
 
@@ -179,6 +225,378 @@ export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
       const detail = yield* workflows.get(input.runId).pipe(Effect.mapError(refused));
       return yield* readPublicDiscussion(detail, input);
     }),
+  ),
+  t3_discussion_implement: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        yield* workflowsOn;
+        const caller = yield* readCaller();
+        const workflows = yield* Workflows.Workflows;
+        const random = yield* SecureRandom.SecureRandom;
+
+        const { member, modelSelection } = input;
+        if (
+          input.threadId !== undefined &&
+          (input.createNew === true ||
+            member !== undefined ||
+            modelSelection !== undefined ||
+            input.workspace !== undefined)
+        ) {
+          return yield* invalid(
+            "`threadId` continues a thread as-is. Omit `createNew`, `member`, `modelSelection` and `workspace`.",
+          );
+        }
+        if (member !== undefined && modelSelection !== undefined) {
+          return yield* invalid("Choose either `member` or `modelSelection`.");
+        }
+
+        const callerDiscussionRunId =
+          caller.caller?.workflowRun?.discussion === true
+            ? caller.caller.workflowRun.runId
+            : undefined;
+        if (
+          callerDiscussionRunId !== undefined &&
+          input.runId !== undefined &&
+          input.runId !== callerDiscussionRunId
+        ) {
+          return yield* invalid(
+            `This discussion member belongs to discussion \`${callerDiscussionRunId}\`, not \`${input.runId}\`. Omit \`runId\` or pass \`${callerDiscussionRunId}\`.`,
+          );
+        }
+        const runId = input.runId ?? callerDiscussionRunId;
+        if (runId === undefined) {
+          return yield* invalid(
+            "Pass `runId` when calling `t3_discussion_implement` from outside a discussion member thread.",
+          );
+        }
+
+        const detail = yield* workflows.get(runId).pipe(Effect.mapError(refused));
+        if (
+          detail.run.workflow !== DISCUSSION_WORKFLOW ||
+          detail.discussion === undefined ||
+          detail.discussion.mode !== "chat"
+        ) {
+          return yield* invalid("Choose a chat discussion run.");
+        }
+        const discussion = detail.discussion;
+        const steps = detail.steps;
+        if (isDiscussionAutopilotActive(resolveDiscussionAutopilot(steps))) {
+          return yield* invalid(
+            "Discussion autopilot is currently active. Pause or stop autopilot before dispatching manual implementation work.",
+          );
+        }
+
+        let turn = 0;
+        for (const step of steps) {
+          if (step.kind !== "wait" || step.status !== "completed" || step.result === null) {
+            continue;
+          }
+          const match = /^message-(\d+)$/.exec(step.name);
+          if (match) turn = Math.max(turn, Number(match[1]));
+        }
+
+        const roster = resolveDiscussionRoster(discussion.participants, steps);
+        const resolvedModels = resolveDiscussionMemberModels(roster.participants, steps);
+        let requestedMember: number | undefined;
+        if (member !== undefined) {
+          const target =
+            typeof member === "string" ? member.replace(/^@/, "").trim().toLowerCase() : member;
+          requestedMember = roster.activeMembers.find((index) =>
+            typeof target === "number"
+              ? index === target
+              : roster.participants[index]!.name.toLowerCase() === target,
+          );
+          if (requestedMember === undefined) {
+            const options = roster.activeMembers
+              .map((index) => `${index}=${JSON.stringify(roster.participants[index]!.name)}`)
+              .join(", ");
+            return yield* invalid(
+              `Choose an active discussion member. Active members: ${options || "none"}.`,
+            );
+          }
+        }
+        const stageReviews = resolveDiscussionStageReviews(steps);
+        const allLinks = resolveDiscussionImplementations(steps);
+        const uniqueLinks = resolveDiscussionImplementationThreads(steps);
+        const worktreeThreadIds = new Set(
+          allLinks.filter((item) => item.workspace === "worktree").map((item) => item.threadId),
+        );
+
+        const isCleanedUpWorktree = (
+          shell: OrchestrationV2ThreadShell,
+          link: DiscussionImplementationLink | undefined,
+        ) =>
+          (shell.worktreePath === null || shell.worktreePath.trim() === "") &&
+          (worktreeThreadIds.has(shell.id) ||
+            link?.workspace === "worktree" ||
+            (link?.workspace === undefined && Boolean(shell.branch?.trim())));
+
+        let continueTarget: {
+          readonly threadId: OrchestrationV2ThreadShell["id"];
+          readonly shell: OrchestrationV2ThreadShell;
+          readonly link: DiscussionImplementationLink | undefined;
+        } | null = null;
+
+        if (input.threadId !== undefined) {
+          const shell = yield* caller.threads
+            .getThreadShell(input.threadId)
+            .pipe(Effect.mapError(unavailable));
+          if (shell === null || shell.deletedAt !== null) {
+            return yield* threadNotFound(
+              caller.threads,
+              caller.scope,
+              input.threadId,
+              "The implementation thread was not found.",
+            );
+          }
+          yield* assertNotInternalDiscussionThread(caller.scope, shell);
+          yield* assertSendableThread(shell, caller.scope.thread?.threadId);
+          yield* assertTargetWithinLimits(caller.limits, shell, caller.scope.client);
+          yield* assertSameLink(caller, shell);
+          continueTarget = {
+            threadId: input.threadId,
+            shell,
+            link: uniqueLinks.findLast((item) => item.threadId === input.threadId),
+          };
+        } else if (!input.createNew) {
+          for (let index = uniqueLinks.length - 1; index >= 0; index -= 1) {
+            const link = uniqueLinks[index]!;
+            const shell = yield* caller.threads
+              .getThreadShell(link.threadId)
+              .pipe(Effect.mapError(unavailable));
+            if (
+              shell === null ||
+              shell.deletedAt !== null ||
+              shell.archivedAt !== null ||
+              shell.workflowRun?.discussion === true ||
+              isProviderNativeSubagentThread(shell) ||
+              isCleanedUpWorktree(shell, link)
+            ) {
+              continue;
+            }
+            yield* assertTargetWithinLimits(caller.limits, shell, caller.scope.client);
+            yield* assertSameLink(caller, shell);
+            const existing = shell.modelSelection;
+            const workspace = shell.worktreePath === null ? "root" : "worktree";
+            const requested =
+              requestedMember === undefined
+                ? modelSelection
+                : resolvedModels.selections[requestedMember];
+            const matches =
+              requestedMember !== undefined && link.member !== undefined
+                ? link.member === requestedMember
+                : requested === undefined ||
+                  (existing.instanceId === requested.instanceId &&
+                    existing.model === requested.model);
+            if (!matches || (input.workspace !== undefined && input.workspace !== workspace)) {
+              const owner = link.member === undefined ? "" : `member ${link.member} on `;
+              return yield* invalid(
+                `Linked implementation thread ${link.threadId} uses ${owner}${existing.instanceId}/${existing.model} in workspace ${workspace}. Pass \`createNew: true\` for the requested target. To continue as-is, omit \`member\`, \`modelSelection\` and \`workspace\` or specify only \`threadId\`.`,
+              );
+            }
+            continueTarget = { threadId: link.threadId, shell, link };
+            break;
+          }
+        }
+
+        if (modelSelection !== undefined) {
+          const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+          const held = continueTarget?.shell.modelSelection ?? caller.caller?.modelSelection;
+          yield* refuseAgentModePick({
+            callerRuntimeMode: caller.limits.runtimeMode,
+            picked: modelSelection.options,
+            descriptors: providerOptionDescriptors(
+              providers.find((provider) => provider.instanceId === modelSelection.instanceId),
+            ),
+            held: held?.instanceId === modelSelection.instanceId ? held.options : undefined,
+          });
+        }
+
+        const wantStageReview = input.stageReview === true;
+        const awaitingReview =
+          continueTarget === null
+            ? undefined
+            : stageReviews.findLast(
+                (review) =>
+                  review.status === "awaiting_confirmation" &&
+                  review.threadId === continueTarget.threadId,
+              );
+        const resolveStageReviewId = awaitingReview?.reviewId;
+        const previousFollowUps =
+          (continueTarget !== null
+            ? stageReviews.findLast((item) => item.threadId === continueTarget.threadId)?.followUps
+            : undefined) ?? stageReviews.at(-1)?.followUps;
+        const inheritedFollowUps: DiscussionStageReviewFollowUps =
+          previousFollowUps === 0 || previousFollowUps === 2 || previousFollowUps === 4
+            ? previousFollowUps
+            : DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS;
+        const stageReview = wantStageReview
+          ? {
+              ...(input.stage === undefined ? {} : { stage: input.stage }),
+              ...(input.focus === undefined ? {} : { focus: input.focus }),
+              followUps: input.followUps ?? inheritedFollowUps,
+              maxAutoRevisions: 0 as const,
+            }
+          : undefined;
+
+        const idempotencyKey =
+          input.clientRequestId !== undefined
+            ? `mcp:${caller.scope.requestNamespace}:${input.clientRequestId}`
+            : `mcp:${yield* random.uuidV4()}`;
+        const discussionTitle =
+          detail.run.title.trim() ||
+          discussion.question.trim().split(/\r?\n/, 1)[0]?.slice(0, 80) ||
+          "Discussion";
+
+        let launchInput: WorkflowStartDiscussionImplementationInput;
+        let targetTitle: string | undefined;
+
+        if (continueTarget !== null) {
+          targetTitle = continueTarget.shell.title.trim() || continueTarget.link?.label;
+          launchInput = {
+            idempotencyKey,
+            runId,
+            turn,
+            titleSeed:
+              continueTarget.shell.title.trim() ||
+              continueTarget.link?.label?.trim() ||
+              discussionTitle,
+            text: input.prompt,
+            modelSelection: continueTarget.shell.modelSelection,
+            runtimeMode: continueTarget.shell.runtimeMode,
+            workspace: continueTarget.shell.worktreePath === null ? "root" : "worktree",
+            baseRef: discussion.baseRef,
+            ...(continueTarget.link?.label === undefined
+              ? {}
+              : { label: continueTarget.link.label }),
+            ...(continueTarget.link?.member === undefined
+              ? {}
+              : { member: continueTarget.link.member }),
+            inheritMemberMemory: false,
+            useSwarm: false,
+            continueThreadId: continueTarget.threadId,
+            ...(stageReview === undefined ? {} : { stageReview }),
+            ...(resolveStageReviewId === undefined ? {} : { resolveStageReviewId }),
+          };
+        } else {
+          yield* resolveInteractionMode(caller.limits.interactionMode, "default");
+          const preferredRuntimeMode = discussion.runtimeMode ?? caller.limits.runtimeMode;
+          const cappedRuntimeMode = isRuntimeModeAbove(
+            preferredRuntimeMode,
+            caller.limits.runtimeMode,
+          )
+            ? caller.limits.runtimeMode
+            : preferredRuntimeMode;
+          const runtimeMode = yield* resolveRuntimeMode(
+            caller.limits.runtimeMode,
+            cappedRuntimeMode,
+          );
+
+          let chosenMember = requestedMember;
+          if (
+            modelSelection === undefined &&
+            chosenMember === undefined &&
+            caller.caller !== undefined &&
+            callerDiscussionRunId === runId
+          ) {
+            for (let index = steps.length - 1; index >= 0; index -= 1) {
+              const step = steps[index]!;
+              if (step.threadId !== caller.caller.id) continue;
+              const match = /^reply-\d+-\d+-(\d+)$/.exec(step.name);
+              if (!match) continue;
+              const candidate = Number(match[1]);
+              if (Number.isSafeInteger(candidate) && roster.activeMembers.includes(candidate)) {
+                chosenMember = candidate;
+                break;
+              }
+            }
+          }
+          if (modelSelection === undefined) chosenMember ??= roster.activeMembers[0];
+
+          const launchSelection =
+            modelSelection ??
+            (chosenMember !== undefined ? resolvedModels.selections[chosenMember] : undefined) ??
+            caller.caller?.modelSelection;
+          if (launchSelection === undefined) {
+            return yield* invalid(
+              "This discussion has no active member model available to start an implementation thread.",
+            );
+          }
+
+          const label =
+            chosenMember !== undefined ? roster.participants[chosenMember]?.name : undefined;
+          const workspace = input.workspace ?? "worktree";
+          const discussionRecord = discussionContextRecord(
+            { environmentId: caller.scope.environmentId, runId },
+            discussionTitle,
+          );
+          const records = discussionImplementationReferences(
+            discussionRecord,
+            discussionHandoffReferences(discussion),
+          );
+          const tokens = missingDiscussionReferenceTokens(input.prompt, records);
+          const text = tokens ? `${input.prompt}\n\n${tokens}` : input.prompt;
+          targetTitle = discussionTitle;
+
+          launchInput = {
+            idempotencyKey,
+            runId,
+            turn,
+            titleSeed: discussionTitle,
+            text,
+            context: { version: 1, records },
+            modelSelection: launchSelection,
+            runtimeMode,
+            workspace,
+            ...(discussion.handoff !== undefined ? { baseRef: discussion.baseRef } : {}),
+            ...(label === undefined ? {} : { label }),
+            ...(chosenMember === undefined ? {} : { member: chosenMember }),
+            inheritMemberMemory: false,
+            useSwarm: false,
+            ...(stageReview === undefined ? {} : { stageReview }),
+          };
+        }
+
+        const refusedLimit = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
+        const launched = yield* workflows.startDiscussionImplementation(launchInput).pipe(
+          Effect.provideService(DispatchModeLimit, { ...caller.limits, refused: refusedLimit }),
+          Effect.mapError(refused),
+          Effect.catch((error) =>
+            Effect.flatMap(Ref.get(refusedLimit), (refusal) =>
+              Effect.fail(
+                refusal === undefined
+                  ? error
+                  : new OrchestratorMcpFailure({
+                      code:
+                        refusal.mode === "runtime"
+                          ? "runtime_mode_escalation_denied"
+                          : "interaction_mode_escalation_denied",
+                      message: `Thread ${refusal.threadId} now runs in ${refusal.runtimeMode}/${refusal.interactionMode} mode, above this caller's. Its user changed it while this call ran.`,
+                    }),
+              ),
+            ),
+          ),
+        );
+
+        return {
+          runId,
+          turn,
+          mode: continueTarget !== null ? ("continued" as const) : ("created" as const),
+          threadId: launched.threadId,
+          link: McpInvocationContext.threadLinkFor(caller.scope, launched.threadId, targetTitle),
+          implementationRunId: launched.implementationRunId ?? null,
+          stageReviewArmed: launched.stageReviewId !== undefined,
+          stageReviewId: launched.stageReviewId ?? null,
+          resolvedStageReviewId:
+            launched.linkError === undefined ? (resolveStageReviewId ?? null) : null,
+          ...(launched.linkError === undefined ? {} : { linkError: launched.linkError }),
+        };
+      }),
+    {
+      linkedCallers: {
+        refused: "dispatch discussion implementation work on this environment",
+      },
+    },
   ),
   t3_discussion_autopilot_pause: McpToolAccess.writes(
     (input) =>

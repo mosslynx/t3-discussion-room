@@ -907,6 +907,8 @@ it.effect(
           workflows.waitFor(runId, (row) => row.detail === `message-${turn}`);
         for (const item of yield* take(3)) {
           assert.include(item.prompt, discussionInput.question);
+          assert.notInclude(item.prompt, "Room participants:");
+          assert.notInclude(item.prompt, "Round status:");
           assert.equal(item.materials?.attachments[0]?.id, "retained-initial");
           yield* end(item, `private reply ${item.origin.step}`);
         }
@@ -945,6 +947,8 @@ it.effect(
         yield* send(1, dm);
         yield* send(1, dm);
         const direct = yield* Queue.take(starts);
+        assert.notInclude(direct.prompt, "Room participants:");
+        assert.notInclude(direct.prompt, "Round status:");
         assert.equal(direct.materials?.attachments[0]?.id, "retained-private");
         assert.isUndefined(direct.thread);
         yield* end(direct, "secret reply");
@@ -962,6 +966,12 @@ it.effect(
         );
         yield* send(2, post);
         const publicFirst = yield* Queue.take(starts);
+        assert.include(publicFirst.prompt, "Room participants: Codex, AGY, MiniMax Code.");
+        assert.include(publicFirst.prompt, "Round status: pass 0 (current speaker: Codex)");
+        assert.include(
+          publicFirst.prompt,
+          "manual turn (no automatic follow-up pass after pass 0).",
+        );
         assert.isUndefined(publicFirst.thread);
         assert.include(publicFirst.prompt, "private reply reply-0-0-1");
         assert.notInclude(publicFirst.prompt, "private reply reply-0-0-2");
@@ -1066,6 +1076,8 @@ it.effect(
         assert.equal(yield* Queue.size(starts), 0);
         yield* send(10, { ...group, automatic: true, followUps: 3 });
         const peer = yield* Queue.take(starts);
+        assert.include(peer.prompt, "Room participants: AGY, MiniMax Code.");
+        assert.include(peer.prompt, "Round status: pass 0 (current speaker: AGY)");
         assert.include(peer.prompt, "secret reply");
         assert.isUndefined(peer.materials);
         assert.notInclude(peer.prompt, "my secret");
@@ -1689,7 +1701,7 @@ it.effect(
         });
         yield* end(yield* Queue.take(starts), "R1:" + "b".repeat(75_000));
         yield* ready(2);
-        // Add a brand-new 3rd member after >150k chars of public history have accumulated.
+        // Add a new member after >150k chars of public history have accumulated.
         yield* update(2, {
           _tag: "addMember",
           participant: {
@@ -1698,11 +1710,12 @@ it.effect(
             model: "claude-opus-5-5",
           },
         });
-        const threeModels = [...sharedPost.models, { model: "claude-opus-5-5" }];
+        const models = [...sharedPost.models, { model: "claude-opus-5-5" }];
         yield* send(2, {
           ...post,
-          models: threeModels,
-          recipients: [0, 2],
+          models,
+          recipients: [0, 3],
+          t3Tools: true,
           question: "Final review on latest snapshot",
         });
         const first = yield* Queue.take(starts);
@@ -1712,7 +1725,7 @@ it.effect(
           [second.origin.step, second],
         ]);
         const veteran = byStep.get("reply-2-0-0")!;
-        const newcomer = byStep.get("reply-2-0-2")!;
+        const newcomer = byStep.get("reply-2-0-3")!;
         assert.isDefined(veteran);
         assert.isDefined(newcomer);
         assert.isAtMost(veteran.prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
@@ -1720,6 +1733,12 @@ it.effect(
         // Veteran gets small incremental delta; newcomer gets budgeted catch-up preserving BOTH user requirements!
         assert.notInclude(veteran.prompt, "catching up on a long discussion");
         assert.include(newcomer.prompt, "catching up on a long discussion");
+        assert.include(newcomer.prompt, "Room participants: Codex, AGY, MiniMax Code, Opus.");
+        assert.include(
+          newcomer.prompt,
+          "Round status: pass 0 (concurrent speakers running in parallel: Codex, Opus)",
+        );
+        assert.include(newcomer.prompt, "Discussion context: runId=");
         assert.include(newcomer.prompt, "Requirement 1: frontend-only with backend API contract");
         assert.include(
           newcomer.prompt,
@@ -1733,12 +1752,12 @@ it.effect(
         // Next round: Opus cursor advanced, so it gets tiny normal incremental sync!
         yield* send(3, {
           ...post,
-          models: threeModels,
-          recipients: [2],
+          models,
+          recipients: [3],
           question: "Quick follow-up for Opus",
         });
         const opusNext = yield* Queue.take(starts);
-        assert.equal(opusNext.origin.step, "reply-3-0-2");
+        assert.equal(opusNext.origin.step, "reply-3-0-3");
         assert.notInclude(opusNext.prompt, "catching up on a long discussion");
         assert.include(opusNext.prompt, "Quick follow-up for Opus");
         yield* end(opusNext, "Opus follow-up ok");
@@ -1764,7 +1783,7 @@ it.effect(
         });
         yield* openFloor.send(1, {
           ...post,
-          models: threeModels,
+          models,
           recipients: [0, 1],
           automatic: true,
           followUps: 2,
@@ -2765,6 +2784,7 @@ it.effect(
           ...sharedPost,
           question: "join us",
           models,
+          t3Tools: true,
           recipients: [0],
           automatic: true,
           followUps: 1,
@@ -2778,6 +2798,9 @@ it.effect(
         assert.isUndefined(joined.launch?.forkFrom);
         assert.deepStrictEqual(joined.launch?.workspace, { type: "worktree", baseRef: "main" });
         assert.deepStrictEqual(joined.model, { instanceId: "delta", model: "chosen" });
+        assert.include(joined.prompt, '3="Delta" (delta/chosen)');
+        assert.notInclude(joined.prompt, '1="AGY"');
+        assert.include(joined.prompt, "createNew: true");
         assert.deepStrictEqual(
           joined.materials?.attachments.map((file) => file.id),
           ["retained-public"],
@@ -3401,10 +3424,24 @@ it.effect(
         );
         // Turn 0: Pass 0 all 4 succeed; follow-ups prevent 0 <-> 3 ping-pong and honor longest-name @mention.
         for (const item of yield* take(4)) {
+          const names = "MiniMax Code, MiniMax Code (2), Antigravity, Codex";
+          assert.include(item.prompt, `Room participants: ${names}.`);
+          assert.include(
+            item.prompt,
+            `Round status: pass 0 (concurrent speakers running in parallel: ${names})`,
+          );
+          assert.include(
+            item.prompt,
+            "automatic follow-up is enabled (up to 5 passes after pass 0 completes",
+          );
           yield* end(item, `pass0-${item.origin.step}`);
         }
         const pass1 = yield* Queue.take(starts);
         assert.equal(pass1.origin.step, "reply-0-1-0");
+        assert.include(
+          pass1.prompt,
+          "Round status: follow-up pass 1/5 (current speaker: MiniMax Code).",
+        );
         assert.include(
           pass1.prompt,
           "Respond to the peer replies so far in light of the user's question.",
@@ -3450,6 +3487,7 @@ it.effect(
           const next = yield* Queue.take(starts);
           healthyOrder.push(next.origin.step);
           assert.equal(next.origin.step, expectedStep);
+          assert.include(next.prompt, "Room participants: MiniMax Code, MiniMax Code (2), Codex.");
           yield* end(next, `healthy-${expectedStep}`);
         }
         assert.deepStrictEqual(healthyOrder, ["reply-1-1-0", "reply-1-2-1", "reply-1-3-3"]);
@@ -4180,7 +4218,8 @@ it.effect(
   "discussion notifies watchers when a queued message is withdrawn, delivered, stopped or replaced",
   () =>
     Effect.gen(function* () {
-      const { runtime, starts, end, interrupted, stopImmediately } = yield* discussionRuntime();
+      const { runtime, starts, end, interrupted, stopImmediately, claims } =
+        yield* discussionRuntime();
       yield* Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
         const { runId, ready, send, stop, cancel } = yield* openChat({
@@ -4273,8 +4312,44 @@ it.effect(
         assert.isTrue(interrupted.has(active.key));
         assert.include(replacement.prompt, "urgent");
         assert.notInclude(replacement.prompt, "discard");
-        yield* end(replacement, "done");
-        yield* ready(4);
+        // Promoting an already-queued attachment (such as a voice recording) via "Send now"
+        // reuses its retained attachment ID without re-claiming a fresh pending upload.
+        const voiceQueued = {
+          ...sharedPost,
+          recipients: [0],
+          question: "voice-now",
+          materials: {
+            attachments: [
+              {
+                type: "file",
+                id: ChatAttachmentId.make("voice-clip"),
+                name: "recording-1798780497441.wav",
+                mimeType: "audio/wav",
+                sizeBytes: 320044,
+              },
+            ],
+          },
+        } as const;
+        yield* send(4, voiceQueued, "queue-voice");
+        assert.deepStrictEqual(yield* queuedQuestions, ["voice-now"]);
+        const pendingVoice = (yield* workflows.get(runId)).queuedDiscussion;
+        assert.equal(pendingVoice?.turn, 4);
+        assert.equal(pendingVoice?.message.materials?.attachments[0]?.id, "retained-voice-clip");
+        claims.set(
+          "retained-voice-clip",
+          Effect.die("must not re-claim an already-retained queued attachment"),
+        );
+        yield* send(4, pendingVoice!.message, "promote-voice-now", true);
+        yield* end(replacement, "", "stopped");
+        const promotedVoice = yield* Queue.take(starts);
+        assert.isTrue(interrupted.has(replacement.key));
+        assert.include(promotedVoice.prompt, "voice-now");
+        assert.include(
+          promotedVoice.materials?.attachments.map((file) => file.id) ?? [],
+          "retained-voice-clip",
+        );
+        yield* end(promotedVoice, "done");
+        yield* ready(5);
         assert.equal(yield* Queue.size(starts), 0);
         yield* cancel;
       }).pipe(

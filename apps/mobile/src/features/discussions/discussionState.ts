@@ -52,7 +52,11 @@ import { environmentThreadShells, startOpeningEnvironmentThread } from "../../st
 import { useAtomCommand } from "../../state/use-atom-command";
 import { vcsEnvironment } from "../../state/vcs";
 import { useWorkspaceEnvironments } from "../../state/workspace";
-import type { DiscussionListMode, DiscussionModelPickerSession } from "./contracts";
+import type {
+  DiscussionAudience,
+  DiscussionListMode,
+  DiscussionModelPickerSession,
+} from "./contracts";
 import {
   canReopenDiscussion,
   clearPickerSessionForOwner,
@@ -310,56 +314,56 @@ export function useStagedDiscussionReview(
   );
 }
 
-export interface RequestedDiscussionPublicFocus {
+export interface RequestedDiscussionFocus {
+  readonly audience: DiscussionAudience;
   readonly turn?: number | undefined;
   readonly token: number;
 }
 
-let nextDiscussionPublicFocusToken = 1;
+let nextDiscussionFocusToken = 1;
 
-const requestedDiscussionPublicFocusByRunAtom = Atom.make<
-  ReadonlyMap<string, RequestedDiscussionPublicFocus>
->(new Map()).pipe(Atom.keepAlive, Atom.withLabel("mobile:discussion-public-focus-by-run"));
+const requestedDiscussionFocusByRunAtom = Atom.make<ReadonlyMap<string, RequestedDiscussionFocus>>(
+  new Map(),
+).pipe(Atom.keepAlive, Atom.withLabel("mobile:discussion-focus-by-run"));
 
-const requestedDiscussionPublicFocusForRunAtom = Atom.family((key: string) =>
-  Atom.make((get) => get(requestedDiscussionPublicFocusByRunAtom).get(key) ?? null).pipe(
-    Atom.withLabel(`mobile:discussion-public-focus:${key}`),
+const requestedDiscussionFocusForRunAtom = Atom.family((key: string) =>
+  Atom.make((get) => get(requestedDiscussionFocusByRunAtom).get(key) ?? null).pipe(
+    Atom.withLabel(`mobile:discussion-focus:${key}`),
   ),
 );
 
-export function requestDiscussionPublicFocus(
+export function requestDiscussionFocus(
   environmentId: EnvironmentId,
   runId: string,
+  audience: DiscussionAudience,
   turn?: number,
 ): void {
   const key = discussionRunStoreKey(environmentId, runId);
-  const current = appAtomRegistry.get(requestedDiscussionPublicFocusByRunAtom);
+  const current = appAtomRegistry.get(requestedDiscussionFocusByRunAtom);
   const next = new Map(current);
   next.set(key, {
+    audience,
     ...(turn === undefined ? {} : { turn }),
-    token: nextDiscussionPublicFocusToken++,
+    token: nextDiscussionFocusToken++,
   });
-  appAtomRegistry.set(requestedDiscussionPublicFocusByRunAtom, next);
+  appAtomRegistry.set(requestedDiscussionFocusByRunAtom, next);
 }
 
-export function clearRequestedDiscussionPublicFocus(
-  environmentId: EnvironmentId,
-  runId: string,
-): void {
+export function clearRequestedDiscussionFocus(environmentId: EnvironmentId, runId: string): void {
   const key = discussionRunStoreKey(environmentId, runId);
-  const current = appAtomRegistry.get(requestedDiscussionPublicFocusByRunAtom);
+  const current = appAtomRegistry.get(requestedDiscussionFocusByRunAtom);
   if (!current.has(key)) return;
   const next = new Map(current);
   next.delete(key);
-  appAtomRegistry.set(requestedDiscussionPublicFocusByRunAtom, next);
+  appAtomRegistry.set(requestedDiscussionFocusByRunAtom, next);
 }
 
-export function useRequestedDiscussionPublicFocus(
+export function useRequestedDiscussionFocus(
   environmentId: EnvironmentId,
   runId: string,
-): RequestedDiscussionPublicFocus | null {
+): RequestedDiscussionFocus | null {
   return useAtomValue(
-    requestedDiscussionPublicFocusForRunAtom(discussionRunStoreKey(environmentId, runId)),
+    requestedDiscussionFocusForRunAtom(discussionRunStoreKey(environmentId, runId)),
   );
 }
 
@@ -614,7 +618,7 @@ export function openSourceDiscussionRoute(
   },
 ): void {
   if (options?.focusPublic) {
-    requestDiscussionPublicFocus(environmentId, runId, options.reviewTurn);
+    requestDiscussionFocus(environmentId, runId, null, options.reviewTurn);
   }
   const state = navigation.getState?.();
   const previous = state && state.index > 0 ? state.routes[state.index - 1] : undefined;
@@ -858,7 +862,7 @@ export function useDiscussionActions() {
       );
       return;
     }
-    const initialTitle = discussionDisplayTitle(run.title) || run.title;
+    const initialTitle = discussionDisplayTitle(run.title) || gt`Untitled discussion`;
     void Dialog.prompt({
       title: gt`Rename discussion`,
       initialValue: initialTitle,

@@ -142,6 +142,7 @@ import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import { ServerConfig } from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as AttachmentClaims from "../orchestration-v2/AttachmentClaims.ts";
 import { checkOutput, rejectionText } from "../orchestration-v2/runOutput.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -3671,24 +3672,48 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       if (!waiting) yield* stopDiscussionTurn(runId, turn - 1, true);
       return { delivery: "buffered" as const, retainedAttachmentIds: [] as string[] };
     }
+    const pendingUserMessage =
+      pending && stageReviewIdFromMail(pending) === null
+        ? Option.getOrUndefined(decodeDiscussionMessage(pending.valueJson))
+        : undefined;
+    const pendingAttachmentsById = new Map(
+      (pendingUserMessage?.materials?.attachments ?? []).map(
+        (attachment) => [attachment.id, attachment] as const,
+      ),
+    );
+    const reusesQueuedAttachments =
+      interrupt &&
+      Boolean(stamped.materials?.attachments.length) &&
+      stamped.materials!.attachments.every((attachment) => {
+        const queued = pendingAttachmentsById.get(attachment.id);
+        return (
+          queued !== undefined &&
+          !AttachmentClaims.attachmentIsPendingUpload(attachment) &&
+          queued.type === attachment.type &&
+          queued.name === attachment.name &&
+          queued.mimeType === attachment.mimeType &&
+          queued.sizeBytes === attachment.sizeBytes
+        );
+      });
     let accepted = false;
-    const retained = stamped.materials?.attachments.length
-      ? {
-          ...stamped,
-          materials: yield* retainMaterials(
-            runId,
-            stamped.materials,
-            Effect.gen(function* () {
-              // A wake can fail after the durable claim. Its recovery still needs the files.
-              return (
-                accepted ||
-                (yield* store.signalSeen(id)) ||
-                (yield* store.mailSender(id)) !== undefined
-              );
-            }),
-          ),
-        }
-      : stamped;
+    const retained =
+      stamped.materials?.attachments.length && !reusesQueuedAttachments
+        ? {
+            ...stamped,
+            materials: yield* retainMaterials(
+              runId,
+              stamped.materials,
+              Effect.gen(function* () {
+                // A wake can fail after the durable claim. Its recovery still needs the files.
+                return (
+                  accepted ||
+                  (yield* store.signalSeen(id)) ||
+                  (yield* store.mailSender(id)) !== undefined
+                );
+              }),
+            ),
+          }
+        : stamped;
     if (pending) {
       const deleted = yield* cancelStageReviewForMailLocked(
         runId,

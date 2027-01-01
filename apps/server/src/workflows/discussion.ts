@@ -29,6 +29,8 @@ import {
   resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
   resolveDiscussionMemberDelivery,
+  resolveDiscussionMemberModels,
+  resolveDiscussionRoster,
   resolveDiscussionStageReviews,
   type DiscussionDeliveryFailureReasonCode,
   type DiscussionDeliveryMemberRecord,
@@ -592,19 +594,23 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           name: `discussion/t3-tools-context/${turn}`,
           success: Schema.String,
           execute: Effect.gen(function* () {
-            const steps = yield* run.store.steps(run.runId);
-            const links = resolveDiscussionImplementationThreads(
-              steps
-                .filter((step) => step.name.startsWith("impl-"))
-                .map(({ name, status, result_json }) => ({
-                  name,
-                  status,
-                  result: result_json === null ? null : jsonValue(result_json),
-                })),
-            );
-            if (links.length === 0) {
-              return `Discussion context: runId=${jsonText(run.runId)}.`;
-            }
+            const steps = (yield* run.store.steps(run.runId))
+              .filter(
+                ({ name }) =>
+                  name.startsWith("impl-") || name.startsWith("member-") || name === messageName,
+              )
+              .map(({ name, status, result_json }) => ({
+                name,
+                status,
+                result: result_json === null ? null : jsonValue(result_json),
+              }));
+            const roster = resolveDiscussionRoster(initialMembers, steps);
+            const { selections } = resolveDiscussionMemberModels(roster.participants, steps);
+            const members = roster.activeMembers.map((index) => {
+              const { instanceId, model } = selections[index]!;
+              return `${index}=${jsonText(roster.participants[index]!.name)} (${instanceId}/${model})`;
+            });
+            const links = resolveDiscussionImplementationThreads(steps);
             const threadManagementOption = yield* Effect.serviceOption(
               ThreadManagement.ThreadManagementService,
             );
@@ -632,9 +638,14 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               if (branch) parts.push(`branch=${jsonText(branch)}`);
               items.push(parts.join(", "));
             }
-            return items.length > 0
-              ? `Discussion context: runId=${jsonText(run.runId)}. Linked implementation threads: ${items.join("; ")}.`
-              : `Discussion context: runId=${jsonText(run.runId)}.`;
+            const dispatchHint =
+              "`t3_discussion_implement` continues the latest active linked implementation thread or starts one if none is linked. Pass `createNew: true` to start another. Choose `member` (name or index) or `modelSelection` to select who runs it. Enable `stageReview: true` only when the user asks for automatic stage review.";
+            return [
+              `Discussion context: runId=${jsonText(run.runId)}.`,
+              `Active members: ${members.join(", ")}.`,
+              ...(items.length > 0 ? [`Linked implementation threads: ${items.join("; ")}.`] : []),
+              dispatchHint,
+            ].join(" ");
           }),
         })
       : null;
@@ -904,6 +915,26 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         : "independent"
       : scope;
     let activeAudience = audience;
+    const maxFollowUps = message.followUps ?? DISCUSSION_FOLLOW_UPS;
+    const roundContextForPass = (pass: number) => {
+      if (isolated || activeAudience.length < 2) return null;
+      const names = (indices: ReadonlyArray<number>) =>
+        indices
+          .map((index) => turnMembers[index]!.name.replace(/[\r\n\u2028\u2029]+/g, " "))
+          .join(", ");
+      const header = `Room participants: ${names(activeAudience)}. Round status:`;
+      const speakerNames = names(speakers);
+      if (pass > 0) {
+        const limit = message.automatic && maxFollowUps > 0 ? `/${maxFollowUps}` : "";
+        return `${header} follow-up pass ${pass}${limit} (current speaker${speakers.length > 1 ? "s" : ""}: ${speakerNames}).`;
+      }
+      const speaking =
+        speakers.length > 1 ? "concurrent speakers running in parallel" : "current speaker";
+      const followUp = message.automatic
+        ? `automatic follow-up is enabled${maxFollowUps > 0 ? ` (up to ${maxFollowUps} passes after pass 0 completes, where participants see each other's replies and respond in turn)` : " after pass 0 completes"}.`
+        : "manual turn (no automatic follow-up pass after pass 0).";
+      return `${header} pass 0 (${speaking}: ${speakerNames}), ${followUp}`;
+    };
     let silent = 0;
     let nextMention: number | undefined;
     const followUpAttempts = new Map<number, number>();
@@ -917,6 +948,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
     const turnDeliveryPasses: Record<string, DiscussionDeliveryMemberRecord> = {};
     let hasSpecialDelivery = false;
     for (let pass = 0; !message.shareOnly && speakers.length; pass++) {
+      const roundContextNote = roundContextForPass(pass);
       const plans = speakers.map((member) => {
         const key = `${branchScope}/${member}`;
         const current = threads.get(key);
@@ -1020,6 +1052,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
                       `If you have nothing new to contribute, return only ${DISCUSSION_PASS}. You may address another participant with @name.`,
                     ]
                   : []),
+                ...(roundContextNote !== null ? [roundContextNote] : []),
                 ...(t3ToolsContextNote !== null ? [t3ToolsContextNote] : []),
                 ...(reviewPrefix !== null ? [reviewPrefix] : []),
                 JSON.stringify(
@@ -1458,6 +1491,8 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             currentTurn: turn,
             currentEntries,
             currentQuoted: isolated || pass === 0 ? quoted : [],
+            roundContextNote,
+            t3ToolsContextNote,
             reviewPrefix: raw.reviewPrefix,
             ...(message.reviewTarget
               ? { targetReviewThreadId: message.reviewTarget.threadId }
@@ -1700,7 +1735,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       if (
         !canContinue ||
         !message.automatic ||
-        pass >= (message.followUps ?? DISCUSSION_FOLLOW_UPS) ||
+        pass >= maxFollowUps ||
         silent >= activeAudience.length
       )
         break;

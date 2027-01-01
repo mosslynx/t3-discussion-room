@@ -44,6 +44,7 @@ export {
   AudioChoice,
   AudioDestination,
   AudioGrant,
+  modelSelectionsAcceptAudio,
   pendingAudioGrant,
   VOICE_AUDIO_GRANT_STORAGE_KEY,
   voiceAudioGrantSavedKey,

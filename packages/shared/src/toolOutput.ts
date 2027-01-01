@@ -160,6 +160,7 @@ export const THREAD_ACTION_TOOLS: ReadonlySet<string> = new Set([
   "t3_thread_send_attachments",
   "t3_thread_launch",
   "t3_thread_interrupt",
+  "t3_discussion_implement",
 ]);
 
 export function compactDynamicToolOutput(

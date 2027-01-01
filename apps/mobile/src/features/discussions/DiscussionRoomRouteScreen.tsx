@@ -31,6 +31,7 @@ import {
   discussionPlainSummary,
   discussionPublicTurnCount,
   discussionQueuedCancelDraftRestore,
+  discussionQueuedSummary,
   discussionRunningScopes,
   discussionSendActionMode,
   discussionSources,
@@ -65,6 +66,7 @@ import {
   type DiscussionStageReviewRerunPlan,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { resolveDiscussionHistoryViewState } from "@t3tools/client-runtime/state/discussion-history";
 import {
   threadRuntimeIsActive,
@@ -77,7 +79,10 @@ import {
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/state/threads";
 import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
-import { discussionHandoffReferences } from "@t3tools/shared/composerContextReferences";
+import {
+  ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+  discussionHandoffReferences,
+} from "@t3tools/shared/composerContextReferences";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { ThreadId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -111,10 +116,11 @@ import {
   useRoute,
   type StaticScreenProps,
 } from "@react-navigation/native";
+import * as Effect from "effect/Effect";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as Haptics from "expo-haptics";
-import { part, plural, T, useGT, useMessages } from "gt-react-native";
+import { msg, part, plural, T, useGT, useMessages, type M } from "gt-react-native";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   Pressable,
@@ -143,6 +149,7 @@ import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { Sheet } from "../../components/ui/Sheet";
 import { Toast } from "../../components/ui/Toast";
 import { useBarOverlap } from "../../components/ui/useBarInset";
+import { prepareTurnAttachments } from "../../lib/attachmentUpload";
 import { useHardwareBack } from "../../lib/backHandler";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { copyThreadReference } from "../../lib/copyThreadReference";
@@ -150,6 +157,7 @@ import { buildModelOptions, serverConfigForCwd } from "../../lib/modelOptions";
 import { uuidv4 } from "../../lib/uuid";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { appAtomRegistry } from "../../state/atom-registry";
+import { uploadComposerAttachmentShared } from "../../state/composer-attachment-uploads";
 import {
   useEnvironmentServerConfig,
   useProjects,
@@ -168,6 +176,12 @@ import {
   environmentThreads,
 } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import {
+  clearComposerDraftContent,
+  getComposerDraftSnapshot,
+  setComposerDraftText,
+  useComposerDraft,
+} from "../../state/use-composer-drafts";
 import { vcsEnvironment } from "../../state/vcs";
 import { useWorkspaceState } from "../../state/workspace";
 import { useWorkspacePaneState } from "../layout/AdaptiveWorkspaceLayout";
@@ -306,7 +320,7 @@ import {
   type DiscussionImplementDraft,
 } from "./DiscussionImplementSheet";
 import { DiscussionReferencePickerSheet } from "./DiscussionReferencePickerSheet";
-import { validateDiscussionRouteParams } from "./discussionLinking";
+import { newDiscussionDraftKey, validateDiscussionRouteParams } from "./discussionLinking";
 import { loadSavedDiscussionLineup, saveDiscussionLineup } from "./discussionPrefs";
 import {
   DiscussionMergeBranchSheet,
@@ -317,19 +331,21 @@ import {
 import {
   cancelPendingDiscussionModelPicker,
   clearDiscussionModelPickerSessionsForOwner,
-  clearRequestedDiscussionPublicFocus,
+  clearRequestedDiscussionFocus,
   clearStagedDiscussionReview,
   fetchFreshDiscussionDetail,
   openDiscussionModelPicker,
   openImplementationThreadRoute,
   openSourceDiscussionRoute,
+  readDiscussionDraftsForRun,
+  requestDiscussionFocus,
   scheduleDiscussionModelPicker,
   setDiscussionDraftForScope,
   updateDiscussionDraftsForRun,
   useDiscussionActions,
   useDiscussionDraftsForRun,
   useDiscussionImplementationThreads,
-  useRequestedDiscussionPublicFocus,
+  useRequestedDiscussionFocus,
   useStagedDiscussionReview,
 } from "./discussionState";
 import {
@@ -393,7 +409,63 @@ function LatestTurnReplyApprovalObserver(props: {
   return null;
 }
 
+async function prepareDiscussionPrompt(input: {
+  readonly draftKey: string;
+  readonly prompt: string;
+  readonly environmentId: EnvironmentId;
+  readonly currentRunId?: string;
+  readonly handoff?: boolean;
+  readonly selectedReferences: ReadonlyArray<DiscussionConversationReference>;
+  readonly resolve: M;
+  readonly onError: (error: string) => void;
+}) {
+  const { environmentId, resolve } = input;
+  const { attachments } = getComposerDraftSnapshot(input.draftKey);
+  const text = input.prompt.trim();
+  if (!attachments.length && (!text || (input.handoff && !hasDiscussionHandoffText(text))))
+    return null;
+  const extracted = extractDiscussionConversationReferencesFromText({
+    text: text || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+    environmentId,
+    currentRunId: input.currentRunId,
+    selectedReferences: input.selectedReferences,
+    readThreadShell: (ref) => appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref)),
+    readDiscussionTitle: (ref) => serverEnvironment.readCachedDiscussionTitle(ref),
+  });
+  if (!attachments.length) return extracted;
+  const prepared = await Effect.runPromise(
+    Effect.result(
+      prepareTurnAttachments({
+        environmentId,
+        attachments,
+        supportsImageUploads: true,
+        uploadAttachment: (attachment) => uploadComposerAttachmentShared(environmentId, attachment),
+      }),
+    ),
+  );
+  if (prepared._tag === "Failure") {
+    input.onError(
+      errorDisplayMessage(prepared.failure, resolve) ??
+        resolve(msg("An attachment could not upload.")),
+    );
+    return null;
+  }
+  if (prepared.success.status !== "ready") return null;
+  const uploaded = prepared.success.attachments.flatMap((attachment) =>
+    "dataUrl" in attachment ? [] : [attachment],
+  );
+  if (uploaded.length !== attachments.length) {
+    input.onError(resolve(msg("An attachment could not upload.")));
+    return null;
+  }
+  return {
+    text: extracted.text,
+    materials: { ...extracted.materials, attachments: uploaded },
+  };
+}
+
 function DiscussionNewView(props: {
+  readonly draftKey: string;
   readonly environmentId: EnvironmentId;
   readonly projectId?: string;
   readonly initialBaseRef?: string;
@@ -638,7 +710,7 @@ function DiscussionNewView(props: {
       ? customSummaryModel
       : (activeSavedLineup?.summaryModel ?? null);
 
-  const [prompt, setPrompt] = useState("");
+  const { text: prompt } = useComposerDraft(props.draftKey);
   const [pinnedMention, setPinnedMention] = useState<DraftMentionPin | null>(null);
   const [responseMode, setResponseMode] = useState<DiscussionResponseMode>(
     handoff?.responseMode ?? "free",
@@ -679,7 +751,7 @@ function DiscussionNewView(props: {
   });
 
   const handlePromptChange = (nextPrompt: string) => {
-    setPrompt(nextPrompt);
+    setComposerDraftText(props.draftKey, nextPrompt);
     setPinnedMention((previousPin) =>
       updateDraftMentionPinOnPromptChange({
         previousPin,
@@ -709,10 +781,13 @@ function DiscussionNewView(props: {
   });
 
   const allDraftIndices = selections.map((_, index) => index);
+  const firstRecipients = firstRecipientsResult.ok
+    ? firstRecipientsResult.recipients
+    : allDraftIndices;
   const runtimeModeTargets = resolveRuntimeModeTargetSelections({
     responseMode,
     followUps,
-    recipients: firstRecipientsResult.ok ? firstRecipientsResult.recipients : allDraftIndices,
+    recipients: firstRecipients,
     activeEligible: allDraftIndices,
     selections,
   });
@@ -857,10 +932,7 @@ function DiscussionNewView(props: {
                     : null;
 
   const handleStart = async () => {
-    const trimmed = prompt.trim();
     if (
-      !trimmed ||
-      (handoff && !hasDiscussionHandoffText(trimmed)) ||
       busy ||
       !project ||
       sourceWorktreeFailed ||
@@ -873,13 +945,21 @@ function DiscussionNewView(props: {
     ) {
       return;
     }
-    const extracted = extractDiscussionConversationReferencesFromText({
-      text: trimmed,
+    setBusy(true);
+    setError(null);
+    const extracted = await prepareDiscussionPrompt({
+      draftKey: props.draftKey,
+      prompt,
+      handoff: !!handoff,
       environmentId: project.environmentId,
       selectedReferences,
-      readThreadShell: (ref) => appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref)),
-      readDiscussionTitle: (ref) => serverEnvironment.readCachedDiscussionTitle(ref),
+      resolve: m,
+      onError: setError,
     });
+    if (!extracted) {
+      setBusy(false);
+      return;
+    }
     const { routing } = buildDiscussionMessagePayload({
       question: extracted.text,
       audience: null,
@@ -904,6 +984,7 @@ function DiscussionNewView(props: {
       draftSummaryModel,
     );
     if (!initial) {
+      setBusy(false);
       setError(gt`Choose at least two available models before starting.`);
       return;
     }
@@ -918,8 +999,6 @@ function DiscussionNewView(props: {
       attemptRef.current?.payload === payloadKey ? attemptRef.current.id : uuidv4();
     attemptRef.current = { payload: payloadKey, id: idempotencyKey };
 
-    setBusy(true);
-    setError(null);
     const result = await startDiscussion({
       environmentId: props.environmentId,
       input: {
@@ -936,6 +1015,7 @@ function DiscussionNewView(props: {
       return;
     }
     attemptRef.current = null;
+    clearComposerDraftContent(props.draftKey);
     void saveDiscussionLineup({
       environmentId: props.environmentId,
       projectId: project.id,
@@ -1115,6 +1195,12 @@ function DiscussionNewView(props: {
 
           <KeyboardStickyView offset={{ closed: 0, opened: Math.max(0, composerBottomInset - 8) }}>
             <DiscussionComposer
+              environmentId={props.environmentId}
+              draftKey={props.draftKey}
+              label={gt`Start a discussion`}
+              serverConfig={serverConfig}
+              recipientSelections={selections.filter((_, i) => firstRecipients.includes(i))}
+              readPrompt={() => getComposerDraftSnapshot(props.draftKey).text}
               prompt={prompt}
               onChangePrompt={handlePromptChange}
               placeholder={gt`Ask the room a question…`}
@@ -1317,7 +1403,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const hasLiveImplementation = resolvedImplementations.continueCandidates.length > 0;
   const handoffReferences = discussionHandoffReferences(input);
   const stagedReview = useStagedDiscussionReview(environmentId, runId);
-  const requestedPublicFocus = useRequestedDiscussionPublicFocus(environmentId, runId);
+  const requestedFocus = useRequestedDiscussionFocus(environmentId, runId);
 
   const roster = useMemo(
     () => (input && data ? resolveDiscussionRoster(input.participants, data.steps) : null),
@@ -1519,7 +1605,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const [implementPendingLink, setImplementPendingLink] =
     useState<DiscussionImplementPendingLinkRetry | null>(null);
   const [consumedReviewStagedAt, setConsumedReviewStagedAt] = useState<number | null>(null);
-  const [consumedPublicFocusToken, setConsumedPublicFocusToken] = useState<number | null>(null);
+  const [consumedFocusToken, setConsumedFocusToken] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [mutatingMembers, setMutatingMembers] = useState(false);
   const [summarizingTurns, setSummarizingTurns] = useState<ReadonlySet<number>>(() => new Set());
@@ -1671,26 +1757,22 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, audience: null }));
   }
 
-  if (
-    requestedPublicFocus !== null &&
-    hasChatDetail &&
-    consumedPublicFocusToken !== requestedPublicFocus.token
-  ) {
-    setConsumedPublicFocusToken(requestedPublicFocus.token);
-    if (audience !== null) {
+  if (requestedFocus !== null && hasChatDetail && consumedFocusToken !== requestedFocus.token) {
+    setConsumedFocusToken(requestedFocus.token);
+    if (!sameAudience(audience, requestedFocus.audience)) {
       setShowScrollToBottom(false);
       setActivityOpenState({ scopeKey: "", keys: EMPTY_STRING_SET });
       setProcessOpenOverridesState({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES });
-      setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, audience: null }));
+      setAudience(requestedFocus.audience);
     }
-    if (requestedPublicFocus.turn !== undefined && data?.discussionHistory === undefined) {
+    if (requestedFocus.turn !== undefined && data?.discussionHistory === undefined) {
       const targetScopeKey = `${runKey}:public`;
       const currentWindow =
         turnWindowState.scopeKey === targetScopeKey ? turnWindowState.window : null;
       const nextWindow = resolveDiscussionMainRoomFocusWindow({
         timeline,
         memberCount: members.length,
-        targetTurn: requestedPublicFocus.turn,
+        targetTurn: requestedFocus.turn,
         currentWindow,
       });
       if (nextWindow !== currentWindow || turnWindowState.scopeKey !== targetScopeKey) {
@@ -1736,6 +1818,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       : null;
 
   const scope = audienceScopeKey(audience);
+  const draftKey = `${environmentId}:discussion:room:${runId}:${scope}`;
   const viewScopeKey = `${runKey}:${scope}`;
   const activityOpenReplyKeys =
     activityOpenState.scopeKey === viewScopeKey ? activityOpenState.keys : EMPTY_STRING_SET;
@@ -2644,16 +2727,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to the requested stage review turn and clear the external navigation focus atom once matched.
   useEffect(() => {
-    if (requestedPublicFocus === null || !hasChatDetail) return;
-    if (requestedPublicFocus.turn === undefined) {
-      clearRequestedDiscussionPublicFocus(environmentId, runId);
+    if (requestedFocus === null || !hasChatDetail) return;
+    if (requestedFocus.turn === undefined) {
+      clearRequestedDiscussionFocus(environmentId, runId);
       return;
     }
     const targetScopeKey = `${runKey}:public`;
     if (viewScopeKey !== targetScopeKey) return;
-    const targetTurn = requestedPublicFocus.turn;
+    const targetTurn = requestedFocus.turn;
     const targetIndex = scopedTimeline.findIndex((item) => item.turn === targetTurn);
-    clearRequestedDiscussionPublicFocus(environmentId, runId);
+    clearRequestedDiscussionFocus(environmentId, runId);
     const targetRowKey = discussionPromptRowKey(targetTurn);
     if (targetIndex < 0) {
       if (!historyViewState.hasBoundedHistory) return;
@@ -2700,7 +2783,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     hasChatDetail,
     historyViewState.hasBoundedHistory,
     loadEarlierHistory,
-    requestedPublicFocus,
+    requestedFocus,
     runId,
     runKey,
     scopedTimeline,
@@ -3110,10 +3193,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   };
 
   const handleSend = async (options?: { readonly interrupt?: boolean }) => {
-    const trimmed = currentPrompt.trim();
     if (
       !run ||
-      !trimmed ||
       busy ||
       composerDisabledReason !== null ||
       !(ready || canStop) ||
@@ -3135,14 +3216,21 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setError(runtimeModeState.denialReason);
       return;
     }
-    const extracted = extractDiscussionConversationReferencesFromText({
-      text: trimmed,
+    setBusy(true);
+    setError(null);
+    const extracted = await prepareDiscussionPrompt({
+      draftKey,
+      prompt: currentPrompt,
       environmentId,
       currentRunId: run.runId,
       selectedReferences: currentSelectedReferences,
-      readThreadShell: (ref) => appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref)),
-      readDiscussionTitle: (ref) => serverEnvironment.readCachedDiscussionTitle(ref),
+      resolve: m,
+      onError: setError,
     });
+    if (!extracted) {
+      setBusy(false);
+      return;
+    }
     const { message } = buildDiscussionMessagePayload({
       question: extracted.text,
       audience,
@@ -3164,8 +3252,6 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     const id = attemptRef.current?.payload === payloadKey ? attemptRef.current.id : uuidv4();
     attemptRef.current = { payload: payloadKey, id };
 
-    setBusy(true);
-    setError(null);
     const result = await updateDiscussion({
       environmentId,
       input: {
@@ -3190,6 +3276,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     attemptRef.current = null;
     pendingJumpRef.current = null;
     clearStagedDiscussionReview(environmentId, runId);
+    clearComposerDraftContent(draftKey);
     setPromptForScope(scope, "");
     if (currentSelectedReferences.length > 0) {
       setSelectedReferencesForScope(scope, []);
@@ -3545,14 +3632,14 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const handleSetMemberModel = async (
     memberIndex: number,
     nextSelection: ModelSelection,
-    previousSelection = selections[memberIndex],
+    previousSelection: ModelSelection,
   ) => {
     const normalizedNext: ModelSelection = {
       instanceId: nextSelection.instanceId,
       model: nextSelection.model,
       ...(nextSelection.options?.length ? { options: nextSelection.options } : {}),
     };
-    if (previousSelection && modelSelectionsEqual(previousSelection, normalizedNext)) return;
+    if (modelSelectionsEqual(previousSelection, normalizedNext)) return;
     if (!supportsDiscussionMemberModelUpdates) {
       setMemberSelectionOverrides((previous) => {
         const next = new Map(previous);
@@ -6617,7 +6704,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   recycleItems={false}
                   scrollsChildToFocus={false}
                   maintainVisibleContentPosition
-                  initialScrollAtEnd={effectiveIsAtLatest && requestedPublicFocus === null}
+                  initialScrollAtEnd={effectiveIsAtLatest && requestedFocus === null}
                   onReady={() => {
                     listReadyScopeRef.current = viewScopeKey;
                     flushPendingScroll({ viewScopeKey, effectiveIsAtLatest, feedRows });
@@ -6734,9 +6821,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                                 ) : null}
 
                                 {visibleBranchContext.map((item) => {
-                                  const questionSummary = discussionPlainSummary(
-                                    item.message.question,
-                                  );
+                                  const questionSummary = discussionQueuedSummary(item.message, m);
                                   const completedReplies = item.replies.filter(
                                     (reply) =>
                                       reply.step?.status === "completed" &&
@@ -7003,6 +7088,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 offset={{ closed: 0, opened: Math.max(0, composerBottomInset - 8) }}
               >
                 <DiscussionComposer
+                  environmentId={environmentId}
+                  draftKey={draftKey}
+                  label={title}
+                  serverConfig={serverConfig}
+                  recipientSelections={selections.filter((_, i) => recipients.includes(i))}
+                  readPrompt={() => readDiscussionDraftsForRun(environmentId, runId)[scope] ?? ""}
+                  onOpenDraft={() => requestDiscussionFocus(environmentId, runId, audience)}
                   prompt={currentPrompt}
                   onChangePrompt={(text) => setPromptForScope(scope, text)}
                   placeholder={
@@ -8242,9 +8334,11 @@ export function DiscussionRoomRouteScreen({ route }: StaticScreenProps<Discussio
   }
 
   const handoff = route.params.handoff;
+  const draftKey = newDiscussionDraftKey(route.params);
   return (
     <DiscussionNewView
-      key={`${validated.environmentId}:new:${validated.projectId ?? ""}:${validated.sourceThreadId ?? ""}:${handoff?.draftId ?? ""}`}
+      key={draftKey}
+      draftKey={draftKey}
       handoff={
         validated.mode === "new" &&
         handoff?.discussion?.environmentId === validated.environmentId &&

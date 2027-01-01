@@ -1,6 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
 import { type EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ComposerContextId, ComposerContextRecord } from "@t3tools/contracts/composerContext";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -24,6 +23,7 @@ import {
 import {
   appendMissingStageVerdictBlockers,
   deriveDiscussionStageReviewDisplay,
+  discussionQuestionText,
   formatDiscussionDeliveryBadge,
   formatDiscussionDeliveryTooltip,
   formatDiscussionPreSendFailureReason,
@@ -93,7 +93,9 @@ import type { ProviderInstanceEntry } from "../../providerInstances";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import { readThreadShell, useQuietThreadShell } from "../../state/entities";
 import { vcsEnvironment } from "../../state/vcs";
+import { type ChatAttachment, type ChatFileAttachment, isFileAttachment } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
+import { InlineAudioPreview } from "../files/InlineAudioPreview";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -143,9 +145,10 @@ import {
 import {
   collectComposerContextReferences,
   formatComposerContextReference,
-  replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
+import { filePreviewKind } from "@t3tools/shared/filePreview";
 import { serializeRenderedMarkdownFragment } from "@t3tools/shared/markdownClipboard";
+import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { selectedMessageContextFragment } from "../../lib/composerContextRecords";
 import { ContextChip, ContextChipLabel } from "../ContextChip";
 import { ContextChipPopover, UnresolvedChip } from "../contextChipParts";
@@ -379,20 +382,6 @@ function DiscussionUserTextWithReferences({
   return <>{nodes}</>;
 }
 
-function discussionBubbleText(message: DiscussionMessage): string {
-  const attachments = message.materials?.attachments;
-  if (!attachments || attachments.length === 0) return message.question;
-  return replaceComposerContextReferences(message.question, (entry) => {
-    if (
-      (entry.kind === "file" || entry.kind === "image") &&
-      attachments.some((file) => file.name === entry.label)
-    ) {
-      return "";
-    }
-    return formatComposerContextReference(entry);
-  });
-}
-
 const DISCUSSION_COPY_SKIPPED_SELECTOR =
   'button:not([data-context-chip]), input, textarea, select, [hidden], [aria-hidden="true"], svg, script, style, template, noscript, .sr-only, .select-none';
 const DISCUSSION_INTERACTIVE_CHIP_SELECTOR = "button[data-context-chip], a[data-context-chip]";
@@ -540,7 +529,8 @@ function DiscussionUserBubble({
     dragged: boolean;
   } | null>(null);
   const suppressNextChipClickRef = useRef(false);
-  const text = discussionBubbleText(message);
+  const text = discussionQuestionText(message, "links");
+  const hasText = text.trim().length > 0;
   const allRecords = message.materials?.context?.records ?? [];
   const recordsById = new Map<ComposerContextId, ComposerContextRecord>(
     allRecords.map((record) => [record.contextId, record] as const),
@@ -552,6 +542,28 @@ function DiscussionUserBubble({
     (record) =>
       record.kind !== "image" && record.kind !== "file" && !inlineRefIds.has(record.contextId),
   );
+  const attachments: readonly ChatAttachment[] = message.materials?.attachments ?? [];
+  const audioAttachments: ChatFileAttachment[] = [];
+  const otherAttachments: ChatAttachment[] = [];
+  for (const file of attachments) {
+    if (
+      isFileAttachment(file) &&
+      (voiceMessageDuration(file) !== null ||
+        (file.downloadable !== false && filePreviewKind(file) === "audio"))
+    ) {
+      audioAttachments.push(file);
+    } else {
+      otherAttachments.push(file);
+    }
+  }
+  const audioOnly =
+    audioAttachments.length > 0 &&
+    otherAttachments.length === 0 &&
+    standaloneChips.length === 0 &&
+    !message.shares?.length &&
+    !message.quotes.length &&
+    !message.autopilotTurn &&
+    !hasText;
   const onBodyCopyCapture = (event: ReactClipboardEvent<HTMLDivElement>) => {
     if (allRecords.length === 0 || !event.clipboardData) return;
     const bubble = event.currentTarget;
@@ -668,7 +680,8 @@ function DiscussionUserBubble({
       onPointerCancelCapture={onBubblePointerCancelCapture}
       onClickCapture={onBubbleClickCapture}
       className={cn(
-        "rounded-2xl bg-message px-4 py-2.5 text-sm leading-relaxed wrap-anywhere text-message-foreground transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background [&_[data-context-chip]]:select-text [&_[data-slot=context-chip-label]]:select-text",
+        "rounded-2xl text-sm leading-relaxed wrap-anywhere text-message-foreground transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background [&_[data-context-chip]]:select-text [&_[data-slot=context-chip-label]]:select-text",
+        !audioOnly && "bg-message px-4 py-2.5",
         findActive && "ring-2 ring-primary/40 ring-offset-2 ring-offset-background",
       )}
       dir="auto"
@@ -706,16 +719,46 @@ function DiscussionUserBubble({
         return (
           <details key={id} className="mb-2 border-l-2 pl-2">
             <summary className="cursor-pointer text-xs text-muted-foreground">
-              {source.author ?? gt`You`} · {summary.slice(0, 60)}
+              {source.author ?? gt`You`}
+              {summary ? ` · ${summary.slice(0, 60)}` : null}
               {summary.length > 60 ? "…" : null}
             </summary>
             <SourcePreview source={source} />
           </details>
         );
       })}
-      {message.materials?.attachments.length ? (
-        <div className="mb-2 flex flex-wrap gap-1.5">
-          {message.materials.attachments.map((file) => (
+      {audioAttachments.length > 0 ? (
+        <div className={cn("flex max-w-full flex-col gap-1", !audioOnly && "mb-2")}>
+          {audioAttachments.map((file) => (
+            <InlineAudioPreview
+              key={file.id}
+              name={file.name}
+              voiceDuration={voiceMessageDuration(file)}
+              variant={audioOnly ? "bubble" : "chip"}
+              environmentId={environmentId}
+              resource={
+                file.downloadable === false
+                  ? undefined
+                  : {
+                      _tag: "attachment",
+                      attachmentId: file.id,
+                      fileName: file.name,
+                      mimeType: file.mimeType,
+                      disposition: "inline",
+                    }
+              }
+            />
+          ))}
+        </div>
+      ) : null}
+      {otherAttachments.length > 0 ? (
+        <div
+          className={cn(
+            "flex flex-wrap gap-1.5",
+            (hasText || standaloneChips.length > 0 || message.quotes.length > 0) && "mb-2",
+          )}
+        >
+          {otherAttachments.map((file) => (
             <span
               key={file.id}
               className="inline-flex items-center gap-1 rounded-md border bg-background/60 px-2 py-0.5 text-xs text-muted-foreground"
@@ -767,6 +810,7 @@ function DiscussionUserBubble({
       })}
       <div
         dir="auto"
+        hidden={!hasText}
         data-thread-find-text="true"
         data-discussion-quote-source={rowId}
         data-discussion-quote-author=""
@@ -2607,20 +2651,34 @@ export function DiscussionMessages({
                                       </>
                                     ) : null}
                                   </div>
-                                  <div
-                                    dir="auto"
-                                    data-discussion-quote-source={discussionMessageStep(turn)}
-                                    data-discussion-quote-author=""
-                                    className="rounded-2xl bg-message/70 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-message-foreground/90"
-                                  >
-                                    <DiscussionMemberMentionText
-                                      text={
-                                        byId.get(discussionMessageStep(turn))?.text ??
-                                        message.question
-                                      }
+                                  {message.materials?.attachments.length ? (
+                                    <DiscussionUserBubble
+                                      environmentId={environmentId}
+                                      rowId={discussionMessageStep(turn)}
+                                      findActive={false}
+                                      message={message}
+                                      byId={byId}
+                                      quotes={quotes}
+                                      stepByName={stepByName}
                                       members={members}
+                                      discussionInput={data.discussion}
                                     />
-                                  </div>
+                                  ) : (
+                                    <div
+                                      dir="auto"
+                                      data-discussion-quote-source={discussionMessageStep(turn)}
+                                      data-discussion-quote-author=""
+                                      className="rounded-2xl bg-message/70 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-message-foreground/90"
+                                    >
+                                      <DiscussionMemberMentionText
+                                        text={
+                                          byId.get(discussionMessageStep(turn))?.text ??
+                                          discussionQuestionText(message)
+                                        }
+                                        members={members}
+                                      />
+                                    </div>
+                                  )}
                                 </div>
                                 {completedReplies.map(({ member, step, name }) => {
                                   const author = members[member];

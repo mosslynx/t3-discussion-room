@@ -6,6 +6,7 @@ import {
   discussionMemberSummaries,
   discussionOutlineTurns,
   discussionPlainSummary,
+  discussionQueuedSummary,
   discussionRunningScopes,
   discussionTurnTimestamp,
   isDiscussionAutopilotActive,
@@ -506,6 +507,7 @@ export interface DiscussionRoomSheetProps {
 
 export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
   const gt = useGT();
+  const m = useMessages();
   const bottomInset = useSheetContentBottomInset();
   const [tab, setTab] = useState<DiscussionRoomSheetTab>(props.initialTab ?? "channels");
   const [trackedInitialTab, setTrackedInitialTab] = useState(props.initialTab);
@@ -1133,7 +1135,7 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
                   const promptSummary =
                     discussionPlainSummary(outlineTurn.title) ||
                     outlineTurn.title ||
-                    discussionPlainSummary(scopedTurn?.message.question ?? "") ||
+                    (scopedTurn && discussionQueuedSummary(scopedTurn.message, m)) ||
                     gt`Round ${{ number: index + 1 }}`;
 
                   const modeLabel =

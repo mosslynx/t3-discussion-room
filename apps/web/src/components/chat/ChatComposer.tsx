@@ -1,5 +1,6 @@
 import { copySnapshot } from "./copySnapshot";
 import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
+import { modelSelectionsAcceptAudio } from "@t3tools/client-runtime/voice-input";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { recordingFile } from "../files/voiceWaveform";
 import { readVoiceRecording, saveVoiceRecording } from "../../lib/voiceRecordingStore";
@@ -543,6 +544,7 @@ export interface ChatComposerProps {
     onModel: () => void;
     onSideChat?: (() => void) | undefined;
     hasQueuedMessage?: boolean;
+    emptyDraft?: boolean;
     menuAnchor?: HTMLElement | null | undefined;
     skills: ServerProvider["skills"];
   };
@@ -1439,14 +1441,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     selectedModel,
     m,
   );
-  const sendDisabledReason =
-    externalSendDisabledReason ??
+  const computeSendDisabledReason = (ignoreEmptyDraft: boolean) =>
+    (ignoreEmptyDraft && props.discussion?.emptyDraft ? null : externalSendDisabledReason) ??
     (multipleModelSelections?.length === 0 ? gt`Select at least one model.` : null) ??
     (activePendingProgress
       ? attachmentBlockReason
       : (attachmentBlockReason ??
         runtimeModeCeilingDenial ??
         (multipleModelSelections === null ? providerSendBlockReason : null)));
+  const sendDisabledReason = computeSendDisabledReason(false);
   const isSendDisabled = sendDisabledReason !== null;
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
   const selectedProviderSkills =
@@ -2571,7 +2574,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isComposerApprovalState ||
     activePendingIsResponding ||
     activePendingProgress?.activeQuestion?.allowCustomAnswer === false;
-  const openDraftRoute = () =>
+  const openDraftRoute = () => {
+    if (props.discussion) {
+      if (props.discussion.runId) {
+        void navigate({
+          to: "/discussions/$environmentId/$runId",
+          params: { environmentId, runId: props.discussion.runId },
+        });
+      }
+      return;
+    }
     void (routeKind === "draft" && typeof composerDraftTarget === "string"
       ? navigate({
           to: "/draft/$draftId",
@@ -2581,6 +2593,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           to: "/$environmentId/$threadId",
           params: buildThreadRouteParams(routeThreadRef),
         }));
+  };
   const activeQuestionForSpeech = activePendingProgress?.activeQuestion ?? null;
   const questionVoicePersistentDraft =
     questionAttachmentTarget &&
@@ -2604,11 +2617,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const acceptsAudio =
     !activePendingProgress &&
     fileStagingLimit !== null &&
-    multipleModelSelections === null &&
-    selectedProviderStatus !== null &&
-    selectedProviderStatus.models.some(
-      (model) => model.slug === selectedModel && model.supportsAudioInput === true,
-    );
+    modelSelectionsAcceptAudio({
+      multipleModelSelections,
+      selectedProviderModels: selectedProviderStatus?.models,
+      selectedModel,
+      providerInstances: providerInstanceEntries.map((entry) => ({
+        instanceId: entry.instanceId,
+        models: entry.snapshot.models,
+      })),
+    });
   const speechInput = useEnvironmentSpeechInput({
     acceptsAudio,
     attachAudio: async (wav, addition) => {
@@ -2723,7 +2740,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
   // The pending Submit button follows the answer's own blockers, matching submitComposer.
   const primaryActionSendDisabledReason =
-    (activePendingProgress ? attachmentBlockReason : sendDisabledReason) ??
+    (activePendingProgress ? attachmentBlockReason : computeSendDisabledReason(voiceInputActive)) ??
     (speechInput.preparing ? gt`Preparing voice input` : null);
   const primaryActionEnvironmentUnavailable =
     environmentUnavailable !== null ||
@@ -3413,9 +3430,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       return false;
     }
+    const effectiveSubmissionBlocked =
+      options?.afterDictation && props.discussion?.emptyDraft
+        ? isComposerSubmissionBlocked({
+            submissionTarget,
+            noProviderAvailable,
+            sendDisabledReason: computeSendDisabledReason(true),
+            attachmentBlockReason,
+            environmentUnavailable: environmentUnavailable !== null,
+          })
+        : submissionBlocked;
     if (
       (activePendingProgress?.isLastQuestion && otherQuestionVoiceActive) ||
-      submissionBlocked ||
+      effectiveSubmissionBlocked ||
       !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
     ) {
       event?.preventDefault();
@@ -5315,38 +5342,44 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           composerEditorRef.current?.focusAt(nextCollapsedCursor);
         });
       },
-      getSendContext: () => ({
-        answeringPendingUserInput: activePendingProgress !== null,
-        shownPendingApprovalIds: pendingApprovals
-          .map((approval) => approval.requestId)
-          .filter((requestId) => !heldRequestIds.has(requestId)),
-        prompt: promptRef.current,
-        images: composerImagesRef.current,
-        files: composerFilesRef.current,
-        terminalContexts: composerTerminalContextsRef.current,
-        previewAnnotations: composerPreviewAnnotations,
-        reviewComments: composerReviewComments,
-        threadContexts: composerThreadContexts,
-        discussionContexts: composerDiscussionContexts,
-        environmentContexts: composerEnvironmentContexts,
-        selectedPromptEffort,
-        selectedModelSelection,
-        multipleModelSelections:
-          routeKind === "draft" && multipleModelSelections !== null
-            ? multipleModelSelections.map((selection) =>
-                selection.instanceId === selectedModelSelection.instanceId &&
-                selection.model === selectedModelSelection.model
-                  ? selectedModelSelection
-                  : selection,
-              )
-            : null,
-        providerAvailable:
-          multipleModelSelections !== null ||
-          (!noProviderAvailable && providerSendBlockReason === null),
-        selectedProvider,
-        selectedModel,
-        selectedProviderModels,
-      }),
+      getSendContext: () => {
+        const liveAttachmentDraft = getComposerDraft(attachmentDraftTarget);
+        const liveComposerDraft = getComposerDraft(composerDraftTarget);
+        return {
+          answeringPendingUserInput: activePendingProgress !== null,
+          shownPendingApprovalIds: pendingApprovals
+            .map((approval) => approval.requestId)
+            .filter((requestId) => !heldRequestIds.has(requestId)),
+          prompt: promptRef.current,
+          images: liveAttachmentDraft?.images ?? composerImagesRef.current,
+          files: liveAttachmentDraft?.files ?? composerFilesRef.current,
+          terminalContexts:
+            liveComposerDraft?.terminalContexts ?? composerTerminalContextsRef.current,
+          previewAnnotations: liveAttachmentDraft?.previewAnnotations ?? composerPreviewAnnotations,
+          reviewComments: liveAttachmentDraft?.reviewComments ?? composerReviewComments,
+          threadContexts: liveAttachmentDraft?.threadContexts ?? composerThreadContexts,
+          discussionContexts: liveAttachmentDraft?.discussionContexts ?? composerDiscussionContexts,
+          environmentContexts:
+            liveComposerDraft?.environmentContexts ?? composerEnvironmentContexts,
+          selectedPromptEffort,
+          selectedModelSelection,
+          multipleModelSelections:
+            routeKind === "draft" && multipleModelSelections !== null
+              ? multipleModelSelections.map((selection) =>
+                  selection.instanceId === selectedModelSelection.instanceId &&
+                  selection.model === selectedModelSelection.model
+                    ? selectedModelSelection
+                    : selection,
+                )
+              : null,
+          providerAvailable:
+            multipleModelSelections !== null ||
+            (!noProviderAvailable && providerSendBlockReason === null),
+          selectedProvider,
+          selectedModel,
+          selectedProviderModels,
+        };
+      },
       setMultipleModelSelections,
       validateProviderInput: (providerInput: string) => {
         const validationMessage = getComposerSubmissionValidationMessage(

@@ -45,3 +45,41 @@ export function activeAudioChoice(
   if (marker === null) return choice.previous;
   return marker === "true" ? choice.pending : "off";
 }
+
+export function modelSelectionsAcceptAudio(input: {
+  readonly multipleModelSelections: ReadonlyArray<{
+    readonly instanceId: string;
+    readonly model: string;
+  }> | null;
+  readonly selectedProviderModels:
+    | ReadonlyArray<{ readonly slug: string; readonly supportsAudioInput?: boolean | undefined }>
+    | null
+    | undefined;
+  readonly selectedModel: string | null | undefined;
+  readonly providerInstances?:
+    | ReadonlyArray<{
+        readonly instanceId: string;
+        readonly models: ReadonlyArray<{
+          readonly slug: string;
+          readonly supportsAudioInput?: boolean | undefined;
+        }>;
+      }>
+    | undefined;
+}): boolean {
+  if (input.multipleModelSelections === null) {
+    if (!input.selectedProviderModels || !input.selectedModel) return false;
+    return input.selectedProviderModels.some(
+      (model) => model.slug === input.selectedModel && model.supportsAudioInput === true,
+    );
+  }
+  const { providerInstances } = input;
+  if (input.multipleModelSelections.length === 0 || !providerInstances) return false;
+  return input.multipleModelSelections.every((selection) => {
+    const provider = providerInstances.find((entry) => entry.instanceId === selection.instanceId);
+    return (
+      provider?.models.some(
+        (model) => model.slug === selection.model && model.supportsAudioInput === true,
+      ) === true
+    );
+  });
+}
