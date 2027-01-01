@@ -45,6 +45,7 @@ function makeThreadShell(
     completedAt: string | null;
     archivedAt: string | null;
     lineage: OrchestrationV2ThreadShell["lineage"];
+    workflowRun: OrchestrationV2ThreadShell["workflowRun"];
     pendingRuntimeRequest: OrchestrationV2ThreadShell["pendingRuntimeRequest"];
     latestVisibleMessage: OrchestrationV2ThreadShell["latestVisibleMessage"];
     pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"];
@@ -76,6 +77,7 @@ function makeThreadShell(
       parentThreadId: null,
       relationshipToParent: null,
     },
+    ...(overrides.workflowRun !== undefined ? { workflowRun: overrides.workflowRun } : {}),
     forkedFrom: null,
     createdBy: "user",
     creationSource: "web",
@@ -591,6 +593,242 @@ describe("desktopIsland.logic", () => {
       status: "completed",
       statusLabel: "本轮完成",
       needsUser: false,
+    });
+  });
+
+  it("treats waiting discussion runs with active agent steps as live running items with member progress", () => {
+    const projects = new Map<string, string>([
+      [`${ENV_ID}:proj-game`, "game"],
+      [`${ENV_ID}:proj-huaban`, "huaban"],
+    ]);
+    const nextBannerId = createBannerIdFactory();
+    const roomCreatedIso = "2027-01-01T09:30:00.000Z";
+    const round4StartIso = "2027-01-01T11:59:10.000Z";
+    const round4StartMs = Date.parse(round4StartIso);
+    const piDoneIso = "2027-01-01T11:59:42.000Z";
+
+    const stepLineage = (id: string): OrchestrationV2ThreadShell["lineage"] => ({
+      rootThreadId: ThreadId.make(id),
+      parentThreadId: null,
+      relationshipToParent: null,
+      workflowStep: true,
+    });
+    const discussionRunRef: NonNullable<OrchestrationV2ThreadShell["workflowRun"]> = {
+      environmentId: ENV_ID,
+      runId: "disc-game",
+      workflow: DISCUSSION_WORKFLOW,
+      step: "reply-0-0-0",
+      discussion: true,
+    };
+
+    const round4Threads = [
+      makeThreadShell({
+        id: "step-agy",
+        projectId: "proj-game",
+        title: "Discussion · Antigravity · public",
+        status: "running",
+        updatedAt: round4StartIso,
+        latestRunStartedAt: round4StartIso,
+        activityRunStartedAt: round4StartIso,
+        lineage: stepLineage("step-agy"),
+        workflowRun: discussionRunRef,
+      }),
+      makeThreadShell({
+        id: "step-pi-1",
+        projectId: "proj-game",
+        title: "Discussion · Oh My Pi · public",
+        status: "completed",
+        updatedAt: piDoneIso,
+        latestRunStartedAt: round4StartIso,
+        completedAt: piDoneIso,
+        lineage: stepLineage("step-pi-1"),
+        workflowRun: discussionRunRef,
+      }),
+      makeThreadShell({
+        id: "step-pi-2",
+        projectId: "proj-game",
+        title: "Discussion · Oh My Pi (2) · public",
+        status: "running",
+        updatedAt: round4StartIso,
+        latestRunStartedAt: round4StartIso,
+        activityRunStartedAt: round4StartIso,
+        lineage: stepLineage("step-pi-2"),
+        workflowRun: discussionRunRef,
+      }),
+    ];
+
+    const activeEval = evaluateEnvironmentDiscussionsForIsland({
+      environmentId: ENV_ID,
+      runs: [
+        makeDiscussionRun({
+          runId: "disc-game",
+          projectId: "proj-game",
+          title: "「同步一下：以后媒体生产（生图、生视频、抠图打包",
+          status: "waiting",
+          detail: "agent reply-3-0-1",
+          startedAt: roomCreatedIso,
+          updatedAt: round4StartIso,
+        }),
+      ],
+      threads: round4Threads,
+      projectTitlesByKey: projects,
+      previousBaselines: new Map(),
+      hydrated: false,
+      locale: "zh",
+      nowMs: BASE_NOW_MS,
+      nextBannerId,
+    });
+
+    expect(activeEval.items).toHaveLength(1);
+    expect(activeEval.items[0]).toMatchObject({
+      status: "running",
+      statusLabel: "讨论中",
+      progressDetail: "第 4 轮 · 1/3 位已发言 · Antigravity、Oh My Pi (2) 思考中",
+      progressRatio: 0.25,
+      startedAtMs: round4StartMs,
+      needsUser: false,
+    });
+
+    const huabanImplItem = {
+      id: `thread:${ENV_ID}:huaban-impl`,
+      target: {
+        kind: "thread" as const,
+        environmentId: ENV_ID,
+        projectId: "proj-huaban",
+        threadId: "huaban-impl",
+      },
+      title: "音频重制：双音量控制",
+      kindLabel: "实施",
+      status: "running" as const,
+      statusLabel: "实施中",
+      progressDetail: null,
+      subagentSummary: null,
+      progressRatio: null,
+      startedAtMs: BASE_NOW_MS - 300_000,
+      updatedAtMs: BASE_NOW_MS - 1_000,
+      needsUser: false,
+    };
+
+    const snap = buildDesktopIslandSnapshot({
+      enabled: true,
+      idleMode: "compact",
+      motionStyle: "laser",
+      soundMuted: false,
+      locale: "zh",
+      items: [huabanImplItem, ...activeEval.items],
+      projectTitlesByKey: projects,
+      banner: null,
+      nowMs: BASE_NOW_MS,
+    });
+    expect(snap.runningProjectCount).toBe(2);
+    expect(snap.runningTaskCount).toBe(2);
+    expect(snap.headline).toBe("2 个项目进行中");
+    expect(snap.groups.find((g) => g.projectTitle === "game")?.runningCount).toBe(1);
+
+    // Move into round summary agent step: still running, no premature completion transition.
+    const summaryStartIso = "2027-01-01T12:00:20.000Z";
+    const summaryThreads = [
+      ...round4Threads.map((thread) =>
+        makeThreadShell({
+          id: thread.id,
+          projectId: "proj-game",
+          title: thread.title,
+          status: "completed",
+          updatedAt: summaryStartIso,
+          latestRunStartedAt: round4StartIso,
+          completedAt: summaryStartIso,
+          lineage: thread.lineage,
+          workflowRun: discussionRunRef,
+        }),
+      ),
+      makeThreadShell({
+        id: "step-summary",
+        projectId: "proj-game",
+        title: "Discussion · Summary",
+        status: "running",
+        updatedAt: summaryStartIso,
+        latestRunStartedAt: summaryStartIso,
+        activityRunStartedAt: summaryStartIso,
+        lineage: stepLineage("step-summary"),
+        workflowRun: { ...discussionRunRef, step: "summary-3" },
+      }),
+    ];
+
+    const summaryEval = evaluateEnvironmentDiscussionsForIsland({
+      environmentId: ENV_ID,
+      runs: [
+        makeDiscussionRun({
+          runId: "disc-game",
+          projectId: "proj-game",
+          title: "「同步一下：以后媒体生产（生图、生视频、抠图打包",
+          status: "waiting",
+          detail: "agent summary-3",
+          startedAt: roomCreatedIso,
+          updatedAt: summaryStartIso,
+        }),
+      ],
+      threads: summaryThreads,
+      projectTitlesByKey: projects,
+      previousBaselines: activeEval.baselines,
+      hydrated: true,
+      locale: "zh",
+      nowMs: BASE_NOW_MS + 25_000,
+      nextBannerId,
+    });
+
+    expect(summaryEval.transitions).toEqual([]);
+    expect(summaryEval.items[0]).toMatchObject({
+      status: "running",
+      statusLabel: "讨论中",
+      progressDetail: "第 4 轮 · 正在汇总本轮结论",
+      progressRatio: 0.88,
+    });
+
+    // Settle onto inter-round wait ("message-4"): now emits round completion & clean detail.
+    const settledIso = "2027-01-01T12:00:45.000Z";
+    const settledEval = evaluateEnvironmentDiscussionsForIsland({
+      environmentId: ENV_ID,
+      runs: [
+        makeDiscussionRun({
+          runId: "disc-game",
+          projectId: "proj-game",
+          title: "「同步一下：以后媒体生产（生图、生视频、抠图打包",
+          status: "waiting",
+          detail: "message-4",
+          startedAt: roomCreatedIso,
+          updatedAt: settledIso,
+        }),
+      ],
+      threads: summaryThreads.map((thread) =>
+        makeThreadShell({
+          id: thread.id,
+          projectId: "proj-game",
+          title: thread.title,
+          status: "completed",
+          updatedAt: settledIso,
+          latestRunStartedAt: round4StartIso,
+          completedAt: settledIso,
+          lineage: thread.lineage,
+          workflowRun: thread.workflowRun,
+        }),
+      ),
+      projectTitlesByKey: projects,
+      previousBaselines: summaryEval.baselines,
+      hydrated: true,
+      locale: "zh",
+      nowMs: BASE_NOW_MS + 50_000,
+      nextBannerId,
+    });
+
+    expect(settledEval.transitions.map((t) => [t.cue, t.banner.title])).toEqual([
+      ["completion", "讨论室本轮已完成"],
+    ]);
+    expect(settledEval.items[0]).toMatchObject({
+      status: "completed",
+      statusLabel: "本轮完成",
+      progressDetail: "已完成第 4 轮讨论",
+      progressRatio: 1,
+      startedAtMs: null,
     });
   });
 

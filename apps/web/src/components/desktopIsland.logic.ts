@@ -56,25 +56,202 @@ function clampRunningProgressRatio(ratio: number): number {
   return Math.min(0.96, Math.max(0.06, ratio));
 }
 
+interface DiscussionStepLiveSummary {
+  readonly hasAttention: boolean;
+  readonly hasRunning: boolean;
+  readonly summaryRunning: boolean;
+  readonly runningMemberNames: ReadonlyArray<string>;
+  readonly completedInWaveCount: number;
+  readonly activeWaveMemberCount: number;
+  readonly earliestActiveStartedAtMs: number | null;
+}
+
+const DISCUSSION_STEP_TITLE_PREFIX = /^Discussion\s*·\s*/i;
+const DISCUSSION_STEP_VISIBILITY_SUFFIX = /\s*·\s*(?:public|single|independent|group)$/i;
+
+function extractDiscussionStepMemberName(rawTitle: string): {
+  readonly memberName: string | null;
+  readonly isSummary: boolean;
+} {
+  const trimmed = rawTitle.trim();
+  if (!DISCUSSION_STEP_TITLE_PREFIX.test(trimmed)) {
+    return { memberName: null, isSummary: false };
+  }
+  const body = trimmed
+    .replace(DISCUSSION_STEP_TITLE_PREFIX, "")
+    .replace(DISCUSSION_STEP_VISIBILITY_SUFFIX, "")
+    .trim();
+  if (!body) return { memberName: null, isSummary: false };
+  if (/^summary$/i.test(body)) {
+    return { memberName: null, isSummary: true };
+  }
+  return { memberName: body, isSummary: false };
+}
+
+function summarizeDiscussionStepThreads(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly stepThreads: ReadonlyArray<OrchestrationV2ThreadShell>;
+  readonly pendingSubagentRequests?: ReadonlyMap<ThreadId, PendingSubagentRequest> | undefined;
+}): DiscussionStepLiveSummary {
+  let hasAttention = false;
+  let hasRunning = false;
+  let summaryRunning = false;
+  let earliestActiveStartedAtMs: number | null = null;
+  const runningMembers = new Set<string>();
+  const memberStates = new Map<
+    string,
+    {
+      running: boolean;
+      latestStartedAtMs: number | null;
+      latestCompletedAtMs: number | null;
+    }
+  >();
+
+  for (const rawThread of input.stepThreads) {
+    if (rawThread.archivedAt !== null || rawThread.deletedAt !== null) continue;
+    if (rawThread.workflowRun?.runId !== input.runId) continue;
+
+    const subReq = input.pendingSubagentRequests?.get(rawThread.id) ?? null;
+    const presented = presentThreadShell(input.environmentId, rawThread, subReq);
+    const listStatus = resolveThreadListStatus(presented);
+    const attention = isAttentionListStatus(listStatus);
+    const running = isRunningListStatus(listStatus);
+    const { memberName, isSummary } = extractDiscussionStepMemberName(rawThread.title);
+    const started =
+      rawThread.activityRunStartedAt?.epochMilliseconds ??
+      rawThread.latestRunStartedAt?.epochMilliseconds ??
+      rawThread.latestRunRequestedAt?.epochMilliseconds ??
+      null;
+
+    if (attention) hasAttention = true;
+    if (running || attention) {
+      hasRunning = true;
+      if (
+        started !== null &&
+        Number.isFinite(started) &&
+        (earliestActiveStartedAtMs === null || started < earliestActiveStartedAtMs)
+      ) {
+        earliestActiveStartedAtMs = started;
+      }
+      if (isSummary || /^summary-\d+$/i.test(rawThread.workflowRun?.step ?? "")) {
+        summaryRunning = true;
+      } else if (memberName) {
+        runningMembers.add(memberName);
+      }
+    }
+
+    if (memberName) {
+      const completedMs = rawThread.latestRunCompletedAt?.epochMilliseconds ?? null;
+      const existing = memberStates.get(memberName);
+      memberStates.set(memberName, {
+        running: (existing?.running ?? false) || running || attention,
+        latestStartedAtMs:
+          started !== null &&
+          Number.isFinite(started) &&
+          (existing?.latestStartedAtMs === null ||
+            existing?.latestStartedAtMs === undefined ||
+            started > existing.latestStartedAtMs)
+            ? started
+            : (existing?.latestStartedAtMs ?? null),
+        latestCompletedAtMs:
+          completedMs !== null &&
+          Number.isFinite(completedMs) &&
+          (existing?.latestCompletedAtMs === null ||
+            existing?.latestCompletedAtMs === undefined ||
+            completedMs > existing.latestCompletedAtMs)
+            ? completedMs
+            : (existing?.latestCompletedAtMs ?? null),
+      });
+    }
+  }
+
+  let completedInWaveCount = 0;
+  let activeWaveMemberCount = runningMembers.size;
+  let earliestWaveStartedAtMs = earliestActiveStartedAtMs;
+  if (earliestActiveStartedAtMs !== null && runningMembers.size > 0) {
+    let runningCount = 0;
+    let doneCount = 0;
+    for (const state of memberStates.values()) {
+      if (state.running) {
+        runningCount += 1;
+      } else if (
+        state.latestCompletedAtMs !== null &&
+        state.latestCompletedAtMs >= earliestActiveStartedAtMs - 1_000 &&
+        (state.latestStartedAtMs === null ||
+          state.latestStartedAtMs >= earliestActiveStartedAtMs - 10_000)
+      ) {
+        doneCount += 1;
+        if (
+          state.latestStartedAtMs !== null &&
+          (earliestWaveStartedAtMs === null || state.latestStartedAtMs < earliestWaveStartedAtMs)
+        ) {
+          earliestWaveStartedAtMs = state.latestStartedAtMs;
+        }
+      }
+    }
+    completedInWaveCount = doneCount;
+    activeWaveMemberCount = runningCount + doneCount;
+  }
+
+  return {
+    hasAttention,
+    hasRunning,
+    summaryRunning,
+    runningMemberNames: [...runningMembers],
+    completedInWaveCount,
+    activeWaveMemberCount,
+    earliestActiveStartedAtMs: earliestWaveStartedAtMs,
+  };
+}
+
 function resolveDiscussionStartedAtMs(
-  run: Pick<WorkflowRun, "startedAt" | "updatedAt" | "progress">,
+  run: Pick<WorkflowRun, "status" | "startedAt" | "updatedAt" | "progress">,
   updatedAtMs: number,
+  stepSummary: DiscussionStepLiveSummary,
 ): number | null {
+  if (stepSummary.earliestActiveStartedAtMs !== null) {
+    return stepSummary.earliestActiveStartedAtMs;
+  }
   const stepStartedAt = run.progress?.step?.startedAt;
   if (stepStartedAt) {
     const parsed = Date.parse(stepStartedAt);
     if (Number.isFinite(parsed)) return parsed;
   }
   const runStartedAt = Date.parse(run.startedAt);
-  if (Number.isFinite(runStartedAt)) return runStartedAt;
-  return Number.isFinite(updatedAtMs) && updatedAtMs > 0 ? updatedAtMs : null;
+  if (run.status === "running" && Number.isFinite(runStartedAt)) {
+    return runStartedAt;
+  }
+  if (Number.isFinite(updatedAtMs) && updatedAtMs > 0) return updatedAtMs;
+  return Number.isFinite(runStartedAt) ? runStartedAt : null;
 }
 
-function resolveDiscussionProgressRatio(run: Pick<WorkflowRun, "detail">): number | null {
-  const detail = run.detail;
-  if (!detail) return null;
+function resolveDiscussionProgressRatio(
+  run: Pick<WorkflowRun, "detail" | "progress">,
+  stepSummary: DiscussionStepLiveSummary,
+): number | null {
+  const rawDetail = run.detail?.trim() ?? "";
+  const activeStepName =
+    rawDetail.replace(/^(?:agent|sleep|queue)\s+/i, "") || (run.progress?.step?.name ?? "");
+
+  if (stepSummary.summaryRunning || /^summary-\d+$/i.test(activeStepName)) {
+    return 0.88;
+  }
+
+  if (
+    stepSummary.activeWaveMemberCount >= 2 &&
+    stepSummary.completedInWaveCount > 0 &&
+    stepSummary.completedInWaveCount < stepSummary.activeWaveMemberCount
+  ) {
+    // Reserve one slot for round summary/convergence so e.g. 1/3 replied -> 25%, 2/3 -> 50%.
+    return clampRunningProgressRatio(
+      stepSummary.completedInWaveCount / (stepSummary.activeWaveMemberCount + 1),
+    );
+  }
+
+  if (!rawDetail) return null;
   for (const pattern of DISCUSSION_PROGRESS_PATTERNS) {
-    const match = pattern.exec(detail);
+    const match = pattern.exec(rawDetail);
     if (!match) continue;
     const current = Number.parseInt(match[1] ?? "", 10);
     const total = Number.parseInt(match[2] ?? "", 10);
@@ -90,6 +267,97 @@ function resolveDiscussionProgressRatio(run: Pick<WorkflowRun, "detail">): numbe
     }
   }
   return null;
+}
+
+function formatDiscussionHumanProgressDetail(input: {
+  readonly run: Pick<WorkflowRun, "detail" | "progress">;
+  readonly phase: DiscussionIslandPhase;
+  readonly stepSummary: DiscussionStepLiveSummary;
+  readonly locale: DesktopIslandLocale;
+}): string | null {
+  const { run, phase, stepSummary, locale } = input;
+  const zh = locale === "zh";
+  const copy = ISLAND_COPY[locale];
+  const rawDetail = run.detail?.trim() ?? "";
+
+  const formatRoundLabel = (roundNumber: number): string =>
+    zh ? `第 ${roundNumber} 轮` : `${copy.detailDiscussionRoundWord} ${roundNumber}`;
+
+  const idleMsgMatch = /^message-(\d+)$/i.exec(rawDetail);
+  if (idleMsgMatch) {
+    const completedRound = Number.parseInt(idleMsgMatch[1] ?? "", 10);
+    if (phase !== "running" && Number.isFinite(completedRound) && completedRound > 0) {
+      return zh
+        ? `已完成第 ${completedRound} 轮讨论`
+        : `${formatRoundLabel(completedRound)} · ${copy.statusCompleted}`;
+    }
+    if (phase === "running" && Number.isFinite(completedRound) && completedRound >= 0) {
+      const roundLabel = formatRoundLabel(completedRound + 1);
+      if (stepSummary.runningMemberNames.length > 0) {
+        const names = stepSummary.runningMemberNames.slice(0, 3).join(zh ? "、" : ", ");
+        return `${roundLabel} · ${names} ${copy.detailDiscussionRespondingSuffix}`;
+      }
+      return `${roundLabel} · ${copy.detailDiscussionInProgress}`;
+    }
+    return null;
+  }
+
+  const agentMatch = /^agent\s+(\S+)$/i.exec(rawDetail);
+  const stepToken = agentMatch ? agentMatch[1]! : (run.progress?.step?.name ?? "");
+
+  const summaryMatch = /^summary-(\d+)$/i.exec(stepToken);
+  if (summaryMatch || (phase === "running" && stepSummary.summaryRunning)) {
+    const turnIdx = summaryMatch ? Number.parseInt(summaryMatch[1] ?? "", 10) : NaN;
+    const roundPrefix =
+      Number.isFinite(turnIdx) && turnIdx >= 0 ? `${formatRoundLabel(turnIdx + 1)} · ` : "";
+    return `${roundPrefix}${copy.detailDiscussionSummarizing}`;
+  }
+
+  const replyMatch = /^reply-(\d+)-(\d+)-(\d+)$/i.exec(stepToken);
+  if (replyMatch) {
+    const turnIdx = Number.parseInt(replyMatch[1] ?? "", 10);
+    const passIdx = Number.parseInt(replyMatch[2] ?? "", 10);
+    const roundPart =
+      Number.isFinite(turnIdx) && turnIdx >= 0
+        ? formatRoundLabel(turnIdx + 1)
+        : copy.detailDiscussionCurrentRound;
+    const passPart =
+      Number.isFinite(passIdx) && passIdx > 0
+        ? ` · ${copy.detailDiscussionFollowUpWord} #${passIdx}`
+        : "";
+    const wavePart =
+      stepSummary.activeWaveMemberCount >= 2 && stepSummary.completedInWaveCount > 0
+        ? ` · ${stepSummary.completedInWaveCount}/${stepSummary.activeWaveMemberCount} ${copy.detailDiscussionRepliedSuffix}`
+        : "";
+    if (stepSummary.runningMemberNames.length > 0) {
+      const names = stepSummary.runningMemberNames.slice(0, 3).join(zh ? "、" : ", ");
+      const more = stepSummary.runningMemberNames.length > 3 ? (zh ? " 等" : "…") : "";
+      return `${roundPart}${passPart}${wavePart} · ${names}${more} ${copy.detailDiscussionRespondingSuffix}`;
+    }
+    return `${roundPart}${passPart}${wavePart} · ${copy.detailDiscussionMembersDiscussing}`;
+  }
+
+  if (/^(?:agent|sleep|queue)\s+/i.test(rawDetail)) {
+    if (/verdict|autopilot|review/i.test(stepToken)) {
+      return copy.detailDiscussionStageReview;
+    }
+    if (stepSummary.runningMemberNames.length > 0) {
+      const names = stepSummary.runningMemberNames.slice(0, 3).join(zh ? "、" : ", ");
+      return `${names} ${copy.detailDiscussionSpeakingSuffix}`;
+    }
+    return copy.detailDiscussionInProgress;
+  }
+
+  if (/^publish$/i.test(rawDetail)) {
+    return copy.detailDiscussionPublishConfirm;
+  }
+
+  if (phase === "running" && stepSummary.runningMemberNames.length > 0) {
+    const names = stepSummary.runningMemberNames.slice(0, 3).join(zh ? "、" : ", ");
+    return `${names} ${copy.detailDiscussionSpeakingSuffix}`;
+  }
+
+  return cleanIslandSnippet(run.detail);
 }
 
 export type DiscussionIslandPhase =
@@ -154,19 +422,25 @@ export function isStageConfirmationPauseDetail(detail: string | null | undefined
 }
 
 export function classifyDiscussionPhase(
-  run: Pick<WorkflowRun, "status" | "endedAt" | "tags" | "detail">,
+  run: Pick<WorkflowRun, "status" | "endedAt" | "tags" | "detail" | "progress">,
+  stepSummary?: Pick<DiscussionStepLiveSummary, "hasAttention" | "hasRunning">,
 ): DiscussionIslandPhase {
   const lifecycle = discussionLifecycleStatus(run);
   if (lifecycle === "archived") return "archived";
   if (run.status === "cancelled" || run.status === "skipped") return "ignored";
-  if (lifecycle === "running") return "running";
+  if (stepSummary?.hasAttention) return "paused";
   if (lifecycle === "paused") return "paused";
   if (lifecycle === "ended") {
     if (run.status === "stopped") return "failed";
     if (run.status === "completed") return "completed";
     return "ignored";
   }
-  if (isStageConfirmationPauseDetail(run.detail)) {
+  if (lifecycle === "running" || stepSummary?.hasRunning) return "running";
+  if (
+    isStageConfirmationPauseDetail(run.detail) ||
+    run.detail?.trim() === "publish" ||
+    run.progress?.step?.kind === "ask"
+  ) {
     return "paused";
   }
   return "waiting";
@@ -222,6 +496,17 @@ const ISLAND_COPY = {
     statusDiscussing: "讨论中",
     statusDiscussionConfirm: "待确认",
     detailDiscussionConfirm: "等待你的确认",
+    detailDiscussionRoundWord: "轮",
+    detailDiscussionCurrentRound: "当前轮",
+    detailDiscussionFollowUpWord: "接话",
+    detailDiscussionRepliedSuffix: "位已发言",
+    detailDiscussionRespondingSuffix: "思考中",
+    detailDiscussionSpeakingSuffix: "思考发言中",
+    detailDiscussionMembersDiscussing: "成员讨论中",
+    detailDiscussionInProgress: "讨论进行中",
+    detailDiscussionSummarizing: "正在汇总本轮结论",
+    detailDiscussionStageReview: "正在评估阶段审查结论",
+    detailDiscussionPublishConfirm: "等待你确认发布选项",
     statusDiscussionFailed: "异常",
     statusDiscussionRoundDone: "本轮完成",
     headlineIdle: "T3 空闲",
@@ -255,6 +540,17 @@ const ISLAND_COPY = {
     statusDiscussing: "Discussing",
     statusDiscussionConfirm: "Needs confirmation",
     detailDiscussionConfirm: "Waiting for confirmation",
+    detailDiscussionRoundWord: "Round",
+    detailDiscussionCurrentRound: "Current round",
+    detailDiscussionFollowUpWord: "Follow-up",
+    detailDiscussionRepliedSuffix: "replied",
+    detailDiscussionRespondingSuffix: "responding",
+    detailDiscussionSpeakingSuffix: "responding",
+    detailDiscussionMembersDiscussing: "Members discussing",
+    detailDiscussionInProgress: "Discussion in progress",
+    detailDiscussionSummarizing: "Summarizing conclusion",
+    detailDiscussionStageReview: "Evaluating stage review",
+    detailDiscussionPublishConfirm: "Waiting for publish confirmation",
     statusDiscussionFailed: "Failed",
     statusDiscussionRoundDone: "Round finished",
     headlineIdle: "T3 Idle",
@@ -747,6 +1043,8 @@ export function evaluateEnvironmentThreadsForIsland(
 export interface EvaluateEnvironmentDiscussionsInput {
   readonly environmentId: EnvironmentId;
   readonly runs: ReadonlyArray<WorkflowRun>;
+  readonly threads?: ReadonlyArray<OrchestrationV2ThreadShell> | undefined;
+  readonly pendingSubagentRequests?: ReadonlyMap<ThreadId, PendingSubagentRequest> | undefined;
   readonly projectTitlesByKey: ReadonlyMap<string, string>;
   readonly previousBaselines: ReadonlyMap<string, DiscussionIslandBaseline>;
   readonly hydrated: boolean;
@@ -792,14 +1090,30 @@ export function evaluateEnvironmentDiscussionsForIsland(
 
   const copy = ISLAND_COPY[locale];
 
+  const stepThreads = (input.threads ?? []).filter(
+    (rawThread) =>
+      rawThread.lineage.workflowStep === true || rawThread.workflowRun?.discussion === true,
+  );
+
   for (const discussion of discussions) {
     const { run, projectId } = discussion;
-    const phase = classifyDiscussionPhase(run);
+    const stepSummary = summarizeDiscussionStepThreads({
+      environmentId,
+      runId: run.runId,
+      stepThreads,
+      pendingSubagentRequests: input.pendingSubagentRequests,
+    });
+    const phase = classifyDiscussionPhase(run, stepSummary);
     if (phase === "archived" || phase === "ignored") continue;
 
     const updatedAtMs = discussionSortTimestampMs(run);
     const title = discussionDisplayTitle(run.title) || copy.untitledDiscussion;
-    const detailSnippet = cleanIslandSnippet(run.detail);
+    const detailSnippet = formatDiscussionHumanProgressDetail({
+      run,
+      phase,
+      stepSummary,
+      locale,
+    });
     const projectTitle = resolveProjectTitle(projectTitlesByKey, environmentId, projectId);
     const target: DesktopIslandTarget = {
       kind: "discussion",
@@ -895,12 +1209,14 @@ export function evaluateEnvironmentDiscussionsForIsland(
 
     if (itemStatus !== null) {
       const startedAtMs =
-        itemStatus === "running" ? resolveDiscussionStartedAtMs(run, updatedAtMs) : null;
+        itemStatus === "running"
+          ? resolveDiscussionStartedAtMs(run, updatedAtMs, stepSummary)
+          : null;
       const progressRatio =
         itemStatus === "completed"
           ? 1
           : itemStatus === "running"
-            ? resolveDiscussionProgressRatio(run)
+            ? resolveDiscussionProgressRatio(run, stepSummary)
             : null;
       items.push({
         id: `discussion:${environmentId}:${run.runId}`,

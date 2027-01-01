@@ -1095,6 +1095,30 @@ describe("client-runtime discussion logic", () => {
     ]);
     expect(discussionLifecycleStatus(activeRun)).toBe("running");
     expect(discussionLifecycleStatus(archivedRun)).toBe("archived");
+    expect(
+      discussionLifecycleStatus(
+        makeRun("run-agent-wait", {
+          status: "waiting",
+          detail: "agent reply-3-0-1",
+        }),
+      ),
+    ).toBe("running");
+    expect(
+      discussionLifecycleStatus(
+        makeRun("run-summary-wait", {
+          status: "waiting",
+          detail: "agent summary-3",
+        }),
+      ),
+    ).toBe("running");
+    expect(
+      discussionLifecycleStatus(
+        makeRun("run-idle-between-rounds", {
+          status: "waiting",
+          detail: "message-4",
+        }),
+      ),
+    ).toBe("waiting");
 
     const partitioned = partitionSidebarDiscussionGroups(collected);
     expect(partitioned.pinned.map((d) => d.run.runId)).toEqual(["run-pin"]);

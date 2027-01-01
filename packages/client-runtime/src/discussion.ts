@@ -5050,13 +5050,41 @@ export type SidebarDiscussionLifecycleStatus =
   | "archived"
   | "ended";
 
+export function isDiscussionStepInFlight(
+  run: Pick<WorkflowRun, "status"> & {
+    readonly detail?: string | null | undefined;
+    readonly progress?: WorkflowRun["progress"];
+  },
+): boolean {
+  if (run.status === "running") return true;
+  if (run.status !== "waiting") return false;
+  const detail = run.detail?.trim() ?? "";
+  if (/^(?:agent|sleep|queue)\s+\S/i.test(detail)) {
+    return true;
+  }
+  const activeStep = run.progress?.step;
+  if (
+    activeStep !== null &&
+    activeStep !== undefined &&
+    activeStep.status === "running" &&
+    activeStep.kind !== "wait" &&
+    activeStep.kind !== "ask"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function discussionLifecycleStatus(
-  run: Pick<WorkflowRun, "status" | "endedAt" | "tags">,
+  run: Pick<WorkflowRun, "status" | "endedAt" | "tags"> & {
+    readonly detail?: string | null | undefined;
+    readonly progress?: WorkflowRun["progress"];
+  },
 ): SidebarDiscussionLifecycleStatus {
   if (run.endedAt !== null) return "ended";
   if (isDiscussionArchived(run)) return "archived";
   if (run.status === "paused") return "paused";
-  if (run.status === "running") return "running";
+  if (isDiscussionStepInFlight(run)) return "running";
   return "waiting";
 }
 

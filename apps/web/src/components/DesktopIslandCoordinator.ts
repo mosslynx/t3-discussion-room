@@ -319,10 +319,12 @@ export function startDesktopIslandCoordinator(
     };
 
     for (const [environmentId, entry] of watched) {
+      const pendingSubagentRequests =
+        entry.threads !== null || entry.discussionRuns !== null
+          ? registry.get(environmentThreadShells.pendingSubagentRequestsAtom(environmentId))
+          : new Map();
+
       if (entry.threads !== null) {
-        const pendingSubagentRequests = registry.get(
-          environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
-        );
         const threadResult = evaluateEnvironmentThreadsForIsland({
           environmentId,
           threads: entry.threads,
@@ -349,6 +351,8 @@ export function startDesktopIslandCoordinator(
         const discussionResult = evaluateEnvironmentDiscussionsForIsland({
           environmentId,
           runs: entry.discussionRuns,
+          ...(entry.threads === null ? {} : { threads: entry.threads }),
+          pendingSubagentRequests,
           projectTitlesByKey,
           previousBaselines: entry.discussionBaselines,
           hydrated: detectTransitions && entry.discussionsHydrated,
