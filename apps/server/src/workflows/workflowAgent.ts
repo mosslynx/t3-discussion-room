@@ -63,6 +63,7 @@ export interface AgentOptions<A, I> extends AgentLaunch {
   readonly environment?: string;
   readonly thread?: AgentThread;
   readonly freshContext?: boolean;
+  readonly t3Tools?: boolean;
   /**
    * The issue this job is about. Its thread shows the issue, and the issue's page lists the
    * thread. Only for a thread on this server, not one in a linked `environment`.
@@ -124,6 +125,7 @@ const AGENT_OPTIONS = [
   "discussion",
   "forkFrom",
   "forkFallback",
+  "t3Tools",
   "stageReviewThreadId",
   "rejectNewStartReason",
 ];
@@ -480,6 +482,9 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         thread !== undefined &&
         options.runtimeMode !== undefined
           ? { runtimeMode: options.runtimeMode }
+          : {}),
+        ...(run.workflow === DISCUSSION_WORKFLOW && options.t3Tools !== undefined
+          ? { t3Tools: options.t3Tools }
           : {}),
         project: options.project,
         environment: thread === undefined ? options.environment : thread.environment,

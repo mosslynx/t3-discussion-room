@@ -9,6 +9,7 @@ import {
   PaperclipIcon,
   PlusIcon,
   UsersIcon,
+  WrenchIcon,
 } from "lucide-react";
 import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
 import { MAX_DISCUSSION_FOLLOW_UPS, MIN_DISCUSSION_FOLLOW_UPS } from "@t3tools/contracts/workflow";
@@ -389,6 +390,8 @@ export function DiscussionModeBar({
   showAutopilotAction = false,
   autopilotArmed = false,
   onOpenAutopilot,
+  t3Tools = false,
+  onT3ToolsChange,
 }: {
   readonly audience: Audience;
   readonly members: Members;
@@ -411,6 +414,8 @@ export function DiscussionModeBar({
   readonly showAutopilotAction?: boolean | undefined;
   readonly autopilotArmed?: boolean | undefined;
   readonly onOpenAutopilot?: (() => void) | undefined;
+  readonly t3Tools?: boolean | undefined;
+  readonly onT3ToolsChange?: ((value: boolean) => void) | undefined;
 }) {
   const gt = useGT();
   const [followUpOpen, setFollowUpOpen] = useState(false);
@@ -434,6 +439,25 @@ export function DiscussionModeBar({
     ? gt`Needs at least 2 active members`
     : null;
 
+  const t3ToolsToggle = onT3ToolsChange ? (
+    <SharedTooltipTrigger
+      render={
+        <Button
+          size="xs"
+          variant={t3Tools ? "secondary" : "ghost-muted"}
+          disabled={disabled}
+          aria-pressed={t3Tools}
+          onClick={() => onT3ToolsChange(!t3Tools)}
+        >
+          <WrenchIcon className={t3Tools ? "text-info" : undefined} aria-hidden />
+          <T>T3 tools</T>
+        </Button>
+      }
+      label={gt`Allow members to use T3 thread and orchestration tools in this round`}
+      side="top"
+    />
+  ) : null;
+
   if (audience?.length === 1) {
     const privateMemberName = members[audience[0]!]?.name ?? "";
     return (
@@ -444,6 +468,7 @@ export function DiscussionModeBar({
             {gt`Only visible to you and ${{ name: privateMemberName }}, and won’t flow back to the main room`}
           </span>
         </span>
+        {t3ToolsToggle}
         {sharesCount > 0 ? (
           <div className="flex shrink-0 items-center gap-1.5">
             <Button
@@ -690,6 +715,8 @@ export function DiscussionModeBar({
           {autopilotArmed ? <T>Autopilot armed</T> : <T>Autopilot…</T>}
         </Button>
       ) : null}
+
+      {t3ToolsToggle}
 
       {statusText ? (
         <span role="status" className="ml-auto min-w-0 truncate text-xs text-muted-foreground">

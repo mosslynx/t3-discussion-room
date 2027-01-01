@@ -1146,6 +1146,7 @@ describe("discussionHelpers", () => {
       followUps: 3,
       autoSummarize: false,
       includeHistory: false,
+      t3Tools: false,
     });
 
     const latestIndependent = {
@@ -1163,6 +1164,7 @@ describe("discussionHelpers", () => {
       followUps: 3,
       autoSummarize: false,
       includeHistory: true,
+      t3Tools: false,
     });
 
     const latestPrivate = {
@@ -1172,6 +1174,7 @@ describe("discussionHelpers", () => {
       automatic: false,
       followUps: 6,
       autoSummarize: true,
+      t3Tools: true,
       quotes: [],
       question: "Side question",
       models: [],
@@ -1182,6 +1185,7 @@ describe("discussionHelpers", () => {
       followUps: 6,
       autoSummarize: true,
       includeHistory: false,
+      t3Tools: true,
     });
   });
 
@@ -1625,6 +1629,21 @@ describe("discussionHelpers", () => {
       runtimeMode: "full-access",
       quotes: [],
     });
+
+    expect(
+      buildDiscussionMessagePayload({
+        question: "Dispatch next step to implementer",
+        audience: null,
+        recipients: [0],
+        responseMode: "normal",
+        followUps: 3,
+        autoSummarize: false,
+        includeHistory: false,
+        runtimeMode: "full-access",
+        t3Tools: true,
+        selections,
+      }).routing.t3Tools,
+    ).toBe(true);
 
     // Preserves custom follow-up counts up to 50 and clamps out-of-range values to [1, 50].
     expect(

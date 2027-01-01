@@ -1919,6 +1919,7 @@ const make = Effect.gen(function* () {
         `Thread ${threadId} was not found.`,
       );
     }
+    yield* assertNotInternalDiscussionThread(scope, shell);
     return yield* threadManagement
       .getProjectThreadRecords(
         { projectId: shell.projectId, threadId },

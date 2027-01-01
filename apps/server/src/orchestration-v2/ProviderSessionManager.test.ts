@@ -2667,6 +2667,38 @@ it.effect("discussion threads keep their T3 tool restriction when reopened", () 
         assert.isTrue(scope?.thread.toolsDisabled);
         yield* manager.close(providerSessionId);
       }
+      yield* sink.write({
+        events: [
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "thread.metadata-updated",
+            threadId,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...(yield* (yield* ProjectionStore.ProjectionStoreV2).getThread(threadId)),
+              toolOverrides: { t3Tools: true },
+            },
+          },
+        ],
+      });
+      const toolsEnabledSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* manager.open({
+        threadId,
+        providerSessionId: toolsEnabledSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const enabledConfig = yield* sessions.read(threadId);
+      assert.isDefined(enabledConfig);
+      assert.isNotTrue(enabledConfig?.toolsDisabled);
+      const enabledScope = yield* registry.resolve(
+        enabledConfig!.authorizationHeader.slice("Bearer ".length),
+      );
+      assert.isNotTrue(enabledScope?.thread.toolsDisabled);
+      yield* manager.close(toolsEnabledSessionId);
     }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
   }),
 );

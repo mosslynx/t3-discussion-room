@@ -6536,6 +6536,7 @@ interface DiscussionHandoffSettings {
   readonly responseMode: "normal" | "free" | "independent";
   readonly followUps: number;
   readonly autoSummarize: boolean;
+  readonly t3Tools?: boolean | undefined;
 }
 
 export interface DiscussionHandoffSeed extends DiscussionHandoffSettings {
@@ -6591,6 +6592,7 @@ export function buildDiscussionHandoffSeed(
     responseMode: input.responseMode === "share" ? "normal" : input.responseMode,
     followUps: input.followUps,
     autoSummarize: input.autoSummarize,
+    ...(input.t3Tools !== undefined ? { t3Tools: input.t3Tools } : {}),
   };
 }
 

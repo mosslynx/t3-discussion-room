@@ -41,6 +41,8 @@ export interface DiscussionTurnOptionsSheetProps {
   readonly runtimeMode: RuntimeMode;
   readonly runtimeModeChoices: ReadonlyArray<RuntimeModeChoice>;
   readonly onChangeRuntimeMode: (mode: RuntimeMode) => void;
+  readonly t3Tools?: boolean | undefined;
+  readonly onChangeT3Tools?: ((enabled: boolean) => void) | undefined;
   readonly showSummaryModelRow?: boolean;
   readonly summaryModel?: ModelSelection | null;
   readonly serverConfig?: ServerConfig | null;
@@ -287,6 +289,22 @@ export function DiscussionTurnOptionsSheet(props: DiscussionTurnOptionsSheetProp
               </Text>
             )}
           </View>
+        ) : null}
+
+        {props.onChangeT3Tools ? (
+          <ListSection>
+            <ListToggleRow
+              icon="wrench.and.screwdriver"
+              label={gt`T3 tools`}
+              description={gt`Allow members to use T3 thread and orchestration tools in this round.`}
+              value={Boolean(props.t3Tools)}
+              disabled={disabled}
+              onValueChange={(enabled) => {
+                void Haptics.selectionAsync();
+                props.onChangeT3Tools?.(enabled);
+              }}
+            />
+          </ListSection>
         ) : null}
 
         {props.runtimeModeChoices.length > 0 ? (

@@ -8570,6 +8570,8 @@
   "138037ab9c398850": ["Include prior rounds (", ["count"], ")"],
   "2857d1a6be6bcc7f": "Share earlier main-room rounds with each member.",
   "d6e5337d57f34cdf": "Each member replies independently without seeing other answers.",
+  "c07b8cd4bbeace4b": "T3-Tools",
+  "2c0ace8bc29ce55a": "Mitgliedern in dieser Runde T3-Thread- und Orchestrierungstools erlauben.",
   "7366f3d6b2488efc": "Permission mode",
   "40df925a118e27a5": ["Mention ", ["name"]],
   "4d84b54b8cb68334": ["Codebasis ", ["branch"], " · ", ["commit"]],

@@ -163,6 +163,7 @@ export class WorkflowAgents extends Context.Service<
       readonly outputSchema: Readonly<Record<string, Schema.Json>> | undefined;
       readonly model: AgentModel | undefined;
       readonly runtimeMode?: RuntimeMode | undefined;
+      readonly t3Tools?: boolean | undefined;
       /** The project a new thread is made in: its id, or its folder. Not needed to continue `thread`. */
       readonly project: string | undefined;
       /** The linked environment to run in. Absent for this one. */

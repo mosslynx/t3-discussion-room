@@ -648,6 +648,7 @@ function DiscussionNewView(props: {
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
     handoff?.runtimeMode ?? "approval-required",
   );
+  const [t3Tools, setT3Tools] = useState(handoff?.t3Tools ?? false);
   const [optionsSheetOpen, setOptionsSheetOpen] = useState(false);
   const [referencePickerOpen, setReferencePickerOpen] = useState(false);
   const [selectedReferences, setSelectedReferences] = useState<
@@ -888,6 +889,7 @@ function DiscussionNewView(props: {
       autoSummarize,
       includeHistory: false,
       runtimeMode: effectiveRuntimeMode,
+      t3Tools,
       selections,
       materials: extracted.materials,
     });
@@ -1125,6 +1127,7 @@ function DiscussionNewView(props: {
               priorRoundCount={0}
               runtimeMode={effectiveRuntimeMode}
               runtimeModeChoices={runtimeModeState.choices}
+              t3Tools={t3Tools}
               onOpenOptions={() => {
                 cancelPendingDiscussionModelPicker(ownerKey);
                 setOptionsSheetOpen(true);
@@ -1195,6 +1198,8 @@ function DiscussionNewView(props: {
               runtimeMode={effectiveRuntimeMode}
               runtimeModeChoices={runtimeModeState.choices}
               onChangeRuntimeMode={setRuntimeMode}
+              t3Tools={t3Tools}
+              onChangeT3Tools={setT3Tools}
               showSummaryModelRow
               summaryModel={draftSummaryModel}
               serverConfig={serverConfig}
@@ -1396,6 +1401,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const autoSummarize = composerState.autoSummarize;
   const includeHistory = composerState.includeHistory;
   const requestedRuntimeMode = composerState.runtimeMode;
+  const t3Tools = composerState.t3Tools;
 
   const setAudience = (next: DiscussionAudience) =>
     setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, audience: next }));
@@ -1413,6 +1419,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, includeHistory: next }));
   const setRuntimeMode = (next: RuntimeMode) =>
     setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, runtimeMode: next }));
+  const setT3Tools = (next: boolean) =>
+    setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, t3Tools: next }));
 
   const draftsByScope = useDiscussionDraftsForRun(environmentId, runId);
   const [pendingMemberModels, setPendingMemberModels] = useState<
@@ -3144,6 +3152,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       autoSummarize,
       includeHistory: includeHistory && priorRoundCount > 0,
       runtimeMode: effectiveRuntimeMode,
+      t3Tools,
       selections,
       materials: extracted.materials,
       reviewTarget:
@@ -5470,6 +5479,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               responseMode,
               followUps,
               autoSummarize,
+              t3Tools,
             }),
           } satisfies DiscussionRouteParams),
         );
@@ -7009,6 +7019,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   priorRoundCount={priorRoundCount}
                   runtimeMode={effectiveRuntimeMode}
                   runtimeModeChoices={runtimeModeState.choices}
+                  t3Tools={t3Tools}
                   onOpenOptions={() => {
                     cancelPendingDiscussionModelPicker(ownerKey);
                     setOptionsSheetOpen(true);
@@ -7096,6 +7107,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   runtimeMode={effectiveRuntimeMode}
                   runtimeModeChoices={runtimeModeState.choices}
                   onChangeRuntimeMode={setRuntimeMode}
+                  t3Tools={t3Tools}
+                  onChangeT3Tools={setT3Tools}
                   busy={busy}
                   onClose={() => setOptionsSheetOpen(false)}
                 />

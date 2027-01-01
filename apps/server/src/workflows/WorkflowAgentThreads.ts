@@ -254,6 +254,18 @@ const make = Effect.gen(function* () {
             reason: "Cannot continue another discussion's thread.",
           });
         }
+        if (discussion && (shell.toolOverrides?.t3Tools === true) !== (input.t3Tools === true)) {
+          const { t3Tools: _prev, ...restOverrides } = shell.toolOverrides ?? {};
+          yield* threads
+            .dispatch({
+              type: "thread.tool-overrides.set",
+              commandId: CommandId.make(`${id}:t3-tools`),
+              threadId,
+              toolOverrides:
+                input.t3Tools === true ? { ...restOverrides, t3Tools: true } : restOverrides,
+            })
+            .pipe(Effect.mapError(failed("Could not update the discussion thread's tools")));
+        }
         const sent = yield* threads
           .sendToThread({
             projectId: shell.projectId,
@@ -331,6 +343,9 @@ const make = Effect.gen(function* () {
         workspaceStrategy,
         createdBy: "system",
         creationSource: "server",
+        ...(input.launch?.discussion && input.t3Tools === true
+          ? { toolOverrides: { t3Tools: true } }
+          : {}),
         workflowRun: {
           environmentId: here,
           ...input.origin,
@@ -392,6 +407,18 @@ const make = Effect.gen(function* () {
             shell.workflowRun.step !== input.origin.step
           ) {
             return yield* new WorkflowAgentError({ reason: "The discussion branch is not ready." });
+          }
+          if ((shell.toolOverrides?.t3Tools === true) !== (input.t3Tools === true)) {
+            const { t3Tools: _prev, ...restOverrides } = shell.toolOverrides ?? {};
+            yield* threads
+              .dispatch({
+                type: "thread.tool-overrides.set",
+                commandId: CommandId.make(`${id}:fork-t3-tools`),
+                threadId,
+                toolOverrides:
+                  input.t3Tools === true ? { ...restOverrides, t3Tools: true } : restOverrides,
+              })
+              .pipe(Effect.mapError(failed("Could not update the discussion branch's tools")));
           }
           const sent = yield* threads
             .sendToThread({

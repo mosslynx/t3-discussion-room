@@ -1720,6 +1720,7 @@ function DiscussionModeBarHarness({
   const [followUps, setFollowUps] = useState(3);
   const [autoSummarize, setAutoSummarize] = useState(false);
   const [includeHistory, setIncludeHistory] = useState(false);
+  const [t3Tools, setT3Tools] = useState(false);
   return (
     <div style={{ paddingTop: 260 }}>
       <DiscussionModeBar
@@ -1734,6 +1735,8 @@ function DiscussionModeBarHarness({
         speakers={speakers}
         disabled={false}
         canUseMultiMemberModes={canUseMultiMemberModes}
+        t3Tools={t3Tools}
+        onT3ToolsChange={setT3Tools}
         onSelectGroup={() => {
           if (response === "normal" || response === "free") return;
           setResponse(lastGroupResponse);
@@ -1761,8 +1764,12 @@ it("switches main-room segmented modes and auto follow-up popover, and hides mod
 
   const groupButton = screen.getByRole("button", { name: "Group chat" });
   const independentButton = screen.getByRole("button", { name: "Independent" });
+  const t3ToolsButton = screen.getByRole("button", { name: "T3 tools" });
   await expect.element(groupButton).toHaveAttribute("aria-pressed", "true");
   await expect.element(independentButton).toHaveAttribute("aria-pressed", "false");
+  await expect.element(t3ToolsButton).toHaveAttribute("aria-pressed", "false");
+  await t3ToolsButton.click();
+  await expect.element(t3ToolsButton).toHaveAttribute("aria-pressed", "true");
   await expect.element(screen.getByRole("button", { name: "Share only" })).not.toBeInTheDocument();
   await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
 
@@ -1897,6 +1904,7 @@ it("switches main-room segmented modes and auto follow-up popover, and hides mod
   });
   await expect.element(zhScreen.getByRole("button", { name: "群聊讨论" })).toBeVisible();
   await expect.element(zhScreen.getByRole("button", { name: "独立盲答" })).toBeVisible();
+  await expect.element(zhScreen.getByRole("button", { name: "T3 工具" })).toBeVisible();
   await zhScreen.getByRole("button", { name: "自动接话" }).click();
   const zhPopover = page.getByRole("dialog");
   await expect.element(zhPopover.getByRole("button", { name: "关闭（仅答本轮）" })).toBeVisible();

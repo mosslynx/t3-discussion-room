@@ -966,6 +966,7 @@ export interface DiscussionComposerDefaults {
   readonly followUps: number;
   readonly autoSummarize: boolean;
   readonly includeHistory: boolean;
+  readonly t3Tools: boolean;
 }
 
 export function deriveDiscussionComposerDefaults(
@@ -979,6 +980,7 @@ export function deriveDiscussionComposerDefaults(
       followUps: 3,
       autoSummarize: false,
       includeHistory: false,
+      t3Tools: false,
     };
   }
   return {
@@ -988,6 +990,7 @@ export function deriveDiscussionComposerDefaults(
     followUps: clampDiscussionFollowUps(latest.followUps ?? 3),
     autoSummarize: latest.autoSummarize === true || typeof latest.autoSummarize === "number",
     includeHistory: latest.includeHistory ?? false,
+    t3Tools: latest.t3Tools === true,
   };
 }
 
@@ -1382,6 +1385,7 @@ export function buildDiscussionMessagePayload(input: {
   readonly autoSummarize: boolean;
   readonly includeHistory: boolean;
   readonly runtimeMode: RuntimeMode;
+  readonly t3Tools?: boolean | undefined;
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly materials?: DiscussionMaterials | undefined;
   readonly reviewTarget?: DiscussionReviewTarget | undefined;
@@ -1406,6 +1410,7 @@ export function buildDiscussionMessagePayload(input: {
     recipients: [...input.recipients],
     automatic,
     runtimeMode: input.runtimeMode,
+    ...(input.t3Tools ? { t3Tools: true } : {}),
     quotes: [],
     ...(input.audience ? { audience: [...input.audience] } : {}),
     ...(automatic ? { followUps: normalizedFollowUps } : {}),

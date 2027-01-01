@@ -974,6 +974,9 @@ export function DiscussionComposer({
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
     handoff?.runtimeMode ?? latest?.runtimeMode ?? input?.runtimeMode ?? "approval-required",
   );
+  const [t3Tools, setT3Tools] = useState(
+    handoff?.t3Tools ?? latest?.t3Tools ?? input?.chat?.t3Tools ?? false,
+  );
   const [replyQuotesByScope, setReplyQuotesByScope] = useState<
     ReadonlyMap<string, readonly DiscussionDraftQuote[]>
   >(() => new Map());
@@ -2253,6 +2256,7 @@ export function DiscussionComposer({
         responseMode: response,
         followUps,
         autoSummarize,
+        t3Tools,
       }),
     );
   });
@@ -2875,6 +2879,7 @@ export function DiscussionComposer({
         ...(audience ? { audience } : {}),
         ...(shares.length ? { shares: [...shares] } : {}),
         ...(effectiveResponse === "share" ? { shareOnly: true } : {}),
+        ...(t3Tools && effectiveResponse !== "share" ? { t3Tools: true } : {}),
         ...(automatic ? { followUps: clampDiscussionFollowUps(followUps) } : {}),
         ...(automatic && autoSummarize ? { autoSummarize: true as const } : {}),
         ...(mode === "independent" && effectiveIncludeHistory ? { includeHistory: true } : {}),
@@ -3048,6 +3053,7 @@ export function DiscussionComposer({
       automatic: true,
       followUps: continueFollowUps,
       ...(autoSummarize ? { autoSummarize: true } : {}),
+      ...(t3Tools ? { t3Tools: true } : {}),
       runtimeMode: compatibleRuntimeMode,
       quotes: [],
       question: gt`Please continue the discussion and address any remaining open points.`,
@@ -4288,6 +4294,8 @@ export function DiscussionComposer({
                   }
                   autopilotArmed={!run && draftAutopilotConfig !== null}
                   onOpenAutopilot={() => setAutopilotDialogMode("start")}
+                  t3Tools={effectiveResponse === "share" ? false : t3Tools}
+                  onT3ToolsChange={effectiveResponse === "share" ? undefined : setT3Tools}
                   onSelectGroup={() => {
                     if (effectiveResponse === "normal" || effectiveResponse === "free") return;
                     setResponse(canUseMultiMemberModes ? lastGroupResponse : "normal");

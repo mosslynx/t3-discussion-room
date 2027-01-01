@@ -24836,6 +24836,16 @@ it.effect(
         expect(memberPrompt).not.toContain("SECRET_TH_HOOK");
         expect(memberPrompt).not.toContain("SECRET_TH_WF");
 
+        const toolsEnabledPrompt = rewriteConversationReferencesForMemberPrompt(
+          `Review ${formatComposerContextReference(discRecord)} and ${formatComposerContextReference(threadRecord)}`,
+          materials,
+          frozen,
+          { t3Tools: true },
+        );
+        expect(toolsEnabledPrompt).toContain(`threadId=${JSON.stringify(threadRecord.threadId)}`);
+        expect(toolsEnabledPrompt).toContain(`runId=${JSON.stringify(discRecord.runId)}`);
+        expect(toolsEnabledPrompt).not.toContain("Do not call T3 thread or discussion tools.");
+
         // Full 128 public rounds exported with actual turn + 1 gaps preserved.
         expect(content).toContain("### Public Round 2\n");
         expect(content).toContain("### Public Round 4\n");

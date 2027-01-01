@@ -78,6 +78,7 @@ export interface DiscussionComposerProps {
   readonly priorRoundCount: number;
   readonly runtimeMode: RuntimeMode;
   readonly runtimeModeChoices: ReadonlyArray<RuntimeModeChoice>;
+  readonly t3Tools?: boolean | undefined;
   readonly onOpenOptions: () => void;
   readonly mentionMembers: ReadonlyArray<DiscussionComposerMentionMember>;
   readonly allMembers: DiscussionInput["participants"];
@@ -347,6 +348,13 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
           >
             {modeSummaryLabel}
           </Text>
+          {props.t3Tools ? (
+            <SymbolView
+              name="wrench.and.screwdriver"
+              size={12}
+              tintColorClassName="accent-primary"
+            />
+          ) : null}
           <SymbolView name="chevron.down" size={11} tintColorClassName="accent-icon-muted" />
         </Pressable>
 

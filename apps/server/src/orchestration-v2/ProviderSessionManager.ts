@@ -934,7 +934,8 @@ export const layerWithOptions = (
             const { subagent, toolsDisabled } = yield* projectionStore.getThread(threadId).pipe(
               Effect.map((thread) => ({
                 subagent: thread.lineage.relationshipToParent === "subagent",
-                toolsDisabled: thread.workflowRun?.discussion === true,
+                toolsDisabled:
+                  thread.workflowRun?.discussion === true && thread.toolOverrides?.t3Tools !== true,
               })),
               // A missing thread cannot establish whether the workflow allows T3 tools.
               Effect.orElseSucceed(() => ({ subagent: false, toolsDisabled: true })),

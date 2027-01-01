@@ -5574,6 +5574,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
       const turn = yield* agents.start(input);
       const shell = yield* orchestrator.getThreadShell(ThreadId.make(turn.threadId));
       assert.isTrue(shell?.workflowRun?.discussion);
+      assert.isUndefined(shell?.toolOverrides?.t3Tools);
       const refused = yield* agents
         .start({
           ...input,
@@ -5584,6 +5585,31 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent steps", (it) => {
         })
         .pipe(Effect.flip);
       assert.include(refused.reason, "structured output");
+
+      const toolsTurn = yield* agents.start({
+        ...input,
+        key: "run/tools-0/0",
+        origin: { runId: "run", workflow: DISCUSSION_WORKFLOW, step: "tools-0" },
+        t3Tools: true,
+      });
+      const toolsShell = yield* orchestrator.getThreadShell(ThreadId.make(toolsTurn.threadId));
+      assert.isTrue(toolsShell?.toolOverrides?.t3Tools);
+
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("stop-tools-turn"),
+        threadId: ThreadId.make(toolsTurn.threadId),
+      });
+      yield* agents.start({
+        ...input,
+        key: "run/tools-1/0",
+        origin: { runId: "run", workflow: DISCUSSION_WORKFLOW, step: "tools-1" },
+        launch: undefined,
+        thread: toolsTurn.threadId,
+        t3Tools: false,
+      });
+      const resetToolsShell = yield* orchestrator.getThreadShell(ThreadId.make(toolsTurn.threadId));
+      assert.isUndefined(resetToolsShell?.toolOverrides?.t3Tools);
     }).pipe(Effect.provide(layerWorkflowAgentThreads)),
   );
 

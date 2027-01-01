@@ -163,6 +163,7 @@ const discussionAudience = Schema.Struct({
   automatic: Schema.Boolean,
   autoSummarize: Schema.optionalKey(Schema.Union([Schema.Literal(true), NonNegativeInt])),
   runtimeMode: Schema.optionalKey(RuntimeMode),
+  t3Tools: Schema.optionalKey(Schema.Boolean),
   quotes: Schema.Array(TrimmedNonEmptyString),
 });
 export const DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS = 4;
