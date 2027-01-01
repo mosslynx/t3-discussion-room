@@ -22,6 +22,7 @@ import type { ResolvedSettingsScope } from "./settingsScope";
 export type SettingsPath =
   | "/settings/projects"
   | "/settings/general"
+  | "/settings/notifications"
   | "/settings/diagnostics"
   | "/settings/voice"
   | "/settings/appearance"
@@ -107,6 +108,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string | Msg
   "/settings/diagnostics": msg("Diagnostics"),
   "/settings/projects": msg("Projects"),
   "/settings/general": msg("General"),
+  "/settings/notifications": msg("Notifications"),
   "/settings/appearance": msg("Appearance"),
   "/settings/chat": msg("Chat"),
   "/settings/diffs": msg("Diffs & pull requests"),
@@ -152,6 +154,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
     headingHidden: true,
     paths: [
       "/settings/general",
+      "/settings/notifications",
       "/settings/appearance",
       "/settings/chat",
       "/settings/diffs",
@@ -881,26 +884,26 @@ const SETTINGS_SEARCH_ITEMS = [
   {
     id: "thread-notifications",
     title: msg("Thread notifications"),
-    to: "/settings/general",
+    to: "/settings/notifications",
     searchTerms: [msg("notification sound alert completion input approval desktop")],
   },
   {
     id: "notifications-only-when-needed",
     title: msg("Only when a thread needs you"),
-    to: "/settings/general",
+    to: "/settings/notifications",
     searchTerms: [msg("notification sound quiet completion finished approval input failure")],
   },
   {
     id: "host-request-notifications",
     title: msg("T3 Connect join requests"),
-    to: "/settings/general",
+    to: "/settings/notifications",
     desktopOnly: true,
     searchTerms: [msg("Notifications"), msg("Add machine")],
   },
   {
     id: "desktop-close-to-tray",
     title: msg("Close window to system tray"),
-    to: "/settings/general",
+    to: "/settings/notifications",
     desktopOnly: true,
     searchTerms: [
       msg("Notifications"),
@@ -910,7 +913,7 @@ const SETTINGS_SEARCH_ITEMS = [
   {
     id: "desktop-island-enabled",
     title: msg("Desktop Dynamic Island"),
-    to: "/settings/general",
+    to: "/settings/notifications",
     desktopOnly: true,
     searchTerms: [
       msg("Notifications"),
@@ -918,16 +921,26 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "desktop-island-motion-style",
+    title: msg("Island motion theme"),
+    to: "/settings/notifications",
+    desktopOnly: true,
+    searchTerms: [
+      msg("Notifications"),
+      msg("dynamic island motion theme style progress bar laser halo waveform telemetry animation"),
+    ],
+  },
+  {
     id: "desktop-island-idle-mode",
     title: msg("Island when idle"),
-    to: "/settings/general",
+    to: "/settings/notifications",
     desktopOnly: true,
     searchTerms: [msg("Notifications"), msg("dynamic island idle compact pill auto-hide")],
   },
   {
     id: "desktop-island-notify-completions",
     title: msg("Notify on completions & conclusions"),
-    to: "/settings/general",
+    to: "/settings/notifications",
     desktopOnly: true,
     searchTerms: [
       msg("Notifications"),
@@ -935,9 +948,16 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "desktop-island-sound-muted",
+    title: msg("Mute notification sound"),
+    to: "/settings/notifications",
+    desktopOnly: true,
+    searchTerms: [msg("Notifications"), msg("mute silence chime sound alert dynamic island")],
+  },
+  {
     id: "notification-sound-style",
     title: msg("Sound style"),
-    to: "/settings/general",
+    to: "/settings/notifications",
     desktopOnly: true,
     searchTerms: [
       msg("Notifications"),
@@ -947,7 +967,7 @@ const SETTINGS_SEARCH_ITEMS = [
   {
     id: "in-app-notifications",
     title: msg("In-app notifications"),
-    to: "/settings/general",
+    to: "/settings/notifications",
     searchTerms: [msg("notification toast popup completion input approval failure")],
   },
   {
@@ -1879,6 +1899,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/diagnostics": "environment",
   "/settings/projects": "project",
   "/settings/general": null,
+  "/settings/notifications": null,
   "/settings/voice": null,
   "/settings/appearance": null,
   "/settings/chat": null,

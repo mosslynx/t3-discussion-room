@@ -24,7 +24,7 @@ import type {
   DesktopIslandTarget,
 } from "@t3tools/contracts/ipc";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
-import type { DesktopIslandIdleMode } from "@t3tools/contracts/settings";
+import type { DesktopIslandIdleMode, DesktopIslandMotionStyle } from "@t3tools/contracts/settings";
 import type { WorkflowRun } from "@t3tools/contracts/workflow";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
@@ -45,6 +45,52 @@ const MAX_RECENT_TERMINAL_ITEMS_PER_PROJECT = 3;
 
 const STAGE_CONFIRMATION_PAUSE_PATTERN =
   /\b(?:paused?|confirm(?:ation)?|awaiting\s+(?:user|confirmation|approval)|stage\s+confirmation)\b|等待.*确认|待确认|请确认|暂停等待|进入下一阶段前暂停/i;
+
+const DISCUSSION_PROGRESS_PATTERNS = [
+  /(?:^|[\s(（·\-:])(?:(?:round|stage|step|pass|turn|phase)\s*|第\s*)(\d+)\s*\/\s*(\d+)(?:\s*(?:轮|阶段|步))?(?=$|[\s)）·\-:,，。])/i,
+  /(?:^|[\s(（·\-:])(\d+)\s*\/\s*(\d+)\s*(?:replied|replies|speakers|members|done|completed|steps|stages|rounds|位已回复|已回复|轮|阶段|步)(?=$|[\s)）·\-:,，。])/i,
+  /(?:^|[\s(（·\-:])(?:round|stage|step|pass|turn|phase)\s+(\d+)\s+of\s+(\d+)(?=$|[\s)）·\-:,，。])/i,
+] as const;
+
+function clampRunningProgressRatio(ratio: number): number {
+  return Math.min(0.96, Math.max(0.06, ratio));
+}
+
+function resolveDiscussionStartedAtMs(
+  run: Pick<WorkflowRun, "startedAt" | "updatedAt" | "progress">,
+  updatedAtMs: number,
+): number | null {
+  const stepStartedAt = run.progress?.step?.startedAt;
+  if (stepStartedAt) {
+    const parsed = Date.parse(stepStartedAt);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const runStartedAt = Date.parse(run.startedAt);
+  if (Number.isFinite(runStartedAt)) return runStartedAt;
+  return Number.isFinite(updatedAtMs) && updatedAtMs > 0 ? updatedAtMs : null;
+}
+
+function resolveDiscussionProgressRatio(run: Pick<WorkflowRun, "detail">): number | null {
+  const detail = run.detail;
+  if (!detail) return null;
+  for (const pattern of DISCUSSION_PROGRESS_PATTERNS) {
+    const match = pattern.exec(detail);
+    if (!match) continue;
+    const current = Number.parseInt(match[1] ?? "", 10);
+    const total = Number.parseInt(match[2] ?? "", 10);
+    if (
+      Number.isFinite(current) &&
+      Number.isFinite(total) &&
+      total > 0 &&
+      total <= 100 &&
+      current >= 0 &&
+      current <= total
+    ) {
+      return clampRunningProgressRatio(current / total);
+    }
+  }
+  return null;
+}
 
 export type DiscussionIslandPhase =
   | "running"
@@ -462,6 +508,8 @@ export function evaluateEnvironmentThreadsForIsland(
     const children = subagentsByParent.get(rawThread.id) ?? [];
     let runningChildren = 0;
     let attentionChildren = 0;
+    let completedChildren = 0;
+    let failedChildren = 0;
     const crossProjectTitles: string[] = [];
     const seenCrossProjects = new Set<string>();
     const seenChildIds = new Set<string>();
@@ -474,7 +522,17 @@ export function evaluateEnvironmentThreadsForIsland(
       const childStatus = resolveThreadListStatus(childShell);
       const childAttention = isAttentionListStatus(childStatus);
       const childRunning = isRunningListStatus(childStatus);
-      if (!childAttention && !childRunning) continue;
+      if (!childAttention && !childRunning) {
+        if (childStatus === "failed" || childShell.latestRun?.status === "failed") {
+          failedChildren += 1;
+        } else if (
+          child.raw.status === "completed" ||
+          (childStatus === "ready" && childShell.latestRun?.status === "completed")
+        ) {
+          completedChildren += 1;
+        }
+        continue;
+      }
       if (childAttention) attentionChildren += 1;
       else runningChildren += 1;
       if (child.raw.projectId !== rawThread.projectId || child.environmentId !== environmentId) {
@@ -498,6 +556,9 @@ export function evaluateEnvironmentThreadsForIsland(
       rawThread.runningSubagentCount ?? 0,
       pendingSubagentTaskCount,
     );
+    const activeSubagents = effectiveRunningSubagents + attentionChildren;
+    const totalSubagents = activeSubagents + completedChildren + failedChildren;
+    const completedSubagents = completedChildren;
     const subagentSummary = formatSubagentSummary({
       runningCount: effectiveRunningSubagents,
       attentionCount: attentionChildren,
@@ -645,6 +706,19 @@ export function evaluateEnvironmentThreadsForIsland(
     }
 
     if (itemStatus !== null) {
+      const rawStartedAtMs =
+        rawThread.activityRunStartedAt?.epochMilliseconds ??
+        rawThread.latestRunStartedAt?.epochMilliseconds ??
+        rawThread.latestRunRequestedAt?.epochMilliseconds ??
+        updatedAtMs;
+      const startedAtMs =
+        itemStatus === "running" && Number.isFinite(rawStartedAtMs) ? rawStartedAtMs : null;
+      const progressRatio =
+        itemStatus === "completed"
+          ? 1
+          : itemStatus === "running" && totalSubagents > 0
+            ? clampRunningProgressRatio(completedSubagents / totalSubagents)
+            : null;
       items.push({
         id: `thread:${environmentId}:${rawThread.id}`,
         target,
@@ -654,6 +728,8 @@ export function evaluateEnvironmentThreadsForIsland(
         statusLabel: threadStatusLabel(listStatus, rawThread, locale),
         progressDetail: resolveThreadProgressDetail(rawThread, listStatus, locale),
         subagentSummary,
+        progressRatio,
+        startedAtMs,
         updatedAtMs: itemUpdatedAtMs,
         needsUser: itemStatus === "attention",
       });
@@ -818,6 +894,14 @@ export function evaluateEnvironmentDiscussionsForIsland(
     }
 
     if (itemStatus !== null) {
+      const startedAtMs =
+        itemStatus === "running" ? resolveDiscussionStartedAtMs(run, updatedAtMs) : null;
+      const progressRatio =
+        itemStatus === "completed"
+          ? 1
+          : itemStatus === "running"
+            ? resolveDiscussionProgressRatio(run)
+            : null;
       items.push({
         id: `discussion:${environmentId}:${run.runId}`,
         target,
@@ -827,6 +911,8 @@ export function evaluateEnvironmentDiscussionsForIsland(
         statusLabel,
         progressDetail,
         subagentSummary: null,
+        progressRatio,
+        startedAtMs,
         updatedAtMs,
         needsUser: itemStatus === "attention",
       });
@@ -875,6 +961,7 @@ export function pickHighestPriorityTransition(
 export function buildDesktopIslandSnapshot(input: {
   readonly enabled: boolean;
   readonly idleMode: DesktopIslandIdleMode;
+  readonly motionStyle: DesktopIslandMotionStyle;
   readonly soundMuted: boolean;
   readonly locale: DesktopIslandLocale;
   readonly items: ReadonlyArray<DesktopIslandItem>;
@@ -882,7 +969,8 @@ export function buildDesktopIslandSnapshot(input: {
   readonly banner: DesktopIslandBanner | null;
   readonly nowMs: number;
 }): DesktopIslandSnapshot {
-  const { enabled, idleMode, soundMuted, locale, items, projectTitlesByKey, nowMs } = input;
+  const { enabled, idleMode, motionStyle, soundMuted, locale, items, projectTitlesByKey, nowMs } =
+    input;
   const activeBanner =
     input.banner !== null && input.banner.expiresAtMs > nowMs ? input.banner : null;
 
@@ -1020,6 +1108,7 @@ export function buildDesktopIslandSnapshot(input: {
   return {
     enabled,
     idleMode,
+    motionStyle,
     soundMuted,
     locale,
     runningProjectCount,
@@ -1069,6 +1158,8 @@ function sameIslandItem(left: DesktopIslandItem, right: DesktopIslandItem): bool
     left.statusLabel === right.statusLabel &&
     left.progressDetail === right.progressDetail &&
     left.subagentSummary === right.subagentSummary &&
+    left.progressRatio === right.progressRatio &&
+    left.startedAtMs === right.startedAtMs &&
     left.updatedAtMs === right.updatedAtMs &&
     left.needsUser === right.needsUser &&
     sameIslandTarget(left.target, right.target)
@@ -1084,6 +1175,7 @@ export function sameDesktopIslandSnapshot(
   if (
     left.enabled !== right.enabled ||
     left.idleMode !== right.idleMode ||
+    left.motionStyle !== right.motionStyle ||
     left.soundMuted !== right.soundMuted ||
     left.locale !== right.locale ||
     left.runningProjectCount !== right.runningProjectCount ||

@@ -1,6 +1,9 @@
 import {
   DesktopIslandActionSchema,
   type DesktopIslandAction,
+  type DesktopIslandDockEdge,
+  type DesktopIslandHorizontalAlign,
+  type DesktopIslandLayout,
   type DesktopIslandSnapshot,
 } from "@t3tools/contracts/ipc";
 import { DEFAULT_CLIENT_SETTINGS, type ClientSettings } from "@t3tools/contracts/settings";
@@ -21,13 +24,15 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import {
   ISLAND_ACTION_CHANNEL,
+  ISLAND_BEGIN_DRAG_CHANNEL,
   ISLAND_CONTEXT_MENU_CHANNEL,
   ISLAND_END_DRAG_CHANNEL,
-  ISLAND_MOVE_WINDOW_CHANNEL,
+  ISLAND_LAYOUT_CHANNEL,
   ISLAND_OVERLAY_ACTION_CHANNEL,
   ISLAND_RESET_POSITION_CHANNEL,
   ISLAND_SET_HIT_TEST_CHANNEL,
   ISLAND_SNAPSHOT_CHANNEL,
+  ISLAND_SURFACE_METRICS_CHANNEL,
 } from "../ipc/channels.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
@@ -38,11 +43,41 @@ import islandTemplate from "./island.html?raw";
 
 export const ISLAND_WINDOW_WIDTH = 420;
 export const ISLAND_WINDOW_HEIGHT = 480;
-export const ISLAND_TOP_MARGIN = 8;
-export const ISLAND_MAGNETIC_SNAP_X_THRESHOLD = 22;
-export const ISLAND_MAGNETIC_SNAP_Y_THRESHOLD = 36;
+export const ISLAND_TOP_MARGIN = 0;
+export const LEFT_RIGHT_DOCK_THRESHOLD = 20;
+export const TOP_DOCK_THRESHOLD = 18;
+export const TOP_CENTER_SNAP_THRESHOLD = 24;
+const ISLAND_DRAG_POLL_MS = 16;
+
+export interface IslandPillSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+export const DEFAULT_ISLAND_PILL_SIZE: IslandPillSize = {
+  width: 210,
+  height: 34,
+};
 
 export type IslandDisplayWorkArea = Pick<Electron.Rectangle, "x" | "y" | "width" | "height">;
+
+export interface ResolveIslandPlacementInput {
+  readonly rawPillX: number;
+  readonly rawPillY: number;
+  readonly pillSize: IslandPillSize;
+  readonly displays: ReadonlyArray<IslandDisplayWorkArea>;
+  readonly primaryWorkArea: IslandDisplayWorkArea;
+  readonly snapEdges: boolean;
+}
+
+export interface ResolvedIslandPlacement {
+  readonly x: number;
+  readonly y: number;
+  readonly dock: DesktopIslandDockEdge;
+  readonly hAlign: DesktopIslandHorizontalAlign;
+  readonly pillX: number;
+  readonly pillY: number;
+}
 
 const DEFAULT_WORK_AREA: IslandDisplayWorkArea = {
   x: 0,
@@ -51,18 +86,33 @@ const DEFAULT_WORK_AREA: IslandDisplayWorkArea = {
   height: 1080,
 };
 
-const DragPositionSchema = Schema.Struct({
-  x: Schema.Finite,
-  y: Schema.Finite,
+const SurfaceMetricsSchema = Schema.Struct({
+  width: Schema.Finite,
+  height: Schema.Finite,
 });
 
 const decodeIslandAction = Schema.decodeUnknownOption(DesktopIslandActionSchema);
-const decodeDragPosition = Schema.decodeUnknownOption(DragPositionSchema);
+const decodeSurfaceMetrics = Schema.decodeUnknownOption(SurfaceMetricsSchema);
 
 const { logWarning } = makeComponentLogger("desktop-island");
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
+}
+
+function clampPillSize(size: IslandPillSize): IslandPillSize {
+  return {
+    width: Math.round(clamp(size.width, 32, ISLAND_WINDOW_WIDTH)),
+    height: Math.round(clamp(size.height, 24, ISLAND_WINDOW_HEIGHT)),
+  };
+}
+
+function moveIslandWindow(target: Electron.BrowserWindow, x: number, y: number): void {
+  if (typeof target.setBounds === "function") {
+    target.setBounds({ x, y, width: ISLAND_WINDOW_WIDTH, height: ISLAND_WINDOW_HEIGHT }, false);
+  } else {
+    target.setPosition(x, y, false);
+  }
 }
 
 function pointToRectDistanceSquared(px: number, py: number, rect: IslandDisplayWorkArea): number {
@@ -73,14 +123,13 @@ function pointToRectDistanceSquared(px: number, py: number, rect: IslandDisplayW
   return dx * dx + dy * dy;
 }
 
-function findTargetDisplayWorkArea(
-  position: DesktopAppSettings.DesktopIslandPosition,
+function findClosestDisplayWorkArea(
+  anchorX: number,
+  anchorY: number,
   displays: ReadonlyArray<IslandDisplayWorkArea>,
   primaryWorkArea: IslandDisplayWorkArea,
 ): IslandDisplayWorkArea {
   if (displays.length === 0) return primaryWorkArea;
-  const anchorX = position.x + ISLAND_WINDOW_WIDTH / 2;
-  const anchorY = position.y + 24;
   let best = displays[0] ?? primaryWorkArea;
   let bestDistance = pointToRectDistanceSquared(anchorX, anchorY, best);
   for (const display of displays.slice(1)) {
@@ -93,52 +142,135 @@ function findTargetDisplayWorkArea(
   return best;
 }
 
-export function resolveDefaultIslandPosition(
-  primaryWorkArea: IslandDisplayWorkArea,
-): DesktopAppSettings.DesktopIslandPosition {
-  const x = Math.round(
-    primaryWorkArea.x + Math.max(0, primaryWorkArea.width - ISLAND_WINDOW_WIDTH) / 2,
-  );
-  const maxY = primaryWorkArea.y + Math.max(0, primaryWorkArea.height - ISLAND_WINDOW_HEIGHT);
-  const y = Math.min(primaryWorkArea.y + ISLAND_TOP_MARGIN, maxY);
-  return { x, y };
+export function pillOffsetInWindow(
+  hAlign: DesktopIslandHorizontalAlign,
+  pillWidth: number,
+): number {
+  if (hAlign === "left") return 0;
+  if (hAlign === "right") return Math.max(0, ISLAND_WINDOW_WIDTH - pillWidth);
+  return Math.round((ISLAND_WINDOW_WIDTH - pillWidth) / 2);
 }
 
-export function clampIslandPosition(
-  position: DesktopAppSettings.DesktopIslandPosition | null,
-  displays: ReadonlyArray<IslandDisplayWorkArea>,
-  primaryWorkArea: IslandDisplayWorkArea,
-): DesktopAppSettings.DesktopIslandPosition {
-  if (position === null) {
-    return resolveDefaultIslandPosition(primaryWorkArea);
+export function resolveIslandPlacement(
+  input: ResolveIslandPlacementInput,
+): ResolvedIslandPlacement {
+  const pillSize = clampPillSize(input.pillSize);
+  const target = findClosestDisplayWorkArea(
+    input.rawPillX + pillSize.width / 2,
+    input.rawPillY + 18,
+    input.displays,
+    input.primaryWorkArea,
+  );
+  let pillX = clamp(
+    Math.round(input.rawPillX),
+    target.x,
+    target.x + Math.max(0, target.width - pillSize.width),
+  );
+  let pillY = clamp(
+    Math.round(input.rawPillY),
+    target.y,
+    target.y + Math.max(0, target.height - pillSize.height),
+  );
+
+  if (input.snapEdges && pillX <= target.x + LEFT_RIGHT_DOCK_THRESHOLD) {
+    pillX = target.x;
+    return {
+      x: target.x,
+      y: pillY,
+      dock: "left",
+      hAlign: "left",
+      pillX,
+      pillY,
+    };
   }
-  const target = findTargetDisplayWorkArea(position, displays, primaryWorkArea);
-  const maxX = target.x + Math.max(0, target.width - ISLAND_WINDOW_WIDTH);
-  const maxY = target.y + Math.max(0, target.height - ISLAND_WINDOW_HEIGHT);
+
+  if (
+    input.snapEdges &&
+    pillX + pillSize.width >= target.x + target.width - LEFT_RIGHT_DOCK_THRESHOLD
+  ) {
+    pillX = target.x + Math.max(0, target.width - pillSize.width);
+    return {
+      x: target.x + Math.max(0, target.width - ISLAND_WINDOW_WIDTH),
+      y: pillY,
+      dock: "right",
+      hAlign: "right",
+      pillX,
+      pillY,
+    };
+  }
+
+  let dock: DesktopIslandDockEdge = "none";
+  if (input.snapEdges && pillY <= target.y + TOP_DOCK_THRESHOLD) {
+    pillY = target.y;
+    dock = "top";
+    const centerPillX = Math.round(target.x + Math.max(0, target.width - pillSize.width) / 2);
+    if (Math.abs(pillX - centerPillX) <= TOP_CENTER_SNAP_THRESHOLD) {
+      pillX = centerPillX;
+    }
+  }
+
+  const centerOffset = pillOffsetInWindow("center", pillSize.width);
+  let hAlign: DesktopIslandHorizontalAlign;
+  let winX: number;
+  if (pillX - centerOffset < target.x) {
+    hAlign = "left";
+    winX = pillX;
+  } else if (pillX - centerOffset + ISLAND_WINDOW_WIDTH > target.x + target.width) {
+    hAlign = "right";
+    winX = pillX + pillSize.width - ISLAND_WINDOW_WIDTH;
+  } else {
+    hAlign = "center";
+    winX = pillX - centerOffset;
+  }
+
   return {
-    x: Math.round(clamp(position.x, target.x, maxX)),
-    y: Math.round(clamp(position.y, target.y, maxY)),
+    x: winX,
+    y: pillY,
+    dock,
+    hAlign,
+    pillX,
+    pillY,
   };
 }
 
-export function snapAndClampIslandPosition(
-  position: DesktopAppSettings.DesktopIslandPosition,
+export function resolveDefaultIslandPlacement(
+  primaryWorkArea: IslandDisplayWorkArea,
+  pillSize: IslandPillSize = DEFAULT_ISLAND_PILL_SIZE,
+): ResolvedIslandPlacement {
+  const clampedPill = clampPillSize(pillSize);
+  const x = Math.round(
+    primaryWorkArea.x + Math.max(0, primaryWorkArea.width - ISLAND_WINDOW_WIDTH) / 2,
+  );
+  const y = primaryWorkArea.y + ISLAND_TOP_MARGIN;
+  return {
+    x,
+    y,
+    dock: "top",
+    hAlign: "center",
+    pillX: x + pillOffsetInWindow("center", clampedPill.width),
+    pillY: y,
+  };
+}
+
+export function resolvePersistedIslandPlacement(
+  position: DesktopAppSettings.DesktopIslandPosition | null,
+  pillSize: IslandPillSize,
   displays: ReadonlyArray<IslandDisplayWorkArea>,
   primaryWorkArea: IslandDisplayWorkArea,
-): DesktopAppSettings.DesktopIslandPosition {
-  const target = findTargetDisplayWorkArea(position, displays, primaryWorkArea);
-  const maxX = target.x + Math.max(0, target.width - ISLAND_WINDOW_WIDTH);
-  const maxY = target.y + Math.max(0, target.height - ISLAND_WINDOW_HEIGHT);
-  const clampedX = Math.round(clamp(position.x, target.x, maxX));
-  const clampedY = Math.round(clamp(position.y, target.y, maxY));
-  const topCenterX = Math.round(target.x + Math.max(0, target.width - ISLAND_WINDOW_WIDTH) / 2);
-  if (
-    Math.abs(clampedX - topCenterX) <= ISLAND_MAGNETIC_SNAP_X_THRESHOLD &&
-    clampedY <= target.y + ISLAND_MAGNETIC_SNAP_Y_THRESHOLD
-  ) {
-    return { x: topCenterX, y: clampedY };
+): ResolvedIslandPlacement {
+  if (position === null) {
+    return resolveDefaultIslandPlacement(primaryWorkArea, pillSize);
   }
-  return { x: clampedX, y: clampedY };
+  const clampedPill = clampPillSize(pillSize);
+  const savedAlign = position.hAlign ?? "center";
+  return resolveIslandPlacement({
+    rawPillX: position.x + pillOffsetInWindow(savedAlign, clampedPill.width),
+    rawPillY: position.y,
+    pillSize: clampedPill,
+    displays,
+    primaryWorkArea,
+    snapEdges: position.dock !== "none",
+  });
 }
 
 export function shouldShowIslandWindow(snapshot: DesktopIslandSnapshot): boolean {
@@ -196,6 +328,11 @@ function islandMenuLabels(locale: DesktopIslandSnapshot["locale"]) {
     return {
       openMain: "打开主窗口",
       muteSound: "提示音静音",
+      motionStyle: "动效风格",
+      motionLaser: "流光激光轨 (Laser)",
+      motionHalo: "全息流彩光环 (Halo)",
+      motionWaveform: "声波律动刻度 (Waveform)",
+      motionTelemetry: "赛博遥测扫描 (Telemetry)",
       idleCompact: "空闲时：保留迷你胶囊",
       idleAutoHide: "空闲时：自动隐藏",
       hideIsland: "隐藏灵动岛",
@@ -205,6 +342,11 @@ function islandMenuLabels(locale: DesktopIslandSnapshot["locale"]) {
   return {
     openMain: "Open T3 Code",
     muteSound: "Mute Notification Sound",
+    motionStyle: "Motion Style",
+    motionLaser: "Laser Rail",
+    motionHalo: "Conic Halo",
+    motionWaveform: "Live Waveform & Stages",
+    motionTelemetry: "Cyber Telemetry",
     idleCompact: "When idle: Compact pill",
     idleAutoHide: "When idle: Auto-hide",
     hideIsland: "Hide Dynamic Island",
@@ -218,11 +360,13 @@ export interface DesktopIslandPlatform {
     readonly displays: ReadonlyArray<IslandDisplayWorkArea>;
     readonly primary: IslandDisplayWorkArea;
   };
+  readonly getCursorScreenPoint: () => Electron.Point;
   readonly onDisplayChanged: (listener: () => void) => () => void;
   readonly popupMenu: (
     template: readonly Electron.MenuItemConstructorOptions[],
     window: Electron.BrowserWindow,
   ) => void;
+  readonly setDragInterval?: (listener: () => void, intervalMs: number) => () => void;
 }
 
 const defaultDesktopIslandPlatform: DesktopIslandPlatform = {
@@ -237,6 +381,13 @@ const defaultDesktopIslandPlatform: DesktopIslandPlatform = {
     },
   },
   readDisplayWorkAreas,
+  getCursorScreenPoint: () => {
+    try {
+      return Electron.screen.getCursorScreenPoint();
+    } catch {
+      return { x: 0, y: 0 };
+    }
+  },
   onDisplayChanged: (listener) => {
     if (typeof Electron.screen?.on !== "function") return () => {};
     Electron.screen.on("display-added", listener);
@@ -251,6 +402,13 @@ const defaultDesktopIslandPlatform: DesktopIslandPlatform = {
   popupMenu: (template, window) => {
     Electron.Menu.buildFromTemplate([...template]).popup({ window });
   },
+  setDragInterval: (listener, intervalMs) => {
+    // oxlint-disable-next-line effecttsgo/global-timers -- 16ms OS-cursor drag poll runs synchronously at the Electron IPC callback boundary.
+    const timer = setInterval(listener, intervalMs);
+    return () => {
+      clearInterval(timer);
+    };
+  },
 };
 
 export class DesktopIsland extends Context.Service<
@@ -260,8 +418,19 @@ export class DesktopIsland extends Context.Service<
     readonly configure: (settings: ClientSettings) => Effect.Effect<void>;
     readonly publishSnapshot: (snapshot: DesktopIslandSnapshot) => Effect.Effect<void>;
     readonly toggleFromTray: Effect.Effect<void>;
+    readonly resetPosition?: Effect.Effect<void>;
   }
 >()("@t3tools/desktop/window/DesktopIsland") {}
+
+interface ActiveIslandDrag {
+  readonly startCursor: Electron.Point;
+  readonly startPillX: number;
+  readonly startPillY: number;
+  readonly pillSize: IslandPillSize;
+  lastX: number;
+  lastY: number;
+  stopInterval: () => void;
+}
 
 /** @public */
 export const make = Effect.fn("desktop.island.make")(function* (
@@ -279,6 +448,9 @@ export const make = Effect.fn("desktop.island.make")(function* (
   const runPromise = Effect.runPromiseWith(context);
   const windowMutex = yield* Semaphore.make(1);
 
+  const startDragInterval =
+    platform.setDragInterval ?? defaultDesktopIslandPlatform.setDragInterval!;
+
   const hookedMainWindows = new WeakSet<Electron.BrowserWindow>();
   let islandWindow: Electron.BrowserWindow | null = null;
   let islandPageLoaded = false;
@@ -287,6 +459,22 @@ export const make = Effect.fn("desktop.island.make")(function* (
   let islandVisible = false;
   let detachScreenListeners: (() => void) | null = null;
   let handleToggleFromTray: Effect.Effect<void> = Effect.void;
+  let pillSize: IslandPillSize = DEFAULT_ISLAND_PILL_SIZE;
+  let currentLayout: DesktopIslandLayout = { dock: "top", hAlign: "center" };
+  let activeDrag: ActiveIslandDrag | null = null;
+
+  const stopActiveDrag = () => {
+    if (activeDrag === null) return;
+    const stop = activeDrag.stopInterval;
+    activeDrag = null;
+    stop();
+  };
+
+  const pushLayoutToOverlay = (target: Electron.BrowserWindow, layout: DesktopIslandLayout) => {
+    currentLayout = layout;
+    if (target.isDestroyed() || !islandPageLoaded) return;
+    target.webContents.send(ISLAND_LAYOUT_CHANNEL, layout);
+  };
 
   const syncBackgroundThrottling = Effect.gen(function* () {
     const main = yield* electronWindow.main;
@@ -307,6 +495,7 @@ export const make = Effect.fn("desktop.island.make")(function* (
   };
 
   const hideWindow = Effect.sync(() => {
+    stopActiveDrag();
     islandVisible = false;
     if (islandWindow === null || islandWindow.isDestroyed()) return;
     hitTestInteractive = false;
@@ -315,6 +504,7 @@ export const make = Effect.fn("desktop.island.make")(function* (
   });
 
   const destroyWindow = Effect.sync(() => {
+    stopActiveDrag();
     const current = islandWindow;
     islandWindow = null;
     islandPageLoaded = false;
@@ -372,11 +562,17 @@ export const make = Effect.fn("desktop.island.make")(function* (
   });
 
   const repositionFromPersistedSettings = Effect.gen(function* () {
-    if (islandWindow === null || islandWindow.isDestroyed()) return;
+    if (islandWindow === null || islandWindow.isDestroyed() || activeDrag !== null) return;
     const settings = yield* appSettings.get;
     const { displays, primary } = platform.readDisplayWorkAreas();
-    const pos = clampIslandPosition(settings.islandPosition, displays, primary);
-    islandWindow.setPosition(pos.x, pos.y, false);
+    const placement = resolvePersistedIslandPlacement(
+      settings.islandPosition,
+      pillSize,
+      displays,
+      primary,
+    );
+    moveIslandWindow(islandWindow, placement.x, placement.y);
+    pushLayoutToOverlay(islandWindow, { dock: placement.dock, hAlign: placement.hAlign });
   });
 
   const hookMainWindowClose = Effect.gen(function* () {
@@ -412,11 +608,17 @@ export const make = Effect.fn("desktop.island.make")(function* (
     }
     const persisted = yield* appSettings.get;
     const { displays, primary } = platform.readDisplayWorkAreas();
-    const initialPosition = clampIslandPosition(persisted.islandPosition, displays, primary);
+    const initialPlacement = resolvePersistedIslandPlacement(
+      persisted.islandPosition,
+      pillSize,
+      displays,
+      primary,
+    );
+    currentLayout = { dock: initialPlacement.dock, hAlign: initialPlacement.hAlign };
     const created = yield* electronWindow.create(
       {
-        x: initialPosition.x,
-        y: initialPosition.y,
+        x: initialPlacement.x,
+        y: initialPlacement.y,
         width: ISLAND_WINDOW_WIDTH,
         height: ISLAND_WINDOW_HEIGHT,
         transparent: true,
@@ -460,11 +662,13 @@ export const make = Effect.fn("desktop.island.make")(function* (
     created.webContents.once("did-finish-load", () => {
       if (islandWindow !== created || created.isDestroyed()) return;
       islandPageLoaded = true;
+      created.webContents.send(ISLAND_LAYOUT_CHANNEL, currentLayout);
       pushLatestSnapshotToOverlay(created);
       void runPromise(syncTrayMenu);
     });
     created.once("closed", () => {
       if (islandWindow === created) {
+        stopActiveDrag();
         islandWindow = null;
         islandPageLoaded = false;
         hitTestInteractive = false;
@@ -484,6 +688,29 @@ export const make = Effect.fn("desktop.island.make")(function* (
     event.sender === islandWindow.webContents &&
     event.senderFrame === islandWindow.webContents.mainFrame;
 
+  const applyDragStep = (drag: ActiveIslandDrag): ResolvedIslandPlacement | null => {
+    if (islandWindow === null || islandWindow.isDestroyed()) return null;
+    const cursor = platform.getCursorScreenPoint();
+    const { displays, primary } = platform.readDisplayWorkAreas();
+    const placement = resolveIslandPlacement({
+      rawPillX: drag.startPillX + (cursor.x - drag.startCursor.x),
+      rawPillY: drag.startPillY + (cursor.y - drag.startCursor.y),
+      pillSize: drag.pillSize,
+      displays,
+      primaryWorkArea: primary,
+      snapEdges: true,
+    });
+    if (placement.x !== drag.lastX || placement.y !== drag.lastY) {
+      drag.lastX = placement.x;
+      drag.lastY = placement.y;
+      moveIslandWindow(islandWindow, placement.x, placement.y);
+    }
+    if (placement.dock !== currentLayout.dock || placement.hAlign !== currentLayout.hAlign) {
+      pushLayoutToOverlay(islandWindow, { dock: placement.dock, hAlign: placement.hAlign });
+    }
+    return placement;
+  };
+
   const onOverlayAction = (event: Electron.IpcMainEvent, raw: unknown) => {
     if (!isIslandSender(event)) return;
     const decoded = decodeIslandAction(raw);
@@ -499,35 +726,60 @@ export const make = Effect.fn("desktop.island.make")(function* (
 
   const onSetHitTest = (event: Electron.IpcMainEvent, interactive: unknown) => {
     if (!isIslandSender(event) || typeof interactive !== "boolean") return;
+    if (activeDrag !== null && !interactive) return;
     setHitTest(interactive);
   };
 
-  const onMoveWindow = (event: Electron.IpcMainEvent, raw: unknown) => {
-    if (!isIslandSender(event) || islandWindow === null || islandWindow.isDestroyed()) return;
-    const decoded = decodeDragPosition(raw);
+  const onSurfaceMetrics = (event: Electron.IpcMainEvent, raw: unknown) => {
+    if (!isIslandSender(event)) return;
+    const decoded = decodeSurfaceMetrics(raw);
     if (Option.isNone(decoded)) return;
-    const { displays, primary } = platform.readDisplayWorkAreas();
-    const nextPos = snapAndClampIslandPosition(
-      { x: Math.round(decoded.value.x), y: Math.round(decoded.value.y) },
-      displays,
-      primary,
-    );
-    islandWindow.setPosition(nextPos.x, nextPos.y, false);
+    pillSize = clampPillSize(decoded.value);
   };
 
-  const onEndDrag = (event: Electron.IpcMainEvent, raw: unknown) => {
+  const onBeginDrag = (event: Electron.IpcMainEvent) => {
     if (!isIslandSender(event) || islandWindow === null || islandWindow.isDestroyed()) return;
-    const decoded = decodeDragPosition(raw);
-    if (Option.isNone(decoded)) return;
-    const { displays, primary } = platform.readDisplayWorkAreas();
-    const nextPos = snapAndClampIslandPosition(
-      { x: Math.round(decoded.value.x), y: Math.round(decoded.value.y) },
-      displays,
-      primary,
-    );
-    islandWindow.setPosition(nextPos.x, nextPos.y, false);
+    stopActiveDrag();
+    const startCursor = platform.getCursorScreenPoint();
+    const [rawWinX, rawWinY] = islandWindow.getPosition();
+    const startWinX = rawWinX ?? 0;
+    const startWinY = rawWinY ?? 0;
+    const drag: ActiveIslandDrag = {
+      startCursor,
+      startPillX: startWinX + pillOffsetInWindow(currentLayout.hAlign, pillSize.width),
+      startPillY: startWinY,
+      pillSize,
+      lastX: startWinX,
+      lastY: startWinY,
+      stopInterval: () => {},
+    };
+    activeDrag = drag;
+    setHitTest(true);
+    drag.stopInterval = startDragInterval(() => {
+      if (activeDrag !== drag) return;
+      if (islandWindow === null || islandWindow.isDestroyed()) {
+        stopActiveDrag();
+        return;
+      }
+      applyDragStep(drag);
+    }, ISLAND_DRAG_POLL_MS);
+  };
+
+  const onEndDrag = (event: Electron.IpcMainEvent) => {
+    if (!isIslandSender(event) || islandWindow === null || islandWindow.isDestroyed()) return;
+    const drag = activeDrag;
+    if (drag === null) return;
+    stopActiveDrag();
+    const placement = applyDragStep(drag);
+    if (placement === null) return;
+    const persistedPosition: DesktopAppSettings.DesktopIslandPosition = {
+      x: placement.x,
+      y: placement.y,
+      dock: placement.dock,
+      hAlign: placement.hAlign,
+    };
     void runPromise(
-      appSettings.setIslandPosition(nextPos).pipe(
+      appSettings.setIslandPosition(persistedPosition).pipe(
         Effect.asVoid,
         Effect.catch((error) =>
           logWarning("failed to persist Dynamic Island position", { message: error.message }),
@@ -536,21 +788,32 @@ export const make = Effect.fn("desktop.island.make")(function* (
     );
   };
 
-  const onResetPosition = (event: Electron.IpcMainEvent) => {
-    if (!isIslandSender(event)) return;
+  const performResetPosition = Effect.gen(function* () {
+    stopActiveDrag();
     const { primary } = platform.readDisplayWorkAreas();
-    const defaultPos = resolveDefaultIslandPosition(primary);
+    const defaultPlacement = resolveDefaultIslandPlacement(primary, pillSize);
+    const nextLayout: DesktopIslandLayout = {
+      dock: defaultPlacement.dock,
+      hAlign: defaultPlacement.hAlign,
+    };
+    currentLayout = nextLayout;
     if (islandWindow !== null && !islandWindow.isDestroyed()) {
-      islandWindow.setPosition(defaultPos.x, defaultPos.y, false);
+      moveIslandWindow(islandWindow, defaultPlacement.x, defaultPlacement.y);
+      if (islandPageLoaded) {
+        islandWindow.webContents.send(ISLAND_LAYOUT_CHANNEL, nextLayout);
+      }
     }
-    void runPromise(
-      appSettings.setIslandPosition(null).pipe(
-        Effect.asVoid,
-        Effect.catch((error) =>
-          logWarning("failed to reset Dynamic Island position", { message: error.message }),
-        ),
+    yield* appSettings.setIslandPosition(null).pipe(
+      Effect.asVoid,
+      Effect.catch((error) =>
+        logWarning("failed to reset Dynamic Island position", { message: error.message }),
       ),
     );
+  });
+
+  const onResetPosition = (event: Electron.IpcMainEvent) => {
+    if (!isIslandSender(event)) return;
+    void runPromise(performResetPosition);
   };
 
   const onShowContextMenu = (event: Electron.IpcMainEvent) => {
@@ -560,6 +823,7 @@ export const make = Effect.fn("desktop.island.make")(function* (
     const labels = islandMenuLabels(locale);
     const soundMuted = snapshot?.soundMuted ?? false;
     const idleMode = snapshot?.idleMode ?? "compact";
+    const motionStyle = snapshot?.motionStyle ?? "laser";
     const template: Electron.MenuItemConstructorOptions[] = [
       {
         label: labels.openMain,
@@ -574,6 +838,51 @@ export const make = Effect.fn("desktop.island.make")(function* (
         click: () => {
           void runPromise(handleOverlayAction({ type: "toggle-mute" }));
         },
+      },
+      {
+        label: labels.motionStyle,
+        submenu: [
+          {
+            label: labels.motionLaser,
+            type: "radio",
+            checked: motionStyle === "laser",
+            click: () => {
+              void runPromise(
+                handleOverlayAction({ type: "set-motion-style", motionStyle: "laser" }),
+              );
+            },
+          },
+          {
+            label: labels.motionHalo,
+            type: "radio",
+            checked: motionStyle === "halo",
+            click: () => {
+              void runPromise(
+                handleOverlayAction({ type: "set-motion-style", motionStyle: "halo" }),
+              );
+            },
+          },
+          {
+            label: labels.motionWaveform,
+            type: "radio",
+            checked: motionStyle === "waveform",
+            click: () => {
+              void runPromise(
+                handleOverlayAction({ type: "set-motion-style", motionStyle: "waveform" }),
+              );
+            },
+          },
+          {
+            label: labels.motionTelemetry,
+            type: "radio",
+            checked: motionStyle === "telemetry",
+            click: () => {
+              void runPromise(
+                handleOverlayAction({ type: "set-motion-style", motionStyle: "telemetry" }),
+              );
+            },
+          },
+        ],
       },
       { type: "separator" },
       {
@@ -628,16 +937,19 @@ export const make = Effect.fn("desktop.island.make")(function* (
   const attachListeners = Effect.sync(() => {
     platform.ipcMain.on(ISLAND_OVERLAY_ACTION_CHANNEL, onOverlayAction);
     platform.ipcMain.on(ISLAND_SET_HIT_TEST_CHANNEL, onSetHitTest);
-    platform.ipcMain.on(ISLAND_MOVE_WINDOW_CHANNEL, onMoveWindow);
+    platform.ipcMain.on(ISLAND_SURFACE_METRICS_CHANNEL, onSurfaceMetrics);
+    platform.ipcMain.on(ISLAND_BEGIN_DRAG_CHANNEL, onBeginDrag);
     platform.ipcMain.on(ISLAND_END_DRAG_CHANNEL, onEndDrag);
     platform.ipcMain.on(ISLAND_RESET_POSITION_CHANNEL, onResetPosition);
     platform.ipcMain.on(ISLAND_CONTEXT_MENU_CHANNEL, onShowContextMenu);
   });
 
   const detachListeners = Effect.sync(() => {
+    stopActiveDrag();
     platform.ipcMain.removeListener(ISLAND_OVERLAY_ACTION_CHANNEL, onOverlayAction);
     platform.ipcMain.removeListener(ISLAND_SET_HIT_TEST_CHANNEL, onSetHitTest);
-    platform.ipcMain.removeListener(ISLAND_MOVE_WINDOW_CHANNEL, onMoveWindow);
+    platform.ipcMain.removeListener(ISLAND_SURFACE_METRICS_CHANNEL, onSurfaceMetrics);
+    platform.ipcMain.removeListener(ISLAND_BEGIN_DRAG_CHANNEL, onBeginDrag);
     platform.ipcMain.removeListener(ISLAND_END_DRAG_CHANNEL, onEndDrag);
     platform.ipcMain.removeListener(ISLAND_RESET_POSITION_CHANNEL, onResetPosition);
     platform.ipcMain.removeListener(ISLAND_CONTEXT_MENU_CHANNEL, onShowContextMenu);
@@ -748,6 +1060,7 @@ export const make = Effect.fn("desktop.island.make")(function* (
           ...lastSnapshot,
           enabled: settings.desktopIslandEnabled,
           idleMode: settings.desktopIslandIdleMode,
+          motionStyle: settings.desktopIslandMotionStyle,
           soundMuted: settings.desktopIslandSoundMuted,
         });
         return;
@@ -759,6 +1072,7 @@ export const make = Effect.fn("desktop.island.make")(function* (
     }),
     publishSnapshot,
     toggleFromTray,
+    resetPosition: performResetPosition,
   });
 });
 

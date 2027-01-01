@@ -15,3 +15,15 @@ export const publishIslandSnapshot = DesktopIpc.makeIpcMethod({
     yield* island.publishSnapshot(snapshot);
   }),
 });
+
+export const resetIslandPosition = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.ISLAND_MAIN_RESET_POSITION_CHANNEL,
+  payload: Schema.Undefined,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.island.resetPosition")(function* () {
+    const island = yield* DesktopIsland.DesktopIsland;
+    if (island.resetPosition) {
+      yield* island.resetPosition;
+    }
+  }),
+});

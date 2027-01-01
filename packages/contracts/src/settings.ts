@@ -302,6 +302,9 @@ export type NotificationMode = typeof NotificationMode.Type;
 export const DesktopIslandIdleMode = Schema.Literals(["compact", "auto-hide"]);
 export type DesktopIslandIdleMode = typeof DesktopIslandIdleMode.Type;
 
+export const DesktopIslandMotionStyle = Schema.Literals(["laser", "halo", "waveform", "telemetry"]);
+export type DesktopIslandMotionStyle = typeof DesktopIslandMotionStyle.Type;
+
 export const NotificationSoundStyle = Schema.Literals(["apple", "classic"]);
 export type NotificationSoundStyle = typeof NotificationSoundStyle.Type;
 
@@ -549,6 +552,9 @@ export const ClientSettingsSchema = Schema.Struct({
   desktopIslandEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   desktopIslandIdleMode: DesktopIslandIdleMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("compact" as const)),
+  ),
+  desktopIslandMotionStyle: DesktopIslandMotionStyle.pipe(
+    Schema.withDecodingDefault(Effect.succeed("laser" as const)),
   ),
   desktopIslandSoundMuted: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   desktopIslandNotifyCompletions: Schema.Boolean.pipe(

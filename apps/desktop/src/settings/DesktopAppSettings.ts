@@ -1,4 +1,6 @@
 import {
+  DesktopIslandDockEdge,
+  DesktopIslandHorizontalAlign,
   DesktopServerExposureModeSchema,
   DesktopUpdateChannelSchema,
   type DesktopServerExposureMode,
@@ -74,6 +76,8 @@ export type DesktopWindowBounds = typeof DesktopWindowBoundsSchema.Type;
 export const DesktopIslandPositionSchema = Schema.Struct({
   x: Schema.Int,
   y: Schema.Int,
+  dock: Schema.optionalKey(DesktopIslandDockEdge),
+  hAlign: Schema.optionalKey(DesktopIslandHorizontalAlign),
 });
 export type DesktopIslandPosition = typeof DesktopIslandPositionSchema.Type;
 export const DEFAULT_MAIN_WINDOW_SIZE = {
@@ -105,15 +109,15 @@ const DesktopWindowBoundsDocument = Schema.Struct({
   height: Schema.Number,
 });
 
+const optionalReadableKey = <S extends Schema.Top>(schema: S) =>
+  Schema.optionalKey(schema.pipe(Schema.catchDecoding(() => Effect.succeedNone)));
+
 const DesktopIslandPositionDocument = Schema.Struct({
   x: Schema.Number,
   y: Schema.Number,
+  dock: optionalReadableKey(DesktopIslandDockEdge),
+  hAlign: optionalReadableKey(DesktopIslandHorizontalAlign),
 });
-
-// A value this build cannot read drops only its own key, so the rest of the file
-// still loads and is written back instead of every setting resetting to defaults.
-const optionalReadableKey = <S extends Schema.Top>(schema: S) =>
-  Schema.optionalKey(schema.pipe(Schema.catchDecoding(() => Effect.succeedNone)));
 
 const DesktopSettingsDocument = Schema.Struct({
   customFrontend: optionalReadableKey(CustomFrontend),
@@ -675,6 +679,8 @@ export const make = Effect.gen(function* () {
       yield* Effect.annotateCurrentSpan({
         x: position?.x ?? null,
         y: position?.y ?? null,
+        dock: position?.dock ?? null,
+        hAlign: position?.hAlign ?? null,
       });
 
       return yield* persist((settings) => setIslandPosition(settings, position));

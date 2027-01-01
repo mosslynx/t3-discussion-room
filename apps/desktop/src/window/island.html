@@ -4,43 +4,44 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:"
     />
     <title>T3 Code Dynamic Island</title>
     <style>
       :root {
-        --bg: rgba(10, 11, 15, 0.95);
-        --border: rgba(255, 255, 255, 0.12);
-        --border-strong: rgba(255, 255, 255, 0.2);
-        --specular: inset 0 1px 0 rgba(255, 255, 255, 0.15);
-        --shadow: 0 14px 34px -8px rgba(0, 0, 0, 0.62), 0 4px 12px rgba(0, 0, 0, 0.38);
+        --bg-obsidian: linear-gradient(180deg, #12151f 0%, #090b10 100%);
+        --border: rgba(255, 255, 255, 0.13);
+        --border-strong: rgba(255, 255, 255, 0.24);
+        --specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+        --shadow: 0 14px 32px -8px rgba(0, 0, 0, 0.68), 0 4px 12px rgba(0, 0, 0, 0.42);
         --text-primary: #f5f7fa;
-        --text-secondary: #9ba3b0;
-        --text-tertiary: #b7c0cd;
-        --card-bg: rgba(255, 255, 255, 0.04);
+        --text-secondary: #98a2b3;
+        --text-tertiary: #bac4d4;
+        --card-bg: rgba(255, 255, 255, 0.042);
         --card-bg-hover: rgba(255, 255, 255, 0.085);
-        --card-border: rgba(255, 255, 255, 0.065);
-        --card-border-hover: rgba(255, 255, 255, 0.15);
+        --card-border: rgba(255, 255, 255, 0.075);
+        --card-border-hover: rgba(255, 255, 255, 0.17);
         --sky: #38bdf8;
         --sky-text: #7dd3fc;
         --sky-bg: rgba(56, 189, 248, 0.15);
-        --sky-border: rgba(56, 189, 248, 0.3);
+        --sky-border: rgba(56, 189, 248, 0.32);
         --amber: #ff9f0a;
-        --amber-text: #ffb84d;
+        --amber-text: #ffc05c;
         --amber-bg: rgba(255, 159, 10, 0.17);
-        --amber-border: rgba(255, 159, 10, 0.36);
+        --amber-border: rgba(255, 159, 10, 0.38);
         --emerald: #30d158;
-        --emerald-text: #4ce270;
+        --emerald-text: #52e577;
         --emerald-bg: rgba(48, 209, 88, 0.16);
-        --emerald-border: rgba(48, 209, 88, 0.32);
+        --emerald-border: rgba(48, 209, 88, 0.34);
         --coral: #ff453a;
         --coral-text: #ff6961;
         --coral-bg: rgba(255, 69, 58, 0.16);
-        --coral-border: rgba(255, 69, 58, 0.34);
+        --coral-border: rgba(255, 69, 58, 0.35);
         --indigo-text: #a5b4fc;
-        --indigo-bg: rgba(129, 140, 248, 0.16);
+        --indigo-bg: rgba(129, 140, 248, 0.17);
         --slate-text: #cbd5e1;
         --slate-bg: rgba(148, 163, 184, 0.15);
+        --morph-ease: cubic-bezier(0.22, 1, 0.36, 1);
       }
 
       * {
@@ -71,27 +72,38 @@
         display: flex;
         justify-content: center;
         align-items: flex-start;
-        padding-top: 8px;
+        padding: 0;
         pointer-events: none;
+      }
+
+      #stage[data-halign="left"] {
+        justify-content: flex-start;
+      }
+
+      #stage[data-halign="center"] {
+        justify-content: center;
+      }
+
+      #stage[data-halign="right"] {
+        justify-content: flex-end;
       }
 
       #island-surface {
         position: relative;
         pointer-events: auto;
-        background: var(--bg);
-        backdrop-filter: blur(24px) saturate(180%);
-        -webkit-backdrop-filter: blur(24px) saturate(180%);
+        background: var(--bg-obsidian);
         border: 1px solid var(--border);
         box-shadow: var(--specular), var(--shadow);
         color: var(--text-primary);
         overflow: hidden;
         transform: translateZ(0);
+        will-change: width, height, border-radius;
         transition:
-          width 220ms cubic-bezier(0.22, 1, 0.36, 1),
-          border-radius 220ms cubic-bezier(0.22, 1, 0.36, 1),
-          opacity 160ms ease,
-          transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
-          border-color 180ms ease;
+          width 230ms var(--morph-ease),
+          height 230ms var(--morph-ease),
+          border-radius 230ms var(--morph-ease),
+          border-color 180ms ease,
+          opacity 150ms ease;
       }
 
       #island-surface[data-empty="true"] {
@@ -100,59 +112,195 @@
       }
 
       #island-surface.is-dragging {
-        cursor: grabbing;
+        cursor: grabbing !important;
         border-color: var(--border-strong);
       }
 
-      #island-surface[data-mode="idle"] {
-        height: 28px;
-        width: auto;
-        max-width: 280px;
-        border-radius: 999px;
-        padding: 0 12px;
-        display: flex;
-        align-items: center;
+      #island-surface[data-active-mode="idle"],
+      #island-surface[data-active-mode="compact"],
+      #island-surface[data-active-mode="side"],
+      #island-surface[data-active-mode="banner"] {
         cursor: pointer;
       }
 
-      #island-surface[data-mode="compact"] {
-        height: 34px;
-        width: auto;
-        max-width: 372px;
-        border-radius: 999px;
-        padding: 0 13px;
-        display: flex;
-        align-items: center;
-        cursor: pointer;
+      /* State border tints */
+      #island-surface[data-running="true"][data-motion="laser"] {
+        border-color: rgba(56, 189, 248, 0.3);
       }
 
-      #island-surface[data-mode="compact"][data-attention="true"] {
-        border-color: rgba(255, 159, 10, 0.32);
+      #island-surface[data-running="true"][data-motion="waveform"] {
+        border-color: rgba(45, 212, 191, 0.28);
       }
 
-      #island-surface[data-mode="banner"] {
-        width: 364px;
-        border-radius: 20px;
-        padding: 11px 13px;
-        cursor: pointer;
+      #island-surface[data-running="true"][data-motion="telemetry"] {
+        border-color: rgba(52, 211, 153, 0.28);
+        background:
+          repeating-linear-gradient(
+            90deg,
+            rgba(255, 255, 255, 0.012) 0px,
+            rgba(255, 255, 255, 0.012) 1px,
+            transparent 1px,
+            transparent 3px
+          ),
+          linear-gradient(180deg, #101620 0%, #090d13 100%);
       }
 
-      #island-surface[data-mode="banner"][data-tone="completion"] {
-        border-color: var(--emerald-border);
+      #island-surface[data-attention="true"] {
+        border-color: rgba(255, 159, 10, 0.42) !important;
       }
 
-      #island-surface[data-mode="banner"][data-tone="attention"] {
-        border-color: var(--amber-border);
+      #island-surface[data-active-mode="banner"][data-tone="completion"] {
+        border-color: var(--emerald-border) !important;
       }
 
-      #island-surface[data-mode="banner"][data-tone="error"] {
-        border-color: var(--coral-border);
+      #island-surface[data-active-mode="banner"][data-tone="error"] {
+        border-color: var(--coral-border) !important;
       }
 
-      #island-surface[data-mode="expanded"] {
-        width: 376px;
-        border-radius: 22px;
-        padding: 12px;
+      /* Native Flush Edge Docking */
+      #island-surface[data-dock="top"] {
+        border-top-width: 0;
+        border-top-left-radius: 0 !important;
+        border-top-right-radius: 0 !important;
+      }
+
+      #island-surface[data-dock="left"] {
+        border-left-width: 0;
+        border-top-left-radius: 0 !important;
+        border-bottom-left-radius: 0 !important;
+      }
+
+      #island-surface[data-dock="right"] {
+        border-right-width: 0;
+        border-top-right-radius: 0 !important;
+        border-bottom-right-radius: 0 !important;
+      }
+
+      /* Scheme B: Conic Iridescent Halo Perimeter Layer (GPU rotate only, 0 paint!) */
+      .halo-ring-wrap {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 220ms ease;
+        z-index: 0;
+        overflow: hidden;
+        border-radius: inherit;
+      }
+
+      #island-surface[data-motion="halo"][data-running="true"] .halo-ring-wrap,
+      #island-surface[data-motion="halo"][data-attention="true"] .halo-ring-wrap {
+        opacity: 1;
+      }
+
+      #island-surface[data-motion="halo"][data-running="true"],
+      #island-surface[data-motion="halo"][data-attention="true"] {
+        border-color: transparent !important;
+      }
+
+      .halo-spinner {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        width: 780px;
+        height: 780px;
+        margin-left: -390px;
+        margin-top: -390px;
+        background: conic-gradient(
+          from 0deg,
+          #38bdf8 0deg,
+          #818cf8 72deg,
+          #c084fc 144deg,
+          #f472b6 216deg,
+          #2dd4bf 288deg,
+          #38bdf8 360deg
+        );
+        animation: haloSpin 3.6s linear infinite;
+        animation-play-state: paused;
+        will-change: transform;
+      }
+
+      #island-surface[data-attention="true"] .halo-spinner {
+        background: conic-gradient(
+          from 0deg,
+          #f59e0b 0deg,
+          #fde047 110deg,
+          #fb923c 230deg,
+          #f59e0b 360deg
+        );
+      }
+
+      #island-surface[data-motion="halo"][data-running="true"] .halo-spinner,
+      #island-surface[data-motion="halo"][data-attention="true"] .halo-spinner {
+        animation-play-state: running;
+      }
+
+      .halo-inner-plate {
+        position: absolute;
+        inset: 1.75px;
+        background: #0a0c12;
+        border-radius: inherit;
+      }
+
+      #island-surface[data-dock="top"] .halo-inner-plate {
+        top: 0;
+        border-top-left-radius: 0;
+        border-top-right-radius: 0;
+      }
+
+      #island-surface[data-dock="left"] .halo-inner-plate {
+        left: 0;
+        border-top-left-radius: 0;
+        border-bottom-left-radius: 0;
+      }
+
+      #island-surface[data-dock="right"] .halo-inner-plate {
+        right: 0;
+        border-top-right-radius: 0;
+        border-bottom-right-radius: 0;
+      }
+
+      /* Scheme D: Diagonal Specular Sheen Sweep */
+      .telemetry-sheen {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        z-index: 1;
+        opacity: 0;
+        overflow: hidden;
+      }
+
+      #island-surface[data-motion="telemetry"][data-running="true"]:not(
+          [data-active-mode="expanded"]
+        )
+        .telemetry-sheen {
+        opacity: 1;
+      }
+
+      .telemetry-sheen::after {
+        content: "";
+        position: absolute;
+        top: -20%;
+        bottom: -20%;
+        left: 0;
+        width: 46%;
+        background: linear-gradient(
+          90deg,
+          transparent 0%,
+          rgba(56, 189, 248, 0.09) 45%,
+          rgba(52, 211, 153, 0.14) 52%,
+          transparent 100%
+        );
+        transform: translate3d(-160%, 0, 0) skewX(-20deg);
+        animation: sheenSweep 2.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+        animation-play-state: paused;
+      }
+
+      #island-surface[data-motion="telemetry"][data-running="true"]:not(
+          [data-active-mode="expanded"]
+        )
+        .telemetry-sheen::after {
+        animation-play-state: running;
       }
 
       button {
@@ -170,36 +318,52 @@
         outline-offset: 1px;
       }
 
-      .view {
-        display: none;
+      /* Layered Zero-Reflow Views */
+      .view-layer {
+        position: absolute;
+        top: 0;
+        left: 0;
+        z-index: 2;
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+        transform: scale(0.96);
+        transform-origin: top center;
+        transition:
+          opacity 170ms ease,
+          transform 220ms var(--morph-ease),
+          visibility 0ms linear 180ms;
       }
 
-      #island-surface[data-mode="idle"] .view-idle {
-        display: flex;
+      #stage[data-halign="left"] .view-layer {
+        transform-origin: top left;
+      }
+
+      #stage[data-halign="right"] .view-layer {
+        left: auto;
+        right: 0;
+        transform-origin: top right;
+      }
+
+      .view-layer.is-active {
+        opacity: 1;
+        visibility: visible;
+        pointer-events: auto;
+        transform: scale(1);
+        transition:
+          opacity 180ms ease 25ms,
+          transform 230ms var(--morph-ease),
+          visibility 0ms linear 0ms;
+      }
+
+      /* Mode 1: Idle Horizontal Mini-Pill */
+      .view-idle {
+        height: 30px;
+        padding: 0 13px;
+        display: inline-flex;
         align-items: center;
         gap: 7px;
-        min-width: 0;
-      }
-
-      #island-surface[data-mode="compact"] .view-compact {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        min-width: 0;
-        width: 100%;
-      }
-
-      #island-surface[data-mode="banner"] .view-banner {
-        display: flex;
-        align-items: flex-start;
-        gap: 10px;
-        min-width: 0;
-      }
-
-      #island-surface[data-mode="expanded"] .view-expanded {
-        display: flex;
-        flex-direction: column;
-        min-width: 0;
+        white-space: nowrap;
       }
 
       .monogram {
@@ -225,17 +389,11 @@
         font-size: 12px;
         font-weight: 500;
         color: #d6dde8;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
       }
 
       .idle-recent {
         font-size: 11.5px;
         color: var(--text-secondary);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
       }
 
       .muted-badge {
@@ -250,57 +408,176 @@
         display: none;
       }
 
-      .compact-indicator {
+      /* Mode 2: Compact Horizontal Running / Attention Pill */
+      .view-compact {
+        height: 38px;
+        max-width: 392px;
+        padding: 0 13px 2px;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        white-space: nowrap;
+      }
+
+      .compact-lead {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+      }
+
+      /* Scheme A Lead: Dual-Ring Orbital Radar */
+      .radar-badge {
+        position: relative;
+        width: 22px;
+        height: 22px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .radar-ring {
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        border: 1.6px solid rgba(56, 189, 248, 0.22);
+        border-top-color: #38bdf8;
+        border-right-color: #818cf8;
+        animation: haloSpin 1.5s linear infinite;
+      }
+
+      #island-surface[data-attention="true"] .radar-ring {
+        border-color: rgba(255, 159, 10, 0.24);
+        border-top-color: #ff9f0a;
+        border-right-color: #ffd60a;
+      }
+
+      .radar-count {
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--text-primary);
+      }
+
+      /* Scheme B Lead: Aurora Orb Pill */
+      .halo-pill-badge {
+        height: 21px;
+        padding: 0 8px;
+        border-radius: 999px;
+        background: rgba(129, 140, 248, 0.16);
+        border: 1px solid rgba(168, 85, 247, 0.35);
         display: inline-flex;
         align-items: center;
         gap: 5px;
-        flex: none;
+        font-size: 11px;
+        font-weight: 700;
+        color: #e9d5ff;
       }
 
-      .indicator-pill {
+      .halo-orb {
+        width: 6.5px;
+        height: 6.5px;
+        border-radius: 999px;
+        background: linear-gradient(135deg, #38bdf8, #c084fc, #f472b6);
+        box-shadow: 0 0 6px rgba(192, 132, 252, 0.8);
+      }
+
+      /* Scheme C Lead: 5-Bar Live Waveform Equalizer */
+      .waveform-eq {
         display: inline-flex;
         align-items: center;
-        gap: 4px;
-        height: 20px;
-        padding: 0 7px;
+        gap: 2px;
+        height: 16px;
+      }
+
+      .wf-bar {
+        width: 2.5px;
+        height: 13px;
         border-radius: 999px;
+        background: linear-gradient(180deg, #38bdf8 0%, #34d399 100%);
+        transform: scaleY(0.35);
+        animation: wfBounce 0.92s ease-in-out infinite;
+        will-change: transform;
+      }
+
+      .wf-bar:nth-child(2) {
+        animation-duration: 0.78s;
+        animation-delay: -0.22s;
+      }
+      .wf-bar:nth-child(3) {
+        animation-duration: 1.06s;
+        animation-delay: -0.45s;
+      }
+      .wf-bar:nth-child(4) {
+        animation-duration: 0.84s;
+        animation-delay: -0.15s;
+      }
+      .wf-bar:nth-child(5) {
+        animation-duration: 0.98s;
+        animation-delay: -0.35s;
+      }
+
+      #island-surface[data-attention="true"] .wf-bar {
+        background: linear-gradient(180deg, #fbbf24 0%, #f97316 100%);
+      }
+
+      .wf-count {
+        height: 19px;
+        min-width: 19px;
+        padding: 0 5px;
+        border-radius: 999px;
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid rgba(56, 189, 248, 0.28);
         font-size: 11px;
-        font-weight: 600;
-        line-height: 1;
+        font-weight: 700;
+        color: #7dd3fc;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
       }
 
-      .indicator-pill.is-attention {
-        background: var(--amber-bg);
-        border: 1px solid var(--amber-border);
-        color: var(--amber-text);
+      /* Scheme D Lead: 3x2 Micro-LED Telemetry Matrix */
+      .led-matrix-badge {
+        height: 22px;
+        padding: 0 7px;
+        border-radius: 7px;
+        background: rgba(16, 185, 129, 0.1);
+        border: 1px solid rgba(52, 211, 153, 0.28);
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
       }
 
-      .indicator-pill.is-running {
-        background: var(--sky-bg);
-        border: 1px solid var(--sky-border);
-        color: var(--sky-text);
+      .led-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 3.5px);
+        grid-template-rows: repeat(2, 3.5px);
+        gap: 2px;
       }
 
-      .status-dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 999px;
-        flex: none;
+      .led-cell {
+        width: 3.5px;
+        height: 3.5px;
+        border-radius: 1px;
+        background: #34d399;
+        animation: ledPulse 1.2s ease-in-out infinite;
       }
 
-      .status-dot.is-sky {
-        background: var(--sky);
-        box-shadow: 0 0 0 2.5px rgba(56, 189, 248, 0.22);
+      .led-cell:nth-child(2) {
+        animation-delay: 0.18s;
+        background: #38bdf8;
       }
-
-      .status-dot.is-amber {
-        background: var(--amber);
-        box-shadow: 0 0 0 2.5px rgba(255, 159, 10, 0.22);
+      .led-cell:nth-child(3) {
+        animation-delay: 0.36s;
       }
-
-      .status-dot.is-idle {
-        background: #9ba3b0;
-        box-shadow: 0 0 0 2.5px rgba(155, 163, 176, 0.18);
+      .led-cell:nth-child(4) {
+        animation-delay: 0.18s;
+      }
+      .led-cell:nth-child(5) {
+        animation-delay: 0.36s;
+        background: #38bdf8;
+      }
+      .led-cell:nth-child(6) {
+        animation-delay: 0.54s;
       }
 
       .compact-copy {
@@ -308,7 +585,7 @@
         align-items: center;
         gap: 5px;
         min-width: 0;
-        flex: 1;
+        max-width: 220px;
         overflow: hidden;
       }
 
@@ -316,11 +593,8 @@
         font-size: 12.5px;
         font-weight: 600;
         color: var(--text-primary);
-        white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        flex-shrink: 1;
-        min-width: 0;
       }
 
       .compact-sep {
@@ -332,18 +606,231 @@
       .compact-sub {
         font-size: 12px;
         color: var(--text-secondary);
-        white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        flex-shrink: 2;
-        min-width: 0;
       }
 
-      .compact-chevron {
-        color: rgba(255, 255, 255, 0.42);
+      .compact-tail {
         display: inline-flex;
         align-items: center;
+        gap: 6px;
         flex: none;
+      }
+
+      .pct-chip {
+        height: 19px;
+        padding: 0 6px;
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 700;
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid rgba(56, 189, 248, 0.28);
+        color: #7dd3fc;
+        display: inline-flex;
+        align-items: center;
+      }
+
+      .mono-clock {
+        height: 19px;
+        padding: 0 6px;
+        border-radius: 5px;
+        font-family: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
+        font-size: 10.5px;
+        font-weight: 700;
+        background: rgba(52, 211, 153, 0.11);
+        border: 1px solid rgba(52, 211, 153, 0.26);
+        color: #5eead4;
+        display: inline-flex;
+        align-items: center;
+      }
+
+      /* Inline mini progress widgets in Compact Pill */
+      .mini-aurora-track {
+        width: 42px;
+        height: 5px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.12);
+        overflow: hidden;
+        position: relative;
+      }
+
+      .mini-aurora-fill {
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #818cf8, #c084fc, #38bdf8, #2dd4bf);
+        transform-origin: left center;
+      }
+
+      .mini-aurora-fill.is-indeterminate {
+        width: 55%;
+        animation: cometSlide 1.35s ease-in-out infinite;
+      }
+
+      .mini-segments {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 3px 5px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+      }
+
+      .mini-seg {
+        width: 8px;
+        height: 3.5px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.16);
+        overflow: hidden;
+        position: relative;
+      }
+
+      .mini-seg.is-lit {
+        background: linear-gradient(90deg, #38bdf8, #2dd4bf);
+        box-shadow: 0 0 5px rgba(56, 189, 248, 0.45);
+      }
+
+      .mini-seg.is-wave {
+        animation: segWave 1.4s ease-in-out infinite;
+      }
+
+      /* Bottom Rim Progress Rail on Compact Pill (Laser & Telemetry) */
+      .compact-bottom-rail {
+        position: absolute;
+        left: 10px;
+        right: 10px;
+        bottom: 0;
+        height: 2.5px;
+        background: rgba(255, 255, 255, 0.08);
+        border-radius: 999px;
+        overflow: hidden;
+        pointer-events: none;
+      }
+
+      #island-surface[data-motion="halo"] .compact-bottom-rail,
+      #island-surface[data-motion="waveform"] .compact-bottom-rail {
+        display: none;
+      }
+
+      .rail-fill {
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(90deg, #6366f1 0%, #38bdf8 70%, #e0f2fe 100%);
+        transform-origin: left center;
+      }
+
+      #island-surface[data-motion="telemetry"] .rail-fill {
+        background: linear-gradient(90deg, #10b981 0%, #2dd4bf 75%, #ccfbf1 100%);
+      }
+
+      .rail-fill.is-indeterminate {
+        width: 44%;
+        animation: cometSlide 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+      }
+
+      /* Mode 2B: Vertical Side-Edge Strip (`data-dock="left" | "right"` when collapsed!) */
+      .view-side {
+        width: 38px;
+        min-height: 138px;
+        padding: 11px 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: space-between;
+        gap: 9px;
+      }
+
+      .side-top-badge {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 5px;
+      }
+
+      .side-count-orb {
+        width: 22px;
+        height: 22px;
+        border-radius: 999px;
+        background: var(--sky-bg);
+        border: 1px solid var(--sky-border);
+        color: var(--sky-text);
+        font-size: 11px;
+        font-weight: 700;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      #island-surface[data-attention="true"] .side-count-orb {
+        background: var(--amber-bg);
+        border-color: var(--amber-border);
+        color: var(--amber-text);
+      }
+
+      #island-surface[data-running="false"][data-attention="false"] .side-count-orb {
+        background: rgba(255, 255, 255, 0.07);
+        border-color: rgba(255, 255, 255, 0.15);
+        color: var(--text-secondary);
+      }
+
+      .side-vertical-label {
+        writing-mode: vertical-rl;
+        text-orientation: upright;
+        font-size: 11.5px;
+        font-weight: 600;
+        letter-spacing: 2px;
+        color: #e2e8f0;
+        line-height: 1;
+      }
+
+      .side-mini-eq {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        height: 10px;
+      }
+
+      .side-spine-rail {
+        position: absolute;
+        top: 12px;
+        bottom: 12px;
+        width: 2.5px;
+        background: rgba(255, 255, 255, 0.08);
+        border-radius: 999px;
+        overflow: hidden;
+      }
+
+      #island-surface[data-dock="left"] .side-spine-rail {
+        right: 2px;
+      }
+
+      #island-surface[data-dock="right"] .side-spine-rail {
+        left: 2px;
+      }
+
+      .side-spine-fill {
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 0;
+        height: 45%;
+        border-radius: 999px;
+        background: linear-gradient(180deg, #6366f1, #38bdf8, #5eead4);
+        animation: verticalComet 1.6s ease-in-out infinite;
+      }
+
+      #island-surface[data-running="false"] .side-spine-fill {
+        display: none;
+      }
+
+      /* Mode 3: Event Pop-Out Banner */
+      .view-banner {
+        width: 368px;
+        padding: 11px 13px;
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
       }
 
       .banner-icon {
@@ -450,18 +937,33 @@
         word-break: break-word;
       }
 
+      /* Mode 4: Expanded Multi-Project Live Board (Fixed 376px -> 352px inner so ZERO text reflow!) */
+      .view-expanded {
+        width: 376px;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+      }
+
       .board-header {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
         padding-bottom: 10px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
         cursor: grab;
+        position: relative;
       }
 
-      .board-header:active {
-        cursor: grabbing;
+      #island-surface[data-running="true"][data-motion="laser"] .board-header::after {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: -1px;
+        height: 1.5px;
+        background: linear-gradient(90deg, transparent, #38bdf8, #818cf8, transparent);
       }
 
       .board-header-left {
@@ -470,6 +972,27 @@
         gap: 8px;
         min-width: 0;
         flex: 1;
+      }
+
+      .status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        flex: none;
+      }
+
+      .status-dot.is-sky {
+        background: var(--sky);
+        box-shadow: 0 0 0 2.5px rgba(56, 189, 248, 0.22);
+      }
+
+      .status-dot.is-amber {
+        background: var(--amber);
+        box-shadow: 0 0 0 2.5px rgba(255, 159, 10, 0.22);
+      }
+
+      .status-dot.is-idle {
+        background: #98a2b3;
       }
 
       .board-summary {
@@ -496,7 +1019,7 @@
         align-items: center;
         justify-content: center;
         color: var(--text-secondary);
-        background: rgba(255, 255, 255, 0.04);
+        background: rgba(255, 255, 255, 0.045);
         border: 1px solid transparent;
         transition:
           background-color 140ms ease,
@@ -524,18 +1047,13 @@
       .inline-banner {
         margin-top: 9px;
         padding: 8px 10px;
-        border-radius: 13px;
+        border-radius: 12px;
         background: rgba(255, 255, 255, 0.05);
         border: 1px solid rgba(255, 255, 255, 0.1);
         display: flex;
         align-items: center;
         gap: 8px;
         cursor: pointer;
-        transition: background-color 140ms ease;
-      }
-
-      .inline-banner:hover {
-        background: rgba(255, 255, 255, 0.09);
       }
 
       .inline-banner[hidden] {
@@ -545,11 +1063,9 @@
       .inline-banner.is-completion {
         border-color: var(--emerald-border);
       }
-
       .inline-banner.is-attention {
         border-color: var(--amber-border);
       }
-
       .inline-banner.is-error {
         border-color: var(--coral-border);
       }
@@ -562,7 +1078,6 @@
       .inline-banner-title {
         font-size: 12px;
         font-weight: 600;
-        color: var(--text-primary);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -579,7 +1094,7 @@
 
       .groups-scroll {
         margin-top: 9px;
-        max-height: 370px;
+        max-height: 356px;
         overflow-y: auto;
         overflow-x: hidden;
         display: flex;
@@ -591,18 +1106,9 @@
       .groups-scroll::-webkit-scrollbar {
         width: 4px;
       }
-
-      .groups-scroll::-webkit-scrollbar-track {
-        background: transparent;
-      }
-
       .groups-scroll::-webkit-scrollbar-thumb {
         background: rgba(255, 255, 255, 0.16);
         border-radius: 999px;
-      }
-
-      .groups-scroll::-webkit-scrollbar-thumb:hover {
-        background: rgba(255, 255, 255, 0.28);
       }
 
       .project-group {
@@ -631,7 +1137,6 @@
         color: var(--text-secondary);
         display: inline-flex;
         align-items: center;
-        flex: none;
       }
 
       .project-title {
@@ -647,7 +1152,6 @@
         display: inline-flex;
         align-items: center;
         gap: 4px;
-        flex: none;
       }
 
       .count-chip {
@@ -658,7 +1162,6 @@
         font-weight: 600;
         display: inline-flex;
         align-items: center;
-        line-height: 1;
       }
 
       .count-chip.is-running {
@@ -674,10 +1177,11 @@
       .project-items {
         display: flex;
         flex-direction: column;
-        gap: 5px;
+        gap: 6px;
       }
 
       .item-card {
+        position: relative;
         width: 100%;
         text-align: left;
         border-radius: 13px;
@@ -686,7 +1190,8 @@
         border: 1px solid var(--card-border);
         display: flex;
         flex-direction: column;
-        gap: 4px;
+        gap: 5px;
+        overflow: hidden;
         transition:
           background-color 140ms ease,
           border-color 140ms ease;
@@ -698,13 +1203,29 @@
       }
 
       .item-card.is-attention {
-        border-color: rgba(255, 159, 10, 0.28);
+        border-color: rgba(255, 159, 10, 0.3);
         background: rgba(255, 159, 10, 0.055);
       }
 
-      .item-card.is-attention:hover {
-        background: rgba(255, 159, 10, 0.105);
-        border-color: rgba(255, 159, 10, 0.44);
+      #island-surface[data-motion="halo"] .item-card.is-running::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        top: 6px;
+        bottom: 6px;
+        width: 2.5px;
+        border-radius: 999px;
+        background: linear-gradient(180deg, #38bdf8, #a855f7, #2dd4bf);
+      }
+
+      #island-surface[data-motion="telemetry"] .item-card.is-running::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        width: 2px;
+        background: linear-gradient(180deg, #34d399, #38bdf8);
       }
 
       .item-top {
@@ -761,28 +1282,24 @@
         background: var(--amber-bg);
         color: var(--amber-text);
       }
-
       .status-pill.is-running {
         background: var(--sky-bg);
         color: var(--sky-text);
       }
-
       .status-pill.is-completed {
         background: var(--emerald-bg);
         color: var(--emerald-text);
       }
-
       .status-pill.is-failed {
         background: var(--coral-bg);
         color: var(--coral-text);
       }
-
       .status-pill.is-idle {
         background: rgba(255, 255, 255, 0.08);
         color: var(--text-secondary);
       }
 
-      .item-progress {
+      .item-progress-copy {
         font-size: 11.5px;
         color: var(--text-tertiary);
         line-height: 1.4;
@@ -796,10 +1313,128 @@
       .item-subagent {
         font-size: 11px;
         color: #93a8c4;
-        line-height: 1.35;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+
+      /* Card Live Execution Progress Bar (Adapts cleanly across all 4 Motion Styles!) */
+      .card-meter {
+        margin-top: 2px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .card-meter-meta {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 10.5px;
+        color: var(--text-secondary);
+      }
+
+      .card-meter-label {
+        font-weight: 600;
+        color: #93c5fd;
+      }
+
+      #island-surface[data-motion="halo"] .card-meter-label {
+        color: #d8b4fe;
+      }
+      #island-surface[data-motion="waveform"] .card-meter-label {
+        color: #5eead4;
+      }
+      #island-surface[data-motion="telemetry"] .card-meter-label {
+        color: #6ee7b7;
+        font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+      }
+
+      .card-meter-clock {
+        font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+        color: var(--text-secondary);
+      }
+
+      .card-track {
+        position: relative;
+        height: 4.5px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.085);
+        overflow: hidden;
+      }
+
+      .card-track-fill {
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #6366f1 0%, #38bdf8 80%, #e0f2fe 100%);
+        transform-origin: left center;
+      }
+
+      #island-surface[data-motion="halo"] .card-track-fill {
+        background: linear-gradient(90deg, #818cf8 0%, #c084fc 48%, #38bdf8 85%, #2dd4bf 100%);
+      }
+
+      #island-surface[data-motion="telemetry"] .card-track {
+        height: 5.5px;
+        border-radius: 3px;
+        background:
+          repeating-linear-gradient(
+            90deg,
+            rgba(255, 255, 255, 0.14) 0px,
+            rgba(255, 255, 255, 0.14) 1px,
+            transparent 1px,
+            transparent 10%
+          ),
+          rgba(255, 255, 255, 0.06);
+      }
+
+      #island-surface[data-motion="telemetry"] .card-track-fill {
+        border-radius: 2px;
+        background:
+          repeating-linear-gradient(
+            -45deg,
+            rgba(255, 255, 255, 0.18) 0px,
+            rgba(255, 255, 255, 0.18) 4px,
+            transparent 4px,
+            transparent 8px
+          ),
+          linear-gradient(90deg, #10b981, #2dd4bf, #38bdf8);
+      }
+
+      .card-track-fill.is-indeterminate {
+        width: 42%;
+        animation: cometSlide 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+      }
+
+      .card-track-fill.is-completed {
+        background: linear-gradient(90deg, #22c55e, #4ade80) !important;
+      }
+
+      .card-track-fill.is-attention {
+        background: linear-gradient(90deg, #f59e0b, #fbbf24) !important;
+      }
+
+      /* Scheme C Card: 6-Segment Milestone Stage Rail */
+      .card-seg-row {
+        display: grid;
+        grid-template-columns: repeat(6, 1fr);
+        gap: 4px;
+      }
+
+      .card-seg {
+        height: 4.5px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.1);
+      }
+
+      .card-seg.is-lit {
+        background: linear-gradient(90deg, #38bdf8, #34d399);
+        box-shadow: 0 0 6px rgba(52, 211, 153, 0.32);
+      }
+
+      .card-seg.is-wave {
+        animation: segWave 1.45s ease-in-out infinite;
       }
 
       .empty-board {
@@ -824,12 +1459,74 @@
         font-size: 11.5px;
         font-weight: 500;
         color: var(--text-primary);
-        flex: none;
-        transition: background-color 140ms ease;
       }
 
-      .empty-open-btn:hover {
-        background: rgba(255, 255, 255, 0.17);
+      @keyframes haloSpin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      @keyframes sheenSweep {
+        0% {
+          transform: translate3d(-150%, 0, 0) skewX(-20deg);
+        }
+        100% {
+          transform: translate3d(340%, 0, 0) skewX(-20deg);
+        }
+      }
+
+      @keyframes cometSlide {
+        0% {
+          transform: translate3d(-105%, 0, 0);
+        }
+        100% {
+          transform: translate3d(245%, 0, 0);
+        }
+      }
+
+      @keyframes verticalComet {
+        0% {
+          transform: translate3d(0, -110%, 0);
+        }
+        100% {
+          transform: translate3d(0, 235%, 0);
+        }
+      }
+
+      @keyframes wfBounce {
+        0%,
+        100% {
+          transform: scaleY(0.32);
+        }
+        50% {
+          transform: scaleY(1);
+        }
+      }
+
+      @keyframes ledPulse {
+        0%,
+        100% {
+          opacity: 0.28;
+        }
+        50% {
+          opacity: 1;
+        }
+      }
+
+      @keyframes segWave {
+        0%,
+        100% {
+          background: rgba(255, 255, 255, 0.12);
+        }
+        50% {
+          background: #38bdf8;
+        }
+      }
+
+      /* Pause all continuous animations when idle (0% GPU!) */
+      #island-surface[data-running="false"][data-attention="false"] * {
+        animation-play-state: paused !important;
       }
 
       @media (prefers-reduced-motion: reduce) {
@@ -837,32 +1534,69 @@
         *::before,
         *::after {
           transition: none !important;
+          animation: none !important;
         }
       }
     </style>
   </head>
   <body>
-    <div id="stage">
-      <div id="island-surface" data-mode="idle" data-empty="true">
-        <div class="view view-idle" id="view-idle">
+    <div id="stage" data-halign="center">
+      <div
+        id="island-surface"
+        data-active-mode="idle"
+        data-dock="top"
+        data-motion="laser"
+        data-running="false"
+        data-attention="false"
+        data-empty="true"
+      >
+        <div class="halo-ring-wrap" aria-hidden="true">
+          <div class="halo-spinner"></div>
+          <div class="halo-inner-plate"></div>
+        </div>
+        <div class="telemetry-sheen" aria-hidden="true"></div>
+
+        <!-- Layer 1: Idle Mini-Pill -->
+        <div class="view-layer view-idle" id="view-idle">
           <span class="monogram" aria-hidden="true"><span class="monogram-dot"></span></span>
           <span class="idle-label" id="idle-label"></span>
           <span class="idle-recent" id="idle-recent" hidden></span>
           <span class="muted-badge" id="idle-muted" hidden aria-hidden="true"></span>
         </div>
 
-        <div class="view view-compact" id="view-compact">
-          <div class="compact-indicator" id="compact-indicator"></div>
+        <!-- Layer 2A: Compact Horizontal Pill -->
+        <div class="view-layer view-compact" id="view-compact">
+          <div class="compact-lead" id="compact-lead"></div>
           <div class="compact-copy">
             <span class="compact-headline" id="compact-headline"></span>
             <span class="compact-sep" id="compact-sep" hidden>·</span>
             <span class="compact-sub" id="compact-sub" hidden></span>
           </div>
+          <div class="compact-tail" id="compact-tail"></div>
           <span class="muted-badge" id="compact-muted" hidden aria-hidden="true"></span>
-          <span class="compact-chevron" id="compact-chevron" aria-hidden="true"></span>
+          <div class="compact-bottom-rail" id="compact-bottom-rail">
+            <div class="rail-fill is-indeterminate" id="compact-rail-fill"></div>
+          </div>
         </div>
 
-        <div class="view view-banner" id="view-banner">
+        <!-- Layer 2B: Vertical Side-Edge Strip (Left / Right Edge Dock!) -->
+        <div class="view-layer view-side" id="view-side">
+          <div class="side-top-badge">
+            <span class="side-count-orb" id="side-count-orb">0</span>
+            <div class="side-mini-eq" id="side-mini-eq">
+              <span class="wf-bar"></span>
+              <span class="wf-bar"></span>
+              <span class="wf-bar"></span>
+            </div>
+          </div>
+          <span class="side-vertical-label" id="side-vertical-label">空闲</span>
+          <div class="side-spine-rail" aria-hidden="true">
+            <div class="side-spine-fill"></div>
+          </div>
+        </div>
+
+        <!-- Layer 3: Event Pop-Out Banner -->
+        <div class="view-layer view-banner" id="view-banner">
           <div class="banner-icon" id="banner-icon" aria-hidden="true"></div>
           <div class="banner-body">
             <div class="banner-top">
@@ -877,7 +1611,8 @@
           </div>
         </div>
 
-        <div class="view view-expanded" id="view-expanded">
+        <!-- Layer 4: Expanded Multi-Project Live Board -->
+        <div class="view-layer view-expanded" id="view-expanded">
           <div class="board-header" id="board-header">
             <div class="board-header-left">
               <span class="status-dot is-idle" id="board-dot" aria-hidden="true"></span>
@@ -920,10 +1655,33 @@
 
     <script>
       (() => {
-        const api = window.islandPreload;
-        if (!api) return;
+        if (!window.islandPreload) {
+          let snapCb = null;
+          let layoutCb = null;
+          window.islandPreload = {
+            onSnapshot: (fn) => {
+              snapCb = fn;
+              return () => {};
+            },
+            onLayout: (fn) => {
+              layoutCb = fn;
+              return () => {};
+            },
+            sendAction: () => {},
+            setHitTest: () => {},
+            beginDrag: () => {},
+            endDrag: () => {},
+            reportSurfaceMetrics: () => {},
+            resetPosition: () => {},
+            showContextMenu: () => {},
+          };
+          window.__pushSnapshot = (s) => snapCb && snapCb(s);
+          window.__setLayout = (l) => layoutCb && layoutCb(l);
+        }
 
-        const DRAG_THRESHOLD_PX = 5;
+        const api = window.islandPreload;
+        const HIT_HALO_PX = 10;
+        const DRAG_THRESHOLD_PX = 4;
         const LEAVE_GRACE_MS = 140;
 
         const ICONS = {
@@ -939,8 +1697,6 @@
             '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
           folder:
             '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
-          attentionSmall:
-            '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
           bannerCompletion:
             '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
           bannerAttention:
@@ -949,22 +1705,38 @@
             '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
         };
 
+        const stageEl = document.getElementById("stage");
         const surface = document.getElementById("island-surface");
+        const views = {
+          idle: document.getElementById("view-idle"),
+          compact: document.getElementById("view-compact"),
+          side: document.getElementById("view-side"),
+          banner: document.getElementById("view-banner"),
+          expanded: document.getElementById("view-expanded"),
+        };
+
         const idleLabelEl = document.getElementById("idle-label");
         const idleRecentEl = document.getElementById("idle-recent");
         const idleMutedEl = document.getElementById("idle-muted");
-        const compactIndicatorEl = document.getElementById("compact-indicator");
+        const compactLeadEl = document.getElementById("compact-lead");
         const compactHeadlineEl = document.getElementById("compact-headline");
         const compactSepEl = document.getElementById("compact-sep");
         const compactSubEl = document.getElementById("compact-sub");
+        const compactTailEl = document.getElementById("compact-tail");
         const compactMutedEl = document.getElementById("compact-muted");
-        const compactChevronEl = document.getElementById("compact-chevron");
+        const compactRailFillEl = document.getElementById("compact-rail-fill");
+
+        const sideCountOrbEl = document.getElementById("side-count-orb");
+        const sideMiniEqEl = document.getElementById("side-mini-eq");
+        const sideVerticalLabelEl = document.getElementById("side-vertical-label");
+
         const bannerIconEl = document.getElementById("banner-icon");
         const bannerChipEl = document.getElementById("banner-chip");
         const bannerExpandBtn = document.getElementById("banner-expand");
         const bannerDismissBtn = document.getElementById("banner-dismiss");
         const bannerTitleEl = document.getElementById("banner-title");
         const bannerDetailEl = document.getElementById("banner-detail");
+
         const boardDotEl = document.getElementById("board-dot");
         const boardSummaryEl = document.getElementById("board-summary");
         const btnMute = document.getElementById("btn-mute");
@@ -978,7 +1750,6 @@
 
         idleMutedEl.innerHTML = ICONS.muted;
         compactMutedEl.innerHTML = ICONS.muted;
-        compactChevronEl.innerHTML = ICONS.chevronDown;
         bannerExpandBtn.innerHTML = ICONS.chevronDown;
         bannerDismissBtn.innerHTML = ICONS.close;
         inlineBannerDismissBtn.innerHTML = ICONS.close;
@@ -986,6 +1757,7 @@
         btnOpen.innerHTML = ICONS.open;
 
         let snapshot = null;
+        let layout = { dock: "top", hAlign: "center" };
         let hovered = false;
         let pinned = false;
         let bannerHovered = false;
@@ -994,7 +1766,29 @@
         let lastPointer = null;
         let drag = null;
         let suppressClickUntil = 0;
-        let lastGroupsRenderKey = "";
+        let lastGroupsKey = "";
+        let lastReportedMetricsKey = "";
+        let clockElements = [];
+        let primaryStartedAtMs = null;
+        let compactClockEl = null;
+
+        function formatElapsed(startedAtMs) {
+          if (!startedAtMs || !Number.isFinite(startedAtMs)) return "";
+          const sec = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
+          const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+          const ss = String(sec % 60).padStart(2, "0");
+          return `${mm}:${ss}`;
+        }
+
+        function tickClocks() {
+          if (compactClockEl && primaryStartedAtMs) {
+            compactClockEl.textContent = formatElapsed(primaryStartedAtMs);
+          }
+          for (const entry of clockElements) {
+            entry.el.textContent = formatElapsed(entry.startedAtMs);
+          }
+        }
+        setInterval(tickClocks, 1000);
 
         function setHitTest(interactive) {
           if (hitTestInteractive === interactive) return;
@@ -1006,10 +1800,10 @@
           if (surface.dataset.empty === "true") return false;
           const rect = surface.getBoundingClientRect();
           return (
-            clientX >= rect.left &&
-            clientX <= rect.right &&
-            clientY >= rect.top &&
-            clientY <= rect.bottom
+            clientX >= rect.left - HIT_HALO_PX &&
+            clientX <= rect.right + HIT_HALO_PX &&
+            clientY >= rect.top - HIT_HALO_PX &&
+            clientY <= rect.bottom + HIT_HALO_PX
           );
         }
 
@@ -1025,17 +1819,355 @@
           setHitTest(isPointOverSurface(lastPointer.x, lastPointer.y));
         }
 
-        function isZh() {
-          return snapshot ? snapshot.locale === "zh" : true;
-        }
-
-        function resolveMode(s) {
+        function resolveActiveMode(s) {
           if (pinned) return "expanded";
           if (hovered && !bannerHovered) return "expanded";
           if (s.banner !== null) return "banner";
           if (hovered) return "expanded";
+          if (layout.dock === "left" || layout.dock === "right") return "side";
           if (s.runningTaskCount > 0 || s.attentionCount > 0) return "compact";
           return "idle";
+        }
+
+        function computeAggregateTelemetry(s) {
+          let ratioSum = 0;
+          let ratioCount = 0;
+          let earliestStart = null;
+          for (const group of s.groups) {
+            for (const item of group.items) {
+              if (item.status === "running") {
+                if (typeof item.progressRatio === "number" && Number.isFinite(item.progressRatio)) {
+                  ratioSum += Math.max(0, Math.min(1, item.progressRatio));
+                  ratioCount += 1;
+                }
+                if (typeof item.startedAtMs === "number" && Number.isFinite(item.startedAtMs)) {
+                  if (earliestStart === null || item.startedAtMs < earliestStart) {
+                    earliestStart = item.startedAtMs;
+                  }
+                }
+              }
+            }
+          }
+          return {
+            ratio: ratioCount > 0 ? ratioSum / ratioCount : null,
+            startedAtMs: earliestStart,
+          };
+        }
+
+        function buildCompactWidgets(s, motion, telemetry) {
+          const count = s.attentionCount > 0 ? s.attentionCount : s.runningTaskCount;
+          if (motion === "halo") {
+            compactLeadEl.innerHTML = `<span class="halo-pill-badge"><span class="halo-orb"></span><span>${count}</span></span>`;
+          } else if (motion === "waveform") {
+            compactLeadEl.innerHTML = `<span class="waveform-eq"><span class="wf-bar"></span><span class="wf-bar"></span><span class="wf-bar"></span><span class="wf-bar"></span><span class="wf-bar"></span></span><span class="wf-count">${count}</span>`;
+          } else if (motion === "telemetry") {
+            compactLeadEl.innerHTML = `<span class="led-matrix-badge"><span class="led-grid"><span class="led-cell"></span><span class="led-cell"></span><span class="led-cell"></span><span class="led-cell"></span><span class="led-cell"></span><span class="led-cell"></span></span><span class="radar-count">${count}</span></span>`;
+          } else {
+            compactLeadEl.innerHTML = `<span class="radar-badge"><span class="radar-ring"></span><span class="radar-count">${count}</span></span>`;
+          }
+
+          compactClockEl = null;
+          primaryStartedAtMs = telemetry.startedAtMs;
+          const pct = telemetry.ratio !== null ? Math.round(telemetry.ratio * 100) : null;
+
+          if (motion === "halo") {
+            const fillStyle =
+              pct !== null ? `style="transform: scaleX(${Math.max(0.08, telemetry.ratio)})"` : "";
+            const cls = pct !== null ? "mini-aurora-fill" : "mini-aurora-fill is-indeterminate";
+            compactTailEl.innerHTML =
+              (pct !== null ? `<span class="pct-chip">${pct}%</span>` : "") +
+              `<span class="mini-aurora-track"><span class="${cls}" ${fillStyle}></span></span>`;
+          } else if (motion === "waveform") {
+            const litCount = pct !== null ? Math.max(1, Math.round(telemetry.ratio * 5)) : 0;
+            let segs = "";
+            for (let i = 0; i < 5; i++) {
+              const cls =
+                pct !== null ? (i < litCount ? "mini-seg is-lit" : "mini-seg") : "mini-seg is-wave";
+              const delay = pct === null ? `style="animation-delay:${i * 0.16}s"` : "";
+              segs += `<span class="${cls}" ${delay}></span>`;
+            }
+            compactTailEl.innerHTML = `<span class="mini-segments">${segs}</span>`;
+          } else if (motion === "telemetry") {
+            const wrap = document.createElement("span");
+            wrap.style.display = "inline-flex";
+            wrap.style.alignItems = "center";
+            wrap.style.gap = "5px";
+            if (pct !== null) {
+              const p = document.createElement("span");
+              p.className = "pct-chip";
+              p.textContent = `${pct}%`;
+              wrap.append(p);
+            }
+            if (telemetry.startedAtMs) {
+              const c = document.createElement("span");
+              c.className = "mono-clock";
+              c.textContent = formatElapsed(telemetry.startedAtMs);
+              compactClockEl = c;
+              wrap.append(c);
+            }
+            compactTailEl.replaceChildren(wrap);
+          } else {
+            compactTailEl.innerHTML =
+              pct !== null
+                ? `<span class="pct-chip">${pct}%</span>`
+                : `<span style="color:rgba(255,255,255,0.42);display:inline-flex">${ICONS.chevronDown}</span>`;
+          }
+
+          if (pct !== null) {
+            compactRailFillEl.classList.remove("is-indeterminate");
+            compactRailFillEl.style.width = "100%";
+            compactRailFillEl.style.transform = `scaleX(${Math.max(0.06, telemetry.ratio)})`;
+          } else {
+            compactRailFillEl.style.width = "";
+            compactRailFillEl.style.transform = "";
+            compactRailFillEl.classList.add("is-indeterminate");
+          }
+        }
+
+        function preRenderGroups(s, motion) {
+          const key = JSON.stringify({
+            locale: s.locale,
+            motion,
+            groups: s.groups,
+          });
+          if (key === lastGroupsKey) return;
+          lastGroupsKey = key;
+          clockElements = [];
+
+          const prevScrollTop = groupsScrollEl.scrollTop;
+          const fragment = document.createDocumentFragment();
+          const zh = s.locale === "zh";
+
+          if (s.groups.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "empty-board";
+            const text = document.createElement("span");
+            text.className = "empty-text";
+            text.textContent = zh ? "当前没有运行中的任务" : "All quiet — no active tasks";
+            const openBtn = document.createElement("button");
+            openBtn.type = "button";
+            openBtn.className = "empty-open-btn";
+            openBtn.setAttribute("data-no-drag", "");
+            openBtn.textContent = zh ? "打开主界面" : "Open T3 Code";
+            openBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              api.sendAction({ type: "open-main-window" });
+            });
+            empty.append(text, openBtn);
+            fragment.append(empty);
+          } else {
+            for (const group of s.groups) {
+              const section = document.createElement("section");
+              section.className = "project-group";
+
+              const header = document.createElement("div");
+              header.className = "project-header";
+
+              const titleWrap = document.createElement("div");
+              titleWrap.className = "project-title-wrap";
+              const glyph = document.createElement("span");
+              glyph.className = "project-glyph";
+              glyph.innerHTML = ICONS.folder;
+              const title = document.createElement("span");
+              title.className = "project-title";
+              title.textContent = group.projectTitle;
+              titleWrap.append(glyph, title);
+              header.append(titleWrap);
+
+              if (group.runningCount > 0 || group.attentionCount > 0) {
+                const counts = document.createElement("div");
+                counts.className = "project-counts";
+                if (group.attentionCount > 0) {
+                  const chip = document.createElement("span");
+                  chip.className = "count-chip is-attention";
+                  chip.textContent = zh
+                    ? `${group.attentionCount} 待确认`
+                    : `${group.attentionCount} waiting`;
+                  counts.append(chip);
+                }
+                if (group.runningCount > 0) {
+                  const chip = document.createElement("span");
+                  chip.className = "count-chip is-running";
+                  chip.textContent = zh
+                    ? `${group.runningCount} 进行中`
+                    : `${group.runningCount} running`;
+                  counts.append(chip);
+                }
+                header.append(counts);
+              }
+              section.append(header);
+
+              const itemsWrap = document.createElement("div");
+              itemsWrap.className = "project-items";
+
+              for (const item of group.items) {
+                const card = document.createElement("button");
+                card.type = "button";
+                card.className =
+                  "item-card" +
+                  (item.status === "attention" || item.needsUser ? " is-attention" : "") +
+                  (item.status === "running" ? " is-running" : "");
+                card.setAttribute("data-no-drag", "");
+                card.addEventListener("click", (event) => {
+                  event.stopPropagation();
+                  api.sendAction({ type: "open-target", target: item.target });
+                });
+
+                const top = document.createElement("div");
+                top.className = "item-top";
+                const kindPill = document.createElement("span");
+                kindPill.className =
+                  "kind-pill " +
+                  (item.target.kind === "discussion" ? "is-discussion" : "is-thread");
+                kindPill.textContent = item.kindLabel;
+                const itemTitle = document.createElement("span");
+                itemTitle.className = "item-title";
+                itemTitle.textContent = item.title;
+                const statusPill = document.createElement("span");
+                statusPill.className = "status-pill is-" + item.status;
+                statusPill.textContent = item.statusLabel;
+                top.append(kindPill, itemTitle, statusPill);
+                card.append(top);
+
+                if (item.progressDetail && item.progressDetail.trim().length > 0) {
+                  const progress = document.createElement("div");
+                  progress.className = "item-progress-copy";
+                  progress.textContent = item.progressDetail;
+                  card.append(progress);
+                }
+
+                if (item.subagentSummary && item.subagentSummary.trim().length > 0) {
+                  const sub = document.createElement("div");
+                  sub.className = "item-subagent";
+                  const trimmed = item.subagentSummary.trim();
+                  sub.textContent = trimmed.startsWith("↳") ? trimmed : `↳ ${trimmed}`;
+                  card.append(sub);
+                }
+
+                // Live Progress Bar / Stage Meter on active, attention, or completed items
+                if (
+                  item.status === "running" ||
+                  item.status === "attention" ||
+                  item.status === "completed"
+                ) {
+                  const meter = document.createElement("div");
+                  meter.className = "card-meter";
+
+                  const ratio =
+                    item.status === "completed"
+                      ? 1
+                      : typeof item.progressRatio === "number" &&
+                          Number.isFinite(item.progressRatio)
+                        ? Math.max(0, Math.min(1, item.progressRatio))
+                        : null;
+
+                  const meta = document.createElement("div");
+                  meta.className = "card-meter-meta";
+                  const label = document.createElement("span");
+                  label.className = "card-meter-label";
+                  if (item.status === "completed") {
+                    label.textContent = zh ? "100% · 已完成" : "100% · Done";
+                  } else if (item.status === "attention") {
+                    label.textContent = zh ? "等待你的确认" : "Awaiting confirmation";
+                  } else if (ratio !== null) {
+                    label.textContent = zh
+                      ? `${Math.round(ratio * 100)}% · 实时进度`
+                      : `${Math.round(ratio * 100)}% · In progress`;
+                  } else {
+                    label.textContent = zh ? "● 实时流式执行中" : "● Live streaming";
+                  }
+                  meta.append(label);
+
+                  if (item.status === "running" && item.startedAtMs) {
+                    const clk = document.createElement("span");
+                    clk.className = "card-meter-clock";
+                    clk.textContent = formatElapsed(item.startedAtMs);
+                    clockElements.push({ el: clk, startedAtMs: item.startedAtMs });
+                    meta.append(clk);
+                  }
+                  meter.append(meta);
+
+                  if (motion === "waveform" && item.status === "running") {
+                    const segRow = document.createElement("div");
+                    segRow.className = "card-seg-row";
+                    const lit = ratio !== null ? Math.max(1, Math.round(ratio * 6)) : 0;
+                    for (let i = 0; i < 6; i++) {
+                      const seg = document.createElement("span");
+                      seg.className =
+                        ratio !== null
+                          ? i < lit
+                            ? "card-seg is-lit"
+                            : "card-seg"
+                          : "card-seg is-wave";
+                      if (ratio === null) seg.style.animationDelay = `${i * 0.14}s`;
+                      segRow.append(seg);
+                    }
+                    meter.append(segRow);
+                  } else {
+                    const track = document.createElement("div");
+                    track.className = "card-track";
+                    const fill = document.createElement("div");
+                    if (item.status === "completed") {
+                      fill.className = "card-track-fill is-completed";
+                    } else if (item.status === "attention") {
+                      fill.className = "card-track-fill is-attention";
+                    } else if (ratio !== null) {
+                      fill.className = "card-track-fill";
+                      fill.style.transform = `scaleX(${Math.max(0.06, ratio)})`;
+                    } else {
+                      fill.className = "card-track-fill is-indeterminate";
+                    }
+                    track.append(fill);
+                    meter.append(track);
+                  }
+                  card.append(meter);
+                }
+
+                itemsWrap.append(card);
+              }
+
+              section.append(itemsWrap);
+              fragment.append(section);
+            }
+          }
+
+          groupsScrollEl.replaceChildren(fragment);
+          groupsScrollEl.scrollTop = prevScrollTop;
+        }
+
+        function applyMeasuredMorph(mode) {
+          for (const [name, el] of Object.entries(views)) {
+            if (name === mode) {
+              el.classList.add("is-active");
+            } else {
+              el.classList.remove("is-active");
+            }
+          }
+          const targetEl = views[mode];
+          const w = Math.ceil(targetEl.offsetWidth) + 2;
+          const h = Math.ceil(targetEl.offsetHeight) + 2;
+          const radius =
+            mode === "idle" || mode === "compact"
+              ? Math.ceil(h / 2)
+              : mode === "side"
+                ? 16
+                : mode === "banner"
+                  ? 20
+                  : 22;
+          surface.style.width = `${w}px`;
+          surface.style.height = `${h}px`;
+          surface.style.borderRadius = `${radius}px`;
+
+          // Report collapsed pill dimensions so main-process edge-docking & clamping knows exact visual width!
+          if (mode === "idle" || mode === "compact" || mode === "side") {
+            const metricsKey = `${w}x${h}`;
+            if (metricsKey !== lastReportedMetricsKey) {
+              lastReportedMetricsKey = metricsKey;
+              if (typeof api.reportSurfaceMetrics === "function") {
+                api.reportSurfaceMetrics({ width: w, height: h });
+              }
+            }
+          }
         }
 
         function formatBoardSummary(s) {
@@ -1061,178 +2193,19 @@
           return zh ? "暂无运行中任务" : "No running tasks";
         }
 
-        function countRecentItems(s) {
-          let total = 0;
-          for (const group of s.groups) {
-            total += group.items.length;
-          }
-          return total;
-        }
-
-        function renderGroups(s) {
-          const key = JSON.stringify({ locale: s.locale, groups: s.groups });
-          if (key === lastGroupsRenderKey) return;
-          lastGroupsRenderKey = key;
-
-          const prevScrollTop = groupsScrollEl.scrollTop;
-          const fragment = document.createDocumentFragment();
+        function updateSnapshotDOM(s) {
           const zh = s.locale === "zh";
-
-          if (s.groups.length === 0) {
-            const empty = document.createElement("div");
-            empty.className = "empty-board";
-
-            const text = document.createElement("span");
-            text.className = "empty-text";
-            text.textContent = zh ? "当前没有运行中的任务" : "All quiet — no active tasks";
-
-            const openBtn = document.createElement("button");
-            openBtn.type = "button";
-            openBtn.className = "empty-open-btn";
-            openBtn.setAttribute("data-no-drag", "");
-            openBtn.textContent = zh ? "打开主界面" : "Open T3 Code";
-            openBtn.addEventListener("click", (event) => {
-              event.stopPropagation();
-              api.sendAction({ type: "open-main-window" });
-            });
-
-            empty.append(text, openBtn);
-            fragment.append(empty);
-          } else {
-            for (const group of s.groups) {
-              const section = document.createElement("section");
-              section.className = "project-group";
-
-              const header = document.createElement("div");
-              header.className = "project-header";
-
-              const titleWrap = document.createElement("div");
-              titleWrap.className = "project-title-wrap";
-
-              const glyph = document.createElement("span");
-              glyph.className = "project-glyph";
-              glyph.setAttribute("aria-hidden", "true");
-              glyph.innerHTML = ICONS.folder;
-
-              const title = document.createElement("span");
-              title.className = "project-title";
-              title.textContent = group.projectTitle;
-
-              titleWrap.append(glyph, title);
-              header.append(titleWrap);
-
-              if (group.runningCount > 0 || group.attentionCount > 0) {
-                const counts = document.createElement("div");
-                counts.className = "project-counts";
-
-                if (group.attentionCount > 0) {
-                  const chip = document.createElement("span");
-                  chip.className = "count-chip is-attention";
-                  chip.textContent = zh
-                    ? `${group.attentionCount} 待确认`
-                    : `${group.attentionCount} waiting`;
-                  counts.append(chip);
-                }
-
-                if (group.runningCount > 0) {
-                  const chip = document.createElement("span");
-                  chip.className = "count-chip is-running";
-                  chip.textContent = zh
-                    ? `${group.runningCount} 进行中`
-                    : `${group.runningCount} running`;
-                  counts.append(chip);
-                }
-
-                header.append(counts);
-              }
-
-              section.append(header);
-
-              const itemsWrap = document.createElement("div");
-              itemsWrap.className = "project-items";
-
-              for (const item of group.items) {
-                const card = document.createElement("button");
-                card.type = "button";
-                card.className =
-                  "item-card" +
-                  (item.status === "attention" || item.needsUser ? " is-attention" : "");
-                card.setAttribute("data-no-drag", "");
-                card.addEventListener("click", (event) => {
-                  event.stopPropagation();
-                  api.sendAction({ type: "open-target", target: item.target });
-                });
-
-                const top = document.createElement("div");
-                top.className = "item-top";
-
-                const kindPill = document.createElement("span");
-                kindPill.className =
-                  "kind-pill " +
-                  (item.target.kind === "discussion" ? "is-discussion" : "is-thread");
-                kindPill.textContent = item.kindLabel;
-
-                const itemTitle = document.createElement("span");
-                itemTitle.className = "item-title";
-                itemTitle.textContent = item.title;
-
-                const statusPill = document.createElement("span");
-                statusPill.className = "status-pill is-" + item.status;
-                statusPill.textContent = item.statusLabel;
-
-                top.append(kindPill, itemTitle, statusPill);
-                card.append(top);
-
-                if (item.progressDetail && item.progressDetail.trim().length > 0) {
-                  const progress = document.createElement("div");
-                  progress.className = "item-progress";
-                  progress.textContent = item.progressDetail;
-                  card.append(progress);
-                }
-
-                if (item.subagentSummary && item.subagentSummary.trim().length > 0) {
-                  const sub = document.createElement("div");
-                  sub.className = "item-subagent";
-                  const trimmed = item.subagentSummary.trim();
-                  sub.textContent = trimmed.startsWith("↳") ? trimmed : `↳ ${trimmed}`;
-                  card.append(sub);
-                }
-
-                itemsWrap.append(card);
-              }
-
-              section.append(itemsWrap);
-              fragment.append(section);
-            }
-          }
-
-          groupsScrollEl.replaceChildren(fragment);
-          groupsScrollEl.scrollTop = prevScrollTop;
-        }
-
-        function render() {
-          if (!snapshot) {
-            surface.dataset.empty = "true";
-            syncHitTestFromLastPointer();
-            return;
-          }
-
-          const s = snapshot;
-          const zh = isZh();
+          const motion = s.motionStyle || "laser";
           document.documentElement.lang = zh ? "zh-CN" : "en";
-          surface.dataset.empty = "false";
 
-          if (s.banner === null) {
-            bannerHovered = false;
-          }
-
-          const mode = resolveMode(s);
-          surface.dataset.mode = mode;
+          surface.dataset.motion = motion;
+          surface.dataset.running = s.runningTaskCount > 0 ? "true" : "false";
           surface.dataset.attention = s.attentionCount > 0 ? "true" : "false";
           surface.dataset.tone = s.banner ? s.banner.tone : "";
 
-          // Mode 1: Idle Mini-Pill
-          const recentCount = countRecentItems(s);
+          // 1. Idle view
+          let recentCount = 0;
+          for (const g of s.groups) recentCount += g.items.length;
           idleLabelEl.textContent = zh ? "空闲" : "Idle";
           if (recentCount > 0) {
             idleRecentEl.hidden = false;
@@ -1241,31 +2214,12 @@
               : `· ${recentCount} recent`;
           } else {
             idleRecentEl.hidden = true;
-            idleRecentEl.textContent = "";
           }
           idleMutedEl.hidden = !s.soundMuted;
 
-          // Mode 2: Compact Working / Attention Pill
-          const indicatorFrag = document.createDocumentFragment();
-          if (s.attentionCount > 0) {
-            const pill = document.createElement("span");
-            pill.className = "indicator-pill is-attention";
-            pill.innerHTML = ICONS.attentionSmall;
-            const countSpan = document.createElement("span");
-            countSpan.textContent = String(s.attentionCount);
-            pill.append(countSpan);
-            indicatorFrag.append(pill);
-          } else if (s.runningTaskCount > 0) {
-            const pill = document.createElement("span");
-            pill.className = "indicator-pill is-running";
-            const dot = document.createElement("span");
-            dot.className = "status-dot is-sky";
-            const countSpan = document.createElement("span");
-            countSpan.textContent = String(s.runningTaskCount);
-            pill.append(dot, countSpan);
-            indicatorFrag.append(pill);
-          }
-          compactIndicatorEl.replaceChildren(indicatorFrag);
+          // 2. Compact horizontal view
+          const telemetry = computeAggregateTelemetry(s);
+          buildCompactWidgets(s, motion, telemetry);
           compactHeadlineEl.textContent = s.headline;
           const hasSub = Boolean(s.subheadline && s.subheadline.trim().length > 0);
           compactSepEl.hidden = !hasSub;
@@ -1273,7 +2227,24 @@
           compactSubEl.textContent = hasSub ? s.subheadline : "";
           compactMutedEl.hidden = !s.soundMuted;
 
-          // Mode 3: Event Pop-Out Banner
+          // 2B. Vertical side-edge view
+          const activeTotal = s.attentionCount > 0 ? s.attentionCount : s.runningTaskCount;
+          sideCountOrbEl.textContent = String(activeTotal);
+          sideMiniEqEl.style.display = s.runningTaskCount > 0 ? "inline-flex" : "none";
+          sideVerticalLabelEl.textContent =
+            s.attentionCount > 0
+              ? zh
+                ? "待确认"
+                : "WAIT"
+              : s.runningTaskCount > 0
+                ? zh
+                  ? "进行中"
+                  : "LIVE"
+                : zh
+                  ? "空闲"
+                  : "IDLE";
+
+          // 3. Banner view
           if (s.banner) {
             bannerIconEl.className = "banner-icon is-" + s.banner.tone;
             bannerIconEl.innerHTML =
@@ -1285,60 +2256,40 @@
             bannerChipEl.textContent = s.banner.projectTitle;
             bannerTitleEl.textContent = s.banner.title;
             bannerDetailEl.textContent = s.banner.detail;
-            const expandTitle = zh ? "展开任务面板" : "Expand live board";
-            bannerExpandBtn.title = expandTitle;
-            bannerExpandBtn.setAttribute("aria-label", expandTitle);
-            const dismissTitle = zh ? "关闭提示" : "Dismiss";
-            bannerDismissBtn.title = dismissTitle;
-            bannerDismissBtn.setAttribute("aria-label", dismissTitle);
 
             inlineBannerEl.hidden = false;
             inlineBannerEl.className = "inline-banner is-" + s.banner.tone;
             inlineBannerTitleEl.textContent = `${s.banner.projectTitle} · ${s.banner.title}`;
             inlineBannerDetailEl.textContent = s.banner.detail;
-            inlineBannerDismissBtn.title = dismissTitle;
-            inlineBannerDismissBtn.setAttribute("aria-label", dismissTitle);
           } else {
+            bannerHovered = false;
             inlineBannerEl.hidden = true;
           }
 
-          // Mode 4: Expanded Multi-Project Live Board
+          // 4. Pre-render expanded board right now (NEVER during pointerenter!)
           boardDotEl.className =
             "status-dot " +
             (s.attentionCount > 0 ? "is-amber" : s.runningTaskCount > 0 ? "is-sky" : "is-idle");
           boardSummaryEl.textContent = formatBoardSummary(s);
-
           btnMute.innerHTML = s.soundMuted ? ICONS.muted : ICONS.unmuted;
           btnMute.setAttribute("aria-pressed", s.soundMuted ? "true" : "false");
-          const muteLabel = s.soundMuted
-            ? zh
-              ? "取消静音"
-              : "Unmute notification sound"
-            : zh
-              ? "提示音静音"
-              : "Mute notification sound";
-          btnMute.title = muteLabel;
-          btnMute.setAttribute("aria-label", muteLabel);
+          preRenderGroups(s, motion);
+        }
 
-          btnPin.setAttribute("aria-pressed", pinned ? "true" : "false");
-          const pinLabel = pinned
-            ? zh
-              ? "取消固定展开"
-              : "Unpin expanded board"
-            : zh
-              ? "固定展开面板"
-              : "Pin expanded board";
-          btnPin.title = pinLabel;
-          btnPin.setAttribute("aria-label", pinLabel);
-
-          const openLabel = zh ? "打开主窗口" : "Open T3 Code";
-          btnOpen.title = openLabel;
-          btnOpen.setAttribute("aria-label", openLabel);
-
-          if (mode === "expanded") {
-            renderGroups(s);
+        function syncMorphMode() {
+          if (!snapshot) {
+            surface.dataset.empty = "true";
+            syncHitTestFromLastPointer();
+            return;
           }
+          surface.dataset.empty = "false";
+          stageEl.dataset.halign = layout.hAlign || "center";
+          surface.dataset.dock = layout.dock || "none";
+          btnPin.setAttribute("aria-pressed", pinned ? "true" : "false");
 
+          const mode = resolveActiveMode(snapshot);
+          surface.dataset.activeMode = mode;
+          applyMeasuredMorph(mode);
           requestAnimationFrame(syncHitTestFromLastPointer);
         }
 
@@ -1349,15 +2300,15 @@
           }
         }
 
+        // ZERO DOM creation on pointerenter — instant 120fps spring morph!
         surface.addEventListener("pointerenter", () => {
           clearLeaveTimer();
           if (!snapshot) return;
-          const currentMode = surface.dataset.mode;
-          if (currentMode === "banner" && snapshot.banner !== null) {
+          if (surface.dataset.activeMode === "banner" && snapshot.banner !== null) {
             bannerHovered = true;
           }
           hovered = true;
-          render();
+          syncMorphMode();
         });
 
         surface.addEventListener("pointerleave", () => {
@@ -1367,7 +2318,7 @@
             if (drag && drag.dragging) return;
             hovered = false;
             bannerHovered = false;
-            render();
+            syncMorphMode();
             syncHitTestFromLastPointer();
           }, LEAVE_GRACE_MS);
         });
@@ -1388,17 +2339,12 @@
           }
         });
 
-        window.addEventListener("blur", () => {
-          if (!(drag && drag.dragging)) {
-            setHitTest(false);
-          }
-        });
-
         surface.addEventListener("contextmenu", (event) => {
           event.preventDefault();
           api.showContextMenu();
         });
 
+        // OS-level DIP Drag (delegated strictly to Electron main-process getCursorScreenPoint + setBounds!)
         surface.addEventListener("pointerdown", (event) => {
           if (event.button !== 0) return;
           const target = event.target;
@@ -1407,55 +2353,62 @@
           }
           drag = {
             pointerId: event.pointerId,
-            startScreenX: event.screenX,
-            startScreenY: event.screenY,
-            startWinX: window.screenX,
-            startWinY: window.screenY,
+            startClientX: event.clientX,
+            startClientY: event.clientY,
             dragging: false,
           };
+          try {
+            surface.setPointerCapture(event.pointerId);
+          } catch {}
         });
 
-        window.addEventListener("pointermove", (event) => {
+        surface.addEventListener("pointermove", (event) => {
           lastPointer = { x: event.clientX, y: event.clientY };
-          if (!drag || event.pointerId !== drag.pointerId) return;
-          const dx = event.screenX - drag.startScreenX;
-          const dy = event.screenY - drag.startScreenY;
-          if (!drag.dragging && Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
+          if (!drag || event.pointerId !== drag.pointerId || drag.dragging) return;
+          const dx = event.clientX - drag.startClientX;
+          const dy = event.clientY - drag.startClientY;
+          if (Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
             drag.dragging = true;
             suppressClickUntil = performance.now() + 260;
             surface.classList.add("is-dragging");
             setHitTest(true);
-          }
-          if (drag.dragging) {
-            api.moveWindow(Math.round(drag.startWinX + dx), Math.round(drag.startWinY + dy));
+            api.beginDrag();
           }
         });
 
         function finishDrag(event) {
-          if (!drag || event.pointerId !== drag.pointerId) return;
+          if (
+            !drag ||
+            (event && event.pointerId !== undefined && event.pointerId !== drag.pointerId)
+          ) {
+            return;
+          }
           const activeDrag = drag;
           drag = null;
           surface.classList.remove("is-dragging");
+          try {
+            if (
+              event &&
+              event.pointerId !== undefined &&
+              surface.hasPointerCapture(event.pointerId)
+            ) {
+              surface.releasePointerCapture(event.pointerId);
+            }
+          } catch {}
           if (activeDrag.dragging) {
-            const dx = event.screenX - activeDrag.startScreenX;
-            const dy = event.screenY - activeDrag.startScreenY;
             suppressClickUntil = performance.now() + 260;
-            api.endDrag(
-              Math.round(activeDrag.startWinX + dx),
-              Math.round(activeDrag.startWinY + dy),
-            );
+            api.endDrag();
           }
           syncHitTestFromLastPointer();
         }
 
-        window.addEventListener("pointerup", finishDrag);
-        window.addEventListener("pointercancel", finishDrag);
+        surface.addEventListener("pointerup", finishDrag);
+        surface.addEventListener("pointercancel", finishDrag);
+        surface.addEventListener("lostpointercapture", () => finishDrag(null));
 
         surface.addEventListener("dblclick", (event) => {
           const target = event.target;
-          if (target instanceof Element && target.closest("button, [data-no-drag]")) {
-            return;
-          }
+          if (target instanceof Element && target.closest("button, [data-no-drag]")) return;
           event.preventDefault();
           event.stopPropagation();
           suppressClickUntil = performance.now() + 260;
@@ -1465,14 +2418,12 @@
         surface.addEventListener("click", (event) => {
           if (performance.now() < suppressClickUntil) return;
           const target = event.target;
-          if (target instanceof Element && target.closest("button, [data-no-drag]")) {
-            return;
-          }
+          if (target instanceof Element && target.closest("button, [data-no-drag]")) return;
           if (!snapshot) return;
-          const mode = surface.dataset.mode;
+          const mode = surface.dataset.activeMode;
           if (mode === "banner" && snapshot.banner) {
             api.sendAction({ type: "open-target", target: snapshot.banner.target });
-          } else if (mode === "idle" || mode === "compact") {
+          } else if (mode === "idle" || mode === "compact" || mode === "side") {
             api.sendAction({ type: "open-main-window" });
           }
         });
@@ -1481,7 +2432,7 @@
           event.stopPropagation();
           bannerHovered = false;
           hovered = true;
-          render();
+          syncMorphMode();
         });
 
         bannerDismissBtn.addEventListener("click", (event) => {
@@ -1516,7 +2467,7 @@
           event.stopPropagation();
           pinned = !pinned;
           bannerHovered = false;
-          render();
+          syncMorphMode();
         });
 
         btnOpen.addEventListener("click", (event) => {
@@ -1524,10 +2475,28 @@
           api.sendAction({ type: "open-main-window" });
         });
 
+        if (typeof api.onLayout === "function") {
+          api.onLayout((nextLayout) => {
+            if (!nextLayout) return;
+            layout = {
+              dock: nextLayout.dock || "none",
+              hAlign: nextLayout.hAlign || nextLayout.halign || "center",
+            };
+            syncMorphMode();
+          });
+        }
+
         api.onSnapshot((nextSnapshot) => {
           snapshot = nextSnapshot;
-          render();
+          updateSnapshotDOM(nextSnapshot);
+          syncMorphMode();
         });
+
+        window.__setExpanded = (exp) => {
+          pinned = Boolean(exp);
+          hovered = Boolean(exp);
+          syncMorphMode();
+        };
       })();
     </script>
   </body>

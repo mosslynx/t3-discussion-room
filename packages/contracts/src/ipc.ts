@@ -13,7 +13,12 @@ import type {
 import { AuthAccessTokenResult, AuthSessionState } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
-import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from "./settings.ts";
+import {
+  type ClientSettings,
+  DesktopIslandMotionStyle,
+  type QuitConfirmationMode,
+  SnapShotShortcut,
+} from "./settings.ts";
 import type { EditorId } from "./editor.ts";
 import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
 
@@ -1331,6 +1336,7 @@ export interface DesktopBridge {
   /** Always-on-top desktop Dynamic Island live status and action bridge. */
   island?: {
     publishSnapshot: (snapshot: DesktopIslandSnapshot) => Promise<void>;
+    resetPosition?: () => Promise<void>;
     onAction: (listener: (action: DesktopIslandAction) => void) => () => void;
   };
 }
@@ -1351,6 +1357,18 @@ export const DesktopIslandTargetSchema = Schema.Union([
 ]);
 export type DesktopIslandTarget = typeof DesktopIslandTargetSchema.Type;
 
+export const DesktopIslandDockEdge = Schema.Literals(["top", "left", "right", "none"]);
+export type DesktopIslandDockEdge = typeof DesktopIslandDockEdge.Type;
+
+export const DesktopIslandHorizontalAlign = Schema.Literals(["left", "center", "right"]);
+export type DesktopIslandHorizontalAlign = typeof DesktopIslandHorizontalAlign.Type;
+
+export const DesktopIslandLayoutSchema = Schema.Struct({
+  dock: DesktopIslandDockEdge,
+  hAlign: DesktopIslandHorizontalAlign,
+});
+export type DesktopIslandLayout = typeof DesktopIslandLayoutSchema.Type;
+
 export const DesktopIslandItemStatusSchema = Schema.Literals([
   "running",
   "attention",
@@ -1369,6 +1387,8 @@ export const DesktopIslandItemSchema = Schema.Struct({
   statusLabel: Schema.String,
   progressDetail: Schema.NullOr(Schema.String),
   subagentSummary: Schema.NullOr(Schema.String),
+  progressRatio: Schema.NullOr(Schema.Number),
+  startedAtMs: Schema.NullOr(Schema.Finite),
   updatedAtMs: Schema.Number,
   needsUser: Schema.Boolean,
 });
@@ -1397,6 +1417,7 @@ export type DesktopIslandBanner = typeof DesktopIslandBannerSchema.Type;
 export const DesktopIslandSnapshotSchema = Schema.Struct({
   enabled: Schema.Boolean,
   idleMode: Schema.Literals(["compact", "auto-hide"]),
+  motionStyle: DesktopIslandMotionStyle,
   soundMuted: Schema.Boolean,
   locale: Schema.Literals(["zh", "en"]),
   runningProjectCount: Schema.Int,
@@ -1423,6 +1444,10 @@ export const DesktopIslandActionSchema = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("set-idle-mode"),
     idleMode: Schema.Literals(["compact", "auto-hide"]),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("set-motion-style"),
+    motionStyle: DesktopIslandMotionStyle,
   }),
   Schema.Struct({
     type: Schema.Literal("dismiss-banner"),

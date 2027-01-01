@@ -18,13 +18,15 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import {
   ISLAND_ACTION_CHANNEL,
+  ISLAND_BEGIN_DRAG_CHANNEL,
   ISLAND_CONTEXT_MENU_CHANNEL,
   ISLAND_END_DRAG_CHANNEL,
-  ISLAND_MOVE_WINDOW_CHANNEL,
+  ISLAND_LAYOUT_CHANNEL,
   ISLAND_OVERLAY_ACTION_CHANNEL,
   ISLAND_RESET_POSITION_CHANNEL,
   ISLAND_SET_HIT_TEST_CHANNEL,
   ISLAND_SNAPSHOT_CHANNEL,
+  ISLAND_SURFACE_METRICS_CHANNEL,
 } from "../ipc/channels.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
@@ -34,10 +36,11 @@ import * as DesktopWindow from "./DesktopWindow.ts";
 
 const FIXED_EXPIRES_AT_MS = 1_700_000_005_000;
 
-function makeFakeWindow(id: number) {
+function makeFakeWindow(id: number, initialPosition: readonly [number, number] = [0, 0]) {
   const windowListeners = new Map<string, (...args: readonly unknown[]) => void>();
   const webContentsOnceListeners = new Map<string, (...args: readonly unknown[]) => void>();
   let visible = false;
+  let position: [number, number] = [initialPosition[0], initialPosition[1]];
   const mainFrame = { frameId: id };
   const webContents = {
     id,
@@ -56,6 +59,7 @@ function makeFakeWindow(id: number) {
     id,
     webContents,
     destroy: vi.fn(),
+    getPosition: vi.fn((): [number, number] => [position[0], position[1]]),
     hide: vi.fn(() => {
       visible = false;
     }),
@@ -67,7 +71,9 @@ function makeFakeWindow(id: number) {
     }),
     setAlwaysOnTop: vi.fn(),
     setIgnoreMouseEvents: vi.fn(),
-    setPosition: vi.fn(),
+    setPosition: vi.fn((x: number, y: number) => {
+      position = [x, y];
+    }),
     setVisibleOnAllWorkspaces: vi.fn(),
     showInactive: vi.fn(() => {
       visible = true;
@@ -80,6 +86,9 @@ function makeFakeWindow(id: number) {
     mainFrame,
     windowListeners,
     webContentsOnceListeners,
+    setInitialPosition: (x: number, y: number) => {
+      position = [x, y];
+    },
   };
 }
 
@@ -87,6 +96,7 @@ function makeSnapshot(overrides: Partial<DesktopIslandSnapshot> = {}): DesktopIs
   return {
     enabled: true,
     idleMode: "compact",
+    motionStyle: "laser",
     soundMuted: false,
     locale: "zh",
     runningProjectCount: 1,
@@ -186,47 +196,201 @@ function makeStubElectronWindow(
 }
 
 describe("DesktopIsland helpers", () => {
-  it("positions at primary top-center by default and clamps disconnected monitors back on-screen", () => {
+  it("resolves flush edge docking for left, right, top-notch, and seamless full-width free floating", () => {
     const primary = { x: 0, y: 0, width: 1920, height: 1040 };
-    const leftMonitor = { x: -1920, y: 0, width: 1920, height: 1080 };
+    const pillSize = { width: 210, height: 34 };
 
-    assert.deepEqual(DesktopIsland.clampIslandPosition(null, [primary], primary), {
+    assert.deepEqual(DesktopIsland.resolveDefaultIslandPlacement(primary, pillSize), {
       x: 750,
-      y: 8,
+      y: 0,
+      dock: "top",
+      hAlign: "center",
+      pillX: 855,
+      pillY: 0,
     });
 
+    // Far-left edge docks flush to x=0 with left alignment.
     assert.deepEqual(
-      DesktopIsland.clampIslandPosition({ x: -1100, y: 24 }, [primary, leftMonitor], primary),
-      { x: -1100, y: 24 },
+      DesktopIsland.resolveIslandPlacement({
+        rawPillX: 12,
+        rawPillY: 220,
+        pillSize,
+        displays: [primary],
+        primaryWorkArea: primary,
+        snapEdges: true,
+      }),
+      {
+        x: 0,
+        y: 220,
+        dock: "left",
+        hAlign: "left",
+        pillX: 0,
+        pillY: 220,
+      },
+    );
+
+    // Far-right edge docks flush to the right screen bezel with right alignment.
+    assert.deepEqual(
+      DesktopIsland.resolveIslandPlacement({
+        rawPillX: 1700,
+        rawPillY: 260,
+        pillSize,
+        displays: [primary],
+        primaryWorkArea: primary,
+        snapEdges: true,
+      }),
+      {
+        x: 1920 - DesktopIsland.ISLAND_WINDOW_WIDTH,
+        y: 260,
+        dock: "right",
+        hAlign: "right",
+        pillX: 1920 - pillSize.width,
+        pillY: 260,
+      },
+    );
+
+    // Top-center notch docks flush to y=0 and snaps horizontally near center.
+    assert.deepEqual(
+      DesktopIsland.resolveIslandPlacement({
+        rawPillX: 870,
+        rawPillY: 12,
+        pillSize,
+        displays: [primary],
+        primaryWorkArea: primary,
+        snapEdges: true,
+      }),
+      {
+        x: 750,
+        y: 0,
+        dock: "top",
+        hAlign: "center",
+        pillX: 855,
+        pillY: 0,
+      },
+    );
+
+    // Left-third, middle-third, and right-third free-floating positions preserve exact pillX with zero pixel jump.
+    for (const rawPillX of [0, 35, 104, 105, 500, 855, 1605, 1606, 1675, 1710]) {
+      const placed = DesktopIsland.resolveIslandPlacement({
+        rawPillX,
+        rawPillY: 300,
+        pillSize,
+        displays: [primary],
+        primaryWorkArea: primary,
+        snapEdges: false,
+      });
+      assert.equal(placed.dock, "none");
+      assert.equal(placed.pillX, rawPillX);
+      assert.equal(
+        placed.x + DesktopIsland.pillOffsetInWindow(placed.hAlign, pillSize.width),
+        placed.pillX,
+      );
+      assert.isAtLeast(placed.x, primary.x);
+      assert.isAtMost(placed.x + DesktopIsland.ISLAND_WINDOW_WIDTH, primary.x + primary.width);
+    }
+
+    assert.equal(
+      DesktopIsland.resolveIslandPlacement({
+        rawPillX: 40,
+        rawPillY: 300,
+        pillSize,
+        displays: [primary],
+        primaryWorkArea: primary,
+        snapEdges: true,
+      }).hAlign,
+      "left",
+    );
+    assert.equal(
+      DesktopIsland.resolveIslandPlacement({
+        rawPillX: 600,
+        rawPillY: 300,
+        pillSize,
+        displays: [primary],
+        primaryWorkArea: primary,
+        snapEdges: true,
+      }).hAlign,
+      "center",
+    );
+    assert.equal(
+      DesktopIsland.resolveIslandPlacement({
+        rawPillX: 1650,
+        rawPillY: 300,
+        pillSize,
+        displays: [primary],
+        primaryWorkArea: primary,
+        snapEdges: true,
+      }).hAlign,
+      "right",
+    );
+  });
+
+  it("restores persisted placement across monitors and clamps disconnected displays back on-screen", () => {
+    const primary = { x: 0, y: 0, width: 1920, height: 1040 };
+    const leftMonitor = { x: -1920, y: 0, width: 1920, height: 1080 };
+    const pillSize = DesktopIsland.DEFAULT_ISLAND_PILL_SIZE;
+
+    assert.deepEqual(
+      DesktopIsland.resolvePersistedIslandPlacement(null, pillSize, [primary], primary),
+      {
+        x: 750,
+        y: 0,
+        dock: "top",
+        hAlign: "center",
+        pillX: 855,
+        pillY: 0,
+      },
+    );
+
+    assert.deepEqual(
+      DesktopIsland.resolvePersistedIslandPlacement(
+        { x: -1100, y: 24 },
+        pillSize,
+        [primary, leftMonitor],
+        primary,
+      ),
+      {
+        x: -1100,
+        y: 24,
+        dock: "none",
+        hAlign: "center",
+        pillX: -995,
+        pillY: 24,
+      },
     );
 
     // Unplugging the left monitor clamps the saved coordinates onto the primary display.
-    assert.deepEqual(DesktopIsland.clampIslandPosition({ x: -1100, y: 24 }, [primary], primary), {
-      x: 0,
-      y: 24,
-    });
-    assert.deepEqual(DesktopIsland.clampIslandPosition({ x: 3000, y: 900 }, [primary], primary), {
-      x: 1920 - DesktopIsland.ISLAND_WINDOW_WIDTH,
-      y: 1040 - DesktopIsland.ISLAND_WINDOW_HEIGHT,
-    });
-  });
+    assert.deepEqual(
+      DesktopIsland.resolvePersistedIslandPlacement(
+        { x: -1100, y: 24 },
+        pillSize,
+        [primary],
+        primary,
+      ),
+      {
+        x: 0,
+        y: 24,
+        dock: "left",
+        hAlign: "left",
+        pillX: 0,
+        pillY: 24,
+      },
+    );
 
-  it("magnetically snaps horizontally near top-center within threshold", () => {
-    const primary = { x: 0, y: 0, width: 1920, height: 1040 };
-    // topCenterX = (1920 - 420) / 2 = 750
     assert.deepEqual(
-      DesktopIsland.snapAndClampIslandPosition({ x: 768, y: 20 }, [primary], primary),
-      { x: 750, y: 20 },
-    );
-    // Outside horizontal threshold (> 22px) does not snap.
-    assert.deepEqual(
-      DesktopIsland.snapAndClampIslandPosition({ x: 780, y: 20 }, [primary], primary),
-      { x: 780, y: 20 },
-    );
-    // Below vertical threshold (> 36px) does not snap.
-    assert.deepEqual(
-      DesktopIsland.snapAndClampIslandPosition({ x: 760, y: 50 }, [primary], primary),
-      { x: 760, y: 50 },
+      DesktopIsland.resolvePersistedIslandPlacement(
+        { x: 3000, y: 2000 },
+        pillSize,
+        [primary],
+        primary,
+      ),
+      {
+        x: 1920 - DesktopIsland.ISLAND_WINDOW_WIDTH,
+        y: 1040 - pillSize.height,
+        dock: "right",
+        hAlign: "right",
+        pillX: 1920 - pillSize.width,
+        pillY: 1040 - pillSize.height,
+      },
     );
   });
 
@@ -471,6 +635,10 @@ describe("DesktopIsland & DesktopTray services", () => {
           };
 
           const primaryWorkArea = { x: 0, y: 0, width: 1920, height: 1040 };
+          let cursorPoint: Electron.Point = { x: 960, y: 16 };
+          let activeDragTick: (() => void) | null = null;
+          let dragIntervalClearedCount = 0;
+
           const islandPlatform: DesktopIsland.DesktopIslandPlatform = {
             ipcMain: {
               on: (channel, listener) => {
@@ -490,9 +658,17 @@ describe("DesktopIsland & DesktopTray services", () => {
               displays: [primaryWorkArea],
               primary: primaryWorkArea,
             }),
+            getCursorScreenPoint: () => cursorPoint,
             onDisplayChanged: () => () => {},
             popupMenu: (template, window) => {
               popupMenus.push({ template, window });
+            },
+            setDragInterval: (listener) => {
+              activeDragTick = listener;
+              return () => {
+                if (activeDragTick === listener) activeDragTick = null;
+                dragIntervalClearedCount += 1;
+              };
             },
           };
 
@@ -530,6 +706,7 @@ describe("DesktopIsland & DesktopTray services", () => {
                     Effect.sync(() => {
                       createdOptions.push(options);
                       createdBehaviors.push(behavior);
+                      overlay.setInitialPosition(options.x ?? 0, options.y ?? 0);
                       return overlay.window;
                     }),
                   main: Effect.succeedSome(main.window),
@@ -548,6 +725,8 @@ describe("DesktopIsland & DesktopTray services", () => {
             const snapshot = makeSnapshot();
             yield* island.publishSnapshot(snapshot);
             assert.equal(createdOptions.length, 1);
+            assert.equal(createdOptions[0]!.x, 750);
+            assert.equal(createdOptions[0]!.y, 0);
             assert.equal(createdOptions[0]!.width, 420);
             assert.equal(createdOptions[0]!.height, 480);
             assert.isTrue(createdOptions[0]!.transparent);
@@ -563,13 +742,13 @@ describe("DesktopIsland & DesktopTray services", () => {
             ]);
             assert.equal(tooltipUpdates.at(-1), "2 项任务进行中");
 
-            // Reveal happens after did-finish-load.
+            // Reveal happens after did-finish-load and pushes initial layout + snapshot.
             assert.equal(overlay.raw.showInactive.mock.calls.length, 0);
             overlay.webContentsOnceListeners.get("did-finish-load")?.();
             assert.equal(overlay.raw.showInactive.mock.calls.length, 1);
-            assert.deepEqual(overlay.webContents.send.mock.lastCall, [
-              ISLAND_SNAPSHOT_CHANNEL,
-              snapshot,
+            assert.deepEqual(overlay.webContents.send.mock.calls, [
+              [ISLAND_LAYOUT_CHANNEL, { dock: "top", hAlign: "center" }],
+              [ISLAND_SNAPSHOT_CHANNEL, snapshot],
             ]);
 
             // Hit-test toggling deduplicates identical booleans.
@@ -634,23 +813,59 @@ describe("DesktopIsland & DesktopTray services", () => {
             yield* Effect.promise(() => Promise.resolve());
             assert.deepEqual(events, ["send"]);
 
-            // Drag move + endDrag snaps & persists position.
+            // OS-cursor main-process drag loop across the full screen: far-left -> far-right -> endDrag.
             emitOverlayIpc(
-              ISLAND_MOVE_WINDOW_CHANNEL,
+              ISLAND_SURFACE_METRICS_CHANNEL,
               overlay.window.webContents,
               overlay.mainFrame,
-              { x: 760, y: 18 },
+              { width: 200, height: 34 },
             );
-            assert.deepEqual(overlay.raw.setPosition.mock.lastCall, [750, 18, false]);
+            // Default position is x=750, y=0, hAlign="center" => pillX = 750 + 110 = 860.
+            cursorPoint = { x: 960, y: 16 };
+            overlay.webContents.send.mockClear();
+            emitOverlayIpc(
+              ISLAND_BEGIN_DRAG_CHANNEL,
+              overlay.window.webContents,
+              overlay.mainFrame,
+            );
+            assert.isNotNull(activeDragTick);
 
-            emitOverlayIpc(ISLAND_END_DRAG_CHANNEL, overlay.window.webContents, overlay.mainFrame, {
-              x: 200,
-              y: 40,
-            });
+            // Drag to far-left edge (dx = -850 => rawPillX = 10 <= 20 => docks flush left).
+            cursorPoint = { x: 110, y: 216 };
+            activeDragTick?.();
+            assert.deepEqual(overlay.raw.setPosition.mock.lastCall, [0, 200, false]);
+            assert.deepEqual(overlay.webContents.send.mock.lastCall, [
+              ISLAND_LAYOUT_CHANNEL,
+              { dock: "left", hAlign: "left" },
+            ]);
+
+            // Drag across screen to far-right edge (dx = +860 => rawPillX = 1720 => docks flush right).
+            cursorPoint = { x: 1820, y: 316 };
+            activeDragTick?.();
+            assert.deepEqual(overlay.raw.setPosition.mock.lastCall, [
+              1920 - DesktopIsland.ISLAND_WINDOW_WIDTH,
+              300,
+              false,
+            ]);
+            assert.deepEqual(overlay.webContents.send.mock.lastCall, [
+              ISLAND_LAYOUT_CHANNEL,
+              { dock: "right", hAlign: "right" },
+            ]);
+
+            // End drag stops interval and persists { x, y, dock, hAlign }.
+            emitOverlayIpc(ISLAND_END_DRAG_CHANNEL, overlay.window.webContents, overlay.mainFrame);
             yield* Effect.promise(() => Promise.resolve());
-            assert.deepEqual((yield* appSettings.get).islandPosition, { x: 200, y: 40 });
+            assert.isNull(activeDragTick);
+            assert.equal(dragIntervalClearedCount, 1);
+            assert.deepEqual((yield* appSettings.get).islandPosition, {
+              x: 1920 - DesktopIsland.ISLAND_WINDOW_WIDTH,
+              y: 300,
+              dock: "right",
+              hAlign: "right",
+            });
 
-            // Double-click reset clears persisted islandPosition to null.
+            // Double-click reset clears persisted islandPosition to null and pushes flush top-center layout.
+            overlay.webContents.send.mockClear();
             emitOverlayIpc(
               ISLAND_RESET_POSITION_CHANNEL,
               overlay.window.webContents,
@@ -658,9 +873,13 @@ describe("DesktopIsland & DesktopTray services", () => {
             );
             yield* Effect.promise(() => Promise.resolve());
             assert.isNull((yield* appSettings.get).islandPosition);
-            assert.deepEqual(overlay.raw.setPosition.mock.lastCall, [750, 8, false]);
+            assert.deepEqual(overlay.raw.setPosition.mock.lastCall, [750, 0, false]);
+            assert.deepEqual(overlay.webContents.send.mock.lastCall, [
+              ISLAND_LAYOUT_CHANNEL,
+              { dock: "top", hAlign: "center" },
+            ]);
 
-            // Context menu builds localized Chinese labels and pops up on the island window.
+            // Context menu builds localized Chinese labels + Motion Style radio submenu.
             emitOverlayIpc(
               ISLAND_CONTEXT_MENU_CHANNEL,
               overlay.window.webContents,
@@ -674,11 +893,57 @@ describe("DesktopIsland & DesktopTray services", () => {
             assert.deepEqual(labels, [
               "打开主窗口",
               "提示音静音",
+              "动效风格",
               "空闲时：保留迷你胶囊",
               "空闲时：自动隐藏",
               "隐藏灵动岛",
               "退出",
             ]);
+            const motionSubmenuItem = popupMenus[0]!.template.find(
+              (item) => item.label === "动效风格",
+            );
+            const motionSubmenu = Array.isArray(motionSubmenuItem?.submenu)
+              ? motionSubmenuItem.submenu
+              : [];
+            assert.deepEqual(
+              motionSubmenu.map((item) => ({
+                label: item.label,
+                type: item.type,
+                checked: item.checked,
+              })),
+              [
+                { label: "流光激光轨 (Laser)", type: "radio", checked: true },
+                { label: "全息流彩光环 (Halo)", type: "radio", checked: false },
+                { label: "声波律动刻度 (Waveform)", type: "radio", checked: false },
+                { label: "赛博遥测扫描 (Telemetry)", type: "radio", checked: false },
+              ],
+            );
+
+            // Clicking a motion style radio item forwards set-motion-style WITHOUT activating main window.
+            events.length = 0;
+            motionSubmenu[2]?.click?.(
+              {} as Electron.MenuItem,
+              undefined,
+              {} as Electron.KeyboardEvent,
+            );
+            yield* Effect.promise(() => Promise.resolve());
+            assert.deepEqual(events, ["send"]);
+            assert.deepEqual(main.webContents.send.mock.lastCall, [
+              ISLAND_ACTION_CHANNEL,
+              { type: "set-motion-style", motionStyle: "waveform" },
+            ]);
+
+            // configure() forwards desktopIslandMotionStyle into the active snapshot.
+            overlay.webContents.send.mockClear();
+            yield* island.configure({
+              ...DEFAULT_CLIENT_SETTINGS,
+              desktopIslandMotionStyle: "telemetry",
+            });
+            assert.equal(
+              (overlay.webContents.send.mock.lastCall?.[1] as DesktopIslandSnapshot | undefined)
+                ?.motionStyle,
+              "telemetry",
+            );
 
             // Untrusted sender is ignored.
             events.length = 0;

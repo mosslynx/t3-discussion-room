@@ -20,6 +20,7 @@ import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/
 import {
   AgentFeedbackMode,
   DesktopIslandIdleMode,
+  DesktopIslandMotionStyle,
   IDLE_COMPACTION_MODES,
   globalIdleCompaction,
   DEFAULT_UNIFIED_SETTINGS,
@@ -188,6 +189,14 @@ const DESKTOP_ISLAND_IDLE_MODE_LABELS: Record<DesktopIslandIdleMode, string> = {
   "auto-hide": msg("Auto-hide"),
 };
 const isDesktopIslandIdleMode = Schema.is(DesktopIslandIdleMode);
+
+const DESKTOP_ISLAND_MOTION_STYLE_LABELS: Record<DesktopIslandMotionStyle, string> = {
+  laser: msg("Laser Rail"),
+  halo: msg("Conic Halo"),
+  waveform: msg("Live Waveform & Stages"),
+  telemetry: msg("Cyber Telemetry"),
+};
+const isDesktopIslandMotionStyle = Schema.is(DesktopIslandMotionStyle);
 
 const NOTIFICATION_SOUND_STYLE_LABELS: Record<NotificationSoundStyle, string> = {
   apple: msg("Apple Harmonic"),
@@ -555,8 +564,16 @@ export function useSettingsRestore(onRestored?: () => void) {
       ? [gt`Desktop Dynamic Island`]
       : []),
     ...(isElectron &&
+    settings.desktopIslandMotionStyle !== DEFAULT_UNIFIED_SETTINGS.desktopIslandMotionStyle
+      ? [gt`Island motion theme`]
+      : []),
+    ...(isElectron &&
     settings.desktopIslandIdleMode !== DEFAULT_UNIFIED_SETTINGS.desktopIslandIdleMode
       ? [gt`Island when idle`]
+      : []),
+    ...(isElectron &&
+    settings.desktopIslandSoundMuted !== DEFAULT_UNIFIED_SETTINGS.desktopIslandSoundMuted
+      ? [gt`Mute notification sound`]
       : []),
     ...(isElectron &&
     settings.desktopIslandNotifyCompletions !==
@@ -774,6 +791,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       notificationsOnlyWhenNeeded: DEFAULT_UNIFIED_SETTINGS.notificationsOnlyWhenNeeded,
       desktopCloseToTray: DEFAULT_UNIFIED_SETTINGS.desktopCloseToTray,
       desktopIslandEnabled: DEFAULT_UNIFIED_SETTINGS.desktopIslandEnabled,
+      desktopIslandMotionStyle: DEFAULT_UNIFIED_SETTINGS.desktopIslandMotionStyle,
       desktopIslandIdleMode: DEFAULT_UNIFIED_SETTINGS.desktopIslandIdleMode,
       desktopIslandSoundMuted: DEFAULT_UNIFIED_SETTINGS.desktopIslandSoundMuted,
       desktopIslandNotifyCompletions: DEFAULT_UNIFIED_SETTINGS.desktopIslandNotifyCompletions,
@@ -915,21 +933,137 @@ function AutoSettleDaysInput({
   );
 }
 
-export function GeneralSettingsPanel() {
+export function NotificationsSettingsPanel() {
   const gt = useGT();
   const m = useMessages();
   const setting = useSearchableSetting();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
-  const lastEnabledProjectGroupingMode = useRef<SidebarProjectGroupingMode>(
-    readLastEnabledProjectGroupingMode(),
-  );
-  const languageValue = SUPPORTED_LOCALES.includes(settings.language)
-    ? settings.language
-    : SYSTEM_LANGUAGE;
 
   return (
     <SettingsPageContainer>
+      {isElectron ? (
+        <SettingsSection id="desktop-island" title={gt`Desktop Dynamic Island & background`}>
+          <SettingsRow
+            {...setting("desktop-island-enabled")}
+            devicePreference
+            description={
+              <T>
+                Show a floating capsule with live multi-project discussions and task progress
+                without stealing focus. Drag freely or dock flush against the top, left, or right
+                screen edge.
+              </T>
+            }
+            control={
+              <Switch
+                checked={settings.desktopIslandEnabled}
+                onCheckedChange={(checked) => updateSettings({ desktopIslandEnabled: checked })}
+                aria-label={gt`Desktop Dynamic Island`}
+              />
+            }
+          />
+          <SettingsRow
+            {...setting("desktop-island-motion-style")}
+            devicePreference
+            description={
+              <T>
+                Choose the live progress bar and activity motion style for the Dynamic Island
+                capsule and multi-project board.
+              </T>
+            }
+            control={
+              <div className="flex w-full items-center gap-2 sm:w-auto">
+                <div className="min-w-0 flex-1 sm:w-52 sm:flex-none">
+                  <Select
+                    value={settings.desktopIslandMotionStyle}
+                    disabled={!settings.desktopIslandEnabled}
+                    onValueChange={(value) => {
+                      if (isDesktopIslandMotionStyle(value)) {
+                        updateSettings({ desktopIslandMotionStyle: value });
+                      }
+                    }}
+                  >
+                    <SelectTrigger size="sm" aria-label={gt`Island motion theme`}>
+                      <SelectValue>
+                        {m(DESKTOP_ISLAND_MOTION_STYLE_LABELS[settings.desktopIslandMotionStyle])}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup align="end" alignItemWithTrigger={false}>
+                      {DesktopIslandMotionStyle.literals.map((motionStyle) => (
+                        <SelectItem hideIndicator key={motionStyle} value={motionStyle}>
+                          {m(DESKTOP_ISLAND_MOTION_STYLE_LABELS[motionStyle])}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={!settings.desktopIslandEnabled}
+                  onClick={() => void window.desktopBridge?.island?.resetPosition?.()}
+                >
+                  <T>Reset position</T>
+                </Button>
+              </div>
+            }
+          />
+          <SettingsRow
+            {...setting("desktop-island-idle-mode")}
+            devicePreference
+            description={
+              <T>
+                Choose whether the Dynamic Island stays as a compact pill or hides automatically
+                when no tasks are running.
+              </T>
+            }
+            control={
+              <div className="w-full sm:w-44">
+                <Select
+                  value={settings.desktopIslandIdleMode}
+                  disabled={!settings.desktopIslandEnabled}
+                  onValueChange={(value) => {
+                    if (isDesktopIslandIdleMode(value)) {
+                      updateSettings({ desktopIslandIdleMode: value });
+                    }
+                  }}
+                >
+                  <SelectTrigger size="sm" aria-label={gt`Island when idle`}>
+                    <SelectValue>
+                      {m(DESKTOP_ISLAND_IDLE_MODE_LABELS[settings.desktopIslandIdleMode])}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup align="end" alignItemWithTrigger={false}>
+                    {DesktopIslandIdleMode.literals.map((idleMode) => (
+                      <SelectItem hideIndicator key={idleMode} value={idleMode}>
+                        {m(DESKTOP_ISLAND_IDLE_MODE_LABELS[idleMode])}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </div>
+            }
+          />
+          <SettingsRow
+            {...setting("desktop-close-to-tray")}
+            devicePreference
+            description={
+              <T>
+                Clicking the close button keeps T3 Code, running agents, discussions, and mobile
+                connections alive in the background system tray.
+              </T>
+            }
+            control={
+              <Switch
+                checked={settings.desktopCloseToTray}
+                onCheckedChange={(checked) => updateSettings({ desktopCloseToTray: checked })}
+                aria-label={gt`Close window to system tray`}
+              />
+            }
+          />
+        </SettingsSection>
+      ) : null}
+
       <SettingsSection id="notifications" title={gt`Notifications`}>
         <NotificationSettings />
         <SettingsRow
@@ -983,76 +1117,6 @@ export function GeneralSettingsPanel() {
               }
             />
             <SettingsRow
-              {...setting("desktop-close-to-tray")}
-              devicePreference
-              description={
-                <T>
-                  Clicking the close button keeps T3 Code, running agents, discussions, and mobile
-                  connections alive in the background system tray.
-                </T>
-              }
-              control={
-                <Switch
-                  checked={settings.desktopCloseToTray}
-                  onCheckedChange={(checked) => updateSettings({ desktopCloseToTray: checked })}
-                  aria-label={gt`Close window to system tray`}
-                />
-              }
-            />
-            <SettingsRow
-              {...setting("desktop-island-enabled")}
-              devicePreference
-              description={
-                <T>
-                  Show a floating capsule at the top of the screen with live multi-project
-                  discussions and implementation progress without interrupting fullscreen video.
-                </T>
-              }
-              control={
-                <Switch
-                  checked={settings.desktopIslandEnabled}
-                  onCheckedChange={(checked) => updateSettings({ desktopIslandEnabled: checked })}
-                  aria-label={gt`Desktop Dynamic Island`}
-                />
-              }
-            />
-            <SettingsRow
-              {...setting("desktop-island-idle-mode")}
-              devicePreference
-              description={
-                <T>
-                  Choose whether the Dynamic Island stays as a compact pill or hides automatically
-                  when no tasks are running.
-                </T>
-              }
-              control={
-                <div className="w-full sm:w-44">
-                  <Select
-                    value={settings.desktopIslandIdleMode}
-                    disabled={!settings.desktopIslandEnabled}
-                    onValueChange={(value) => {
-                      if (isDesktopIslandIdleMode(value)) {
-                        updateSettings({ desktopIslandIdleMode: value });
-                      }
-                    }}
-                  >
-                    <SelectTrigger size="sm" aria-label={gt`Island when idle`}>
-                      <SelectValue>
-                        {m(DESKTOP_ISLAND_IDLE_MODE_LABELS[settings.desktopIslandIdleMode])}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup align="end" alignItemWithTrigger={false}>
-                      {DesktopIslandIdleMode.literals.map((idleMode) => (
-                        <SelectItem hideIndicator key={idleMode} value={idleMode}>
-                          {m(DESKTOP_ISLAND_IDLE_MODE_LABELS[idleMode])}
-                        </SelectItem>
-                      ))}
-                    </SelectPopup>
-                  </Select>
-                </div>
-              }
-            />
-            <SettingsRow
               {...setting("desktop-island-notify-completions")}
               devicePreference
               description={
@@ -1068,6 +1132,22 @@ export function GeneralSettingsPanel() {
                     updateSettings({ desktopIslandNotifyCompletions: checked })
                   }
                   aria-label={gt`Notify on completions & conclusions`}
+                />
+              }
+            />
+            <SettingsRow
+              {...setting("desktop-island-sound-muted")}
+              devicePreference
+              description={
+                <T>Silence notification chimes while keeping visual Dynamic Island updates.</T>
+              }
+              control={
+                <Switch
+                  checked={settings.desktopIslandSoundMuted}
+                  onCheckedChange={(checked) =>
+                    updateSettings({ desktopIslandSoundMuted: checked })
+                  }
+                  aria-label={gt`Mute notification sound`}
                 />
               }
             />
@@ -1120,7 +1200,25 @@ export function GeneralSettingsPanel() {
           </>
         ) : null}
       </SettingsSection>
+    </SettingsPageContainer>
+  );
+}
 
+export function GeneralSettingsPanel() {
+  const gt = useGT();
+  const m = useMessages();
+  const setting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const lastEnabledProjectGroupingMode = useRef<SidebarProjectGroupingMode>(
+    readLastEnabledProjectGroupingMode(),
+  );
+  const languageValue = SUPPORTED_LOCALES.includes(settings.language)
+    ? settings.language
+    : SYSTEM_LANGUAGE;
+
+  return (
+    <SettingsPageContainer>
       <SettingsSection id="sidebar" title={gt`Sidebar`}>
         <SidebarNavigationSettings />
         <SettingsRow

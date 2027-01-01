@@ -252,6 +252,7 @@ export function startDesktopIslandCoordinator(
     const snapshot = buildDesktopIslandSnapshot({
       enabled: settings.desktopIslandEnabled,
       idleMode: settings.desktopIslandIdleMode,
+      motionStyle: settings.desktopIslandMotionStyle,
       soundMuted: settings.desktopIslandSoundMuted,
       locale: resolveLocale(),
       items: currentItems,
@@ -543,6 +544,10 @@ export function startDesktopIslandCoordinator(
       }
       case "set-idle-mode":
         void persistClientSettingsPatch({ desktopIslandIdleMode: action.idleMode });
+        schedulePublish(true);
+        return;
+      case "set-motion-style":
+        void persistClientSettingsPatch({ desktopIslandMotionStyle: action.motionStyle });
         schedulePublish(true);
         return;
       case "hide-island":

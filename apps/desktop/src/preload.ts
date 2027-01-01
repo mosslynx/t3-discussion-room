@@ -309,6 +309,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   island: {
     publishSnapshot: (snapshot) =>
       ipcRenderer.invoke(IpcChannels.ISLAND_PUBLISH_SNAPSHOT_CHANNEL, snapshot),
+    resetPosition: () =>
+      ipcRenderer.invoke(IpcChannels.ISLAND_MAIN_RESET_POSITION_CHANNEL, undefined),
     onAction: (listener) => {
       const wrappedListener = (_event: Electron.IpcRendererEvent, action: unknown) => {
         if (typeof action !== "object" || action === null) return;

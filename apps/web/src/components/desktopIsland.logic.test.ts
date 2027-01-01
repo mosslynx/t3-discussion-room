@@ -40,6 +40,8 @@ function makeThreadShell(
     latestRunId: string | null;
     activeRunId: string | null;
     updatedAt: string;
+    latestRunStartedAt: string | null;
+    activityRunStartedAt: string | null;
     completedAt: string | null;
     archivedAt: string | null;
     lineage: OrchestrationV2ThreadShell["lineage"];
@@ -102,7 +104,20 @@ function makeThreadShell(
     createdAt: updatedAt,
     updatedAt,
     latestRunRequestedAt: updatedAt,
-    latestRunStartedAt: updatedAt,
+    latestRunStartedAt:
+      overrides.latestRunStartedAt === undefined
+        ? updatedAt
+        : overrides.latestRunStartedAt === null
+          ? null
+          : DateTime.makeUnsafe(overrides.latestRunStartedAt),
+    ...(overrides.activityRunStartedAt !== undefined
+      ? {
+          activityRunStartedAt:
+            overrides.activityRunStartedAt === null
+              ? null
+              : DateTime.makeUnsafe(overrides.activityRunStartedAt),
+        }
+      : {}),
     latestRunCompletedAt: completedAt,
     archivedAt: overrides.archivedAt ? DateTime.makeUnsafe(overrides.archivedAt) : null,
     settledOverride: null,
@@ -119,8 +134,10 @@ function makeDiscussionRun(
     title: string;
     status: WorkflowRun["status"];
     detail: string | null;
+    startedAt: string;
     updatedAt: string;
     endedAt: string | null;
+    progress: WorkflowRun["progress"];
     archived: boolean;
   }> = {},
 ): WorkflowRun {
@@ -141,7 +158,8 @@ function makeDiscussionRun(
     parentRunId: null,
     parentStep: null,
     tags,
-    startedAt: BASE_NOW_ISO,
+    ...(overrides.progress !== undefined ? { progress: overrides.progress } : {}),
+    startedAt: overrides.startedAt ?? BASE_NOW_ISO,
     updatedAt: overrides.updatedAt ?? BASE_NOW_ISO,
     endedAt: overrides.endedAt ?? null,
   };
@@ -239,10 +257,142 @@ describe("desktopIsland.logic", () => {
       statusLabel: "实施中",
       progressDetail: "Compiling shaders and running tests",
       subagentSummary: "2 个子代理运行中 · 仙法对波、云海狂飙",
+      progressRatio: 0.06,
+      startedAtMs: BASE_NOW_MS,
       needsUser: false,
     });
     // Hydration baseline does not emit transition banners.
     expect(result.transitions).toEqual([]);
+  });
+
+  it("derives real progressRatio and startedAtMs for single-agent, multi-subagent, completed, and discussion items", () => {
+    const projects = new Map<string, string>([[`${ENV_ID}:proj-video`, "video"]]);
+    const runStartIso = "2027-01-01T11:58:00.000Z";
+    const runStartMs = Date.parse(runStartIso);
+
+    const singleAgent = makeThreadShell({
+      id: "single-1",
+      title: "Single agent coding",
+      status: "running",
+      activityRunStartedAt: runStartIso,
+    });
+
+    const parentPartial = makeThreadShell({
+      id: "multi-1",
+      title: "Coordinated build",
+      status: "running",
+      latestRunStartedAt: runStartIso,
+    });
+    const doneSub = makeThreadShell({
+      id: "multi-sub-1",
+      status: "completed",
+      completedAt: BASE_NOW_ISO,
+      lineage: {
+        rootThreadId: parentPartial.id,
+        parentThreadId: parentPartial.id,
+        relationshipToParent: "subagent",
+      },
+    });
+    const runningSub = makeThreadShell({
+      id: "multi-sub-2",
+      status: "running",
+      lineage: {
+        rootThreadId: parentPartial.id,
+        parentThreadId: parentPartial.id,
+        relationshipToParent: "subagent",
+      },
+    });
+
+    const finished = makeThreadShell({
+      id: "done-1",
+      title: "Completed task",
+      status: "completed",
+      completedAt: BASE_NOW_ISO,
+    });
+
+    const threadResult = evaluateEnvironmentThreadsForIsland({
+      environmentId: ENV_ID,
+      threads: [singleAgent, parentPartial, doneSub, runningSub, finished],
+      pendingSubagentRequests: new Map(),
+      delegatedUnderParent: new Set(),
+      projectTitlesByKey: projects,
+      previousBaselines: new Map(),
+      hydrated: false,
+      locale: "en",
+      nowMs: BASE_NOW_MS,
+      nextBannerId: createBannerIdFactory(),
+    });
+
+    const singleItem = threadResult.items.find((item) => item.id === `thread:${ENV_ID}:single-1`);
+    expect(singleItem?.progressRatio).toBeNull();
+    expect(singleItem?.startedAtMs).toBe(runStartMs);
+
+    const multiItem = threadResult.items.find((item) => item.id === `thread:${ENV_ID}:multi-1`);
+    expect(multiItem?.progressRatio).toBe(0.5);
+    expect(multiItem?.startedAtMs).toBe(runStartMs);
+
+    const doneItem = threadResult.items.find((item) => item.id === `thread:${ENV_ID}:done-1`);
+    expect(doneItem?.progressRatio).toBe(1);
+    expect(doneItem?.startedAtMs).toBeNull();
+
+    const stepStartIso = "2027-01-01T11:59:30.000Z";
+    const stepStartMs = Date.parse(stepStartIso);
+    const discussionResult = evaluateEnvironmentDiscussionsForIsland({
+      environmentId: ENV_ID,
+      runs: [
+        makeDiscussionRun({
+          runId: "d-indet",
+          status: "running",
+          detail: "Collecting opinions",
+          startedAt: runStartIso,
+        }),
+        makeDiscussionRun({
+          runId: "d-counted",
+          status: "running",
+          detail: "Round 2/4",
+          startedAt: runStartIso,
+          progress: {
+            done: 3,
+            failed: 0,
+            step: {
+              name: "reply-1-0-2",
+              kind: "agent",
+              status: "running",
+              startedAt: stepStartIso,
+            },
+          },
+        }),
+        makeDiscussionRun({
+          runId: "d-done",
+          status: "waiting",
+          detail: "Round ready",
+        }),
+      ],
+      projectTitlesByKey: projects,
+      previousBaselines: new Map(),
+      hydrated: false,
+      locale: "en",
+      nowMs: BASE_NOW_MS,
+      nextBannerId: createBannerIdFactory(),
+    });
+
+    const indetDisc = discussionResult.items.find(
+      (item) => item.id === `discussion:${ENV_ID}:d-indet`,
+    );
+    expect(indetDisc?.progressRatio).toBeNull();
+    expect(indetDisc?.startedAtMs).toBe(runStartMs);
+
+    const countedDisc = discussionResult.items.find(
+      (item) => item.id === `discussion:${ENV_ID}:d-counted`,
+    );
+    expect(countedDisc?.progressRatio).toBe(0.5);
+    expect(countedDisc?.startedAtMs).toBe(stepStartMs);
+
+    const doneDisc = discussionResult.items.find(
+      (item) => item.id === `discussion:${ENV_ID}:d-done`,
+    );
+    expect(doneDisc?.progressRatio).toBe(1);
+    expect(doneDisc?.startedAtMs).toBeNull();
   });
 
   it("emits thread completion, attention, and failure transition banners only after hydration", () => {
@@ -466,6 +616,8 @@ describe("desktopIsland.logic", () => {
         statusLabel: "实施中",
         progressDetail: null,
         subagentSummary: null,
+        progressRatio: null,
+        startedAtMs: BASE_NOW_MS,
         updatedAtMs: BASE_NOW_MS + 1000,
         needsUser: false,
       },
@@ -483,6 +635,8 @@ describe("desktopIsland.logic", () => {
         statusLabel: "讨论中",
         progressDetail: null,
         subagentSummary: null,
+        progressRatio: 0.5,
+        startedAtMs: BASE_NOW_MS + 500,
         updatedAtMs: BASE_NOW_MS + 2000,
         needsUser: false,
       },
@@ -500,6 +654,8 @@ describe("desktopIsland.logic", () => {
         statusLabel: "实施中",
         progressDetail: null,
         subagentSummary: null,
+        progressRatio: null,
+        startedAtMs: BASE_NOW_MS,
         updatedAtMs: BASE_NOW_MS + 500,
         needsUser: false,
       },
@@ -508,6 +664,7 @@ describe("desktopIsland.logic", () => {
     const multiProjectSnap = buildDesktopIslandSnapshot({
       enabled: true,
       idleMode: "compact",
+      motionStyle: "laser",
       soundMuted: false,
       locale: "zh",
       items: runningItems,
@@ -519,14 +676,37 @@ describe("desktopIsland.logic", () => {
     expect(multiProjectSnap.runningProjectCount).toBe(3);
     expect(multiProjectSnap.runningTaskCount).toBe(3);
     expect(multiProjectSnap.attentionCount).toBe(0);
+    expect(multiProjectSnap.motionStyle).toBe("laser");
     expect(multiProjectSnap.headline).toBe("3 个项目进行中");
     expect(multiProjectSnap.subheadline).toBe("game · video · huaban");
     expect(sameDesktopIslandSnapshot(multiProjectSnap, { ...multiProjectSnap })).toBe(true);
+    expect(
+      sameDesktopIslandSnapshot(multiProjectSnap, { ...multiProjectSnap, motionStyle: "halo" }),
+    ).toBe(false);
+    expect(
+      sameDesktopIslandSnapshot(
+        multiProjectSnap,
+        buildDesktopIslandSnapshot({
+          enabled: true,
+          idleMode: "compact",
+          motionStyle: "laser",
+          soundMuted: false,
+          locale: "zh",
+          items: runningItems.map((item, idx) =>
+            idx === 1 ? { ...item, progressRatio: 0.75 } : item,
+          ),
+          projectTitlesByKey: projects,
+          banner: null,
+          nowMs: BASE_NOW_MS + 3000,
+        }),
+      ),
+    ).toBe(false);
 
     // Adding an attention item sorts that project first and switches the headline to attention.
     const withAttention = buildDesktopIslandSnapshot({
       enabled: true,
       idleMode: "compact",
+      motionStyle: "waveform",
       soundMuted: false,
       locale: "zh",
       items: [
@@ -545,6 +725,8 @@ describe("desktopIsland.logic", () => {
           statusLabel: "待审批",
           progressDetail: "Waiting for approval",
           subagentSummary: null,
+          progressRatio: null,
+          startedAtMs: null,
           updatedAtMs: BASE_NOW_MS + 4000,
           needsUser: true,
         },
@@ -555,6 +737,7 @@ describe("desktopIsland.logic", () => {
     });
 
     expect(withAttention.groups[0]?.projectTitle).toBe("huaban");
+    expect(withAttention.motionStyle).toBe("waveform");
     expect(withAttention.headline).toBe("huaban · 待审批");
     expect(withAttention.subheadline).toBe("Confirm SVG overwrite");
 
@@ -562,6 +745,7 @@ describe("desktopIsland.logic", () => {
     const idleSnap = buildDesktopIslandSnapshot({
       enabled: true,
       idleMode: "auto-hide",
+      motionStyle: "telemetry",
       soundMuted: true,
       locale: "en",
       items: [],
@@ -571,6 +755,7 @@ describe("desktopIsland.logic", () => {
     });
     expect(idleSnap.headline).toBe("T3 Idle");
     expect(idleSnap.subheadline).toBeNull();
+    expect(idleSnap.motionStyle).toBe("telemetry");
     expect(sameDesktopIslandSnapshot(withAttention, idleSnap)).toBe(false);
   });
 });

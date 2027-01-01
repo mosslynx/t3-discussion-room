@@ -17,6 +17,8 @@ const DesktopSettingsPatch = Schema.Struct({
       Schema.Struct({
         x: Schema.Number,
         y: Schema.Number,
+        dock: Schema.optionalKey(Schema.Literals(["top", "left", "right", "none"])),
+        hAlign: Schema.optionalKey(Schema.Literals(["left", "center", "right"])),
       }),
     ),
   ),
@@ -418,9 +420,44 @@ describe("DesktopSettings", () => {
         assert.isFalse((yield* settings.setIslandPosition({ x: 640, y: 12 })).changed);
         assert.deepEqual((yield* settings.load).islandPosition, { x: 640, y: 12 });
 
+        const docked = yield* settings.setIslandPosition({
+          x: 0,
+          y: 220,
+          dock: "left",
+          hAlign: "left",
+        });
+        assert.isTrue(docked.changed);
+        assert.deepEqual(docked.settings.islandPosition, {
+          x: 0,
+          y: 220,
+          dock: "left",
+          hAlign: "left",
+        });
+        assert.isFalse(
+          (yield* settings.setIslandPosition({ x: 0, y: 220, dock: "left", hAlign: "left" }))
+            .changed,
+        );
+        assert.deepEqual((yield* settings.load).islandPosition, {
+          x: 0,
+          y: 220,
+          dock: "left",
+          hAlign: "left",
+        });
+
         const reset = yield* settings.setIslandPosition(null);
         assert.isTrue(reset.changed);
         assert.isNull((yield* settings.load).islandPosition);
+
+        // Unknown future dock values drop only the unreadable key while keeping x/y.
+        yield* fileSystem.writeFileString(
+          environment.desktopSettingsPath,
+          `{ "islandPosition": { "x": 120, "y": 40, "dock": "bottom", "hAlign": "left" } }\n`,
+        );
+        assert.deepEqual((yield* settings.load).islandPosition, {
+          x: 120,
+          y: 40,
+          hAlign: "left",
+        });
 
         yield* fileSystem.writeFileString(
           environment.desktopSettingsPath,
