@@ -1,5 +1,6 @@
 import type {
   DesktopBridge,
+  DesktopIslandAction,
   DesktopPreviewAnnotationVoiceEvent,
   DesktopPreviewFindResultEvent,
   DesktopPreviewOpenLinkEvent,
@@ -304,6 +305,20 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       ipcRenderer.invoke(IpcChannels.APPLE_SPEECH_PREPARE_CHANNEL, locale),
     transcribe: (input: { locale: string; pcm: Uint8Array }) =>
       ipcRenderer.invoke(IpcChannels.APPLE_SPEECH_TRANSCRIBE_CHANNEL, input),
+  },
+  island: {
+    publishSnapshot: (snapshot) =>
+      ipcRenderer.invoke(IpcChannels.ISLAND_PUBLISH_SNAPSHOT_CHANNEL, snapshot),
+    onAction: (listener) => {
+      const wrappedListener = (_event: Electron.IpcRendererEvent, action: unknown) => {
+        if (typeof action !== "object" || action === null) return;
+        listener(action as DesktopIslandAction);
+      };
+      ipcRenderer.on(IpcChannels.ISLAND_ACTION_CHANNEL, wrappedListener);
+      return () => {
+        ipcRenderer.removeListener(IpcChannels.ISLAND_ACTION_CHANNEL, wrappedListener);
+      };
+    },
   },
   openSystemSettings: (pane: string) =>
     ipcRenderer.invoke(IpcChannels.OPEN_SYSTEM_SETTINGS_CHANNEL, pane),

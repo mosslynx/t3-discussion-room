@@ -19,11 +19,13 @@ import type { DesktopUpdateChannel } from "@t3tools/contracts/ipc";
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   AgentFeedbackMode,
+  DesktopIslandIdleMode,
   IDLE_COMPACTION_MODES,
   globalIdleCompaction,
   DEFAULT_UNIFIED_SETTINGS,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
+  NotificationSoundStyle,
   SidebarProjectSortOrder,
   ScreenReaderAnnouncements,
   ToolCallVisibility,
@@ -56,6 +58,7 @@ import {
 } from "../../components/desktopUpdate.logic";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
+import { playConfiguredNotificationCue } from "../../appleNotificationAudio";
 import { isElectron } from "../../env";
 import { buildHostedChannelSelectionUrl, type HostedAppChannel } from "../../hostedPairing";
 import {
@@ -179,6 +182,18 @@ const QUIT_CONFIRMATION_MODE_LABELS: Record<QuitConfirmationMode, string> = {
   hold: msg("Hold"),
   "double-click": msg("Double press"),
 };
+
+const DESKTOP_ISLAND_IDLE_MODE_LABELS: Record<DesktopIslandIdleMode, string> = {
+  compact: msg("Compact pill"),
+  "auto-hide": msg("Auto-hide"),
+};
+const isDesktopIslandIdleMode = Schema.is(DesktopIslandIdleMode);
+
+const NOTIFICATION_SOUND_STYLE_LABELS: Record<NotificationSoundStyle, string> = {
+  apple: msg("Apple Harmonic"),
+  classic: msg("Classic"),
+};
+const isNotificationSoundStyle = Schema.is(NotificationSoundStyle);
 
 const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("codex");
 function AboutVersionSection() {
@@ -532,6 +547,26 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(isElectron && !settings.hostRequestNotificationsEnabled
       ? [gt`T3 Connect join requests`]
       : []),
+    ...(isElectron && settings.desktopCloseToTray !== DEFAULT_UNIFIED_SETTINGS.desktopCloseToTray
+      ? [gt`Close window to system tray`]
+      : []),
+    ...(isElectron &&
+    settings.desktopIslandEnabled !== DEFAULT_UNIFIED_SETTINGS.desktopIslandEnabled
+      ? [gt`Desktop Dynamic Island`]
+      : []),
+    ...(isElectron &&
+    settings.desktopIslandIdleMode !== DEFAULT_UNIFIED_SETTINGS.desktopIslandIdleMode
+      ? [gt`Island when idle`]
+      : []),
+    ...(isElectron &&
+    settings.desktopIslandNotifyCompletions !==
+      DEFAULT_UNIFIED_SETTINGS.desktopIslandNotifyCompletions
+      ? [gt`Notify on completions & conclusions`]
+      : []),
+    ...(isElectron &&
+    settings.notificationSoundStyle !== DEFAULT_UNIFIED_SETTINGS.notificationSoundStyle
+      ? [gt`Sound style`]
+      : []),
     ...(settings.inAppNotificationsEnabled !== DEFAULT_UNIFIED_SETTINGS.inAppNotificationsEnabled
       ? [gt`In-app notifications`]
       : []),
@@ -737,6 +772,12 @@ export function useSettingsRestore(onRestored?: () => void) {
       hostRequestNotificationsEnabled: DEFAULT_UNIFIED_SETTINGS.hostRequestNotificationsEnabled,
       inAppNotificationsEnabled: DEFAULT_UNIFIED_SETTINGS.inAppNotificationsEnabled,
       notificationsOnlyWhenNeeded: DEFAULT_UNIFIED_SETTINGS.notificationsOnlyWhenNeeded,
+      desktopCloseToTray: DEFAULT_UNIFIED_SETTINGS.desktopCloseToTray,
+      desktopIslandEnabled: DEFAULT_UNIFIED_SETTINGS.desktopIslandEnabled,
+      desktopIslandIdleMode: DEFAULT_UNIFIED_SETTINGS.desktopIslandIdleMode,
+      desktopIslandSoundMuted: DEFAULT_UNIFIED_SETTINGS.desktopIslandSoundMuted,
+      desktopIslandNotifyCompletions: DEFAULT_UNIFIED_SETTINGS.desktopIslandNotifyCompletions,
+      notificationSoundStyle: DEFAULT_UNIFIED_SETTINGS.notificationSoundStyle,
       wordWrap: DEFAULT_UNIFIED_SETTINGS.wordWrap,
       persistComposerContextStrip: DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip,
       sharedPanelWidth: DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth,
@@ -922,24 +963,161 @@ export function GeneralSettingsPanel() {
           }
         />
         {isElectron ? (
-          <SettingsRow
-            {...setting("host-request-notifications")}
-            description={
-              <T>
-                Show a notification when a machine asks to join. Dismissing or rejecting a request
-                silences new notifications for 24 hours.
-              </T>
-            }
-            control={
-              <Switch
-                checked={settings.hostRequestNotificationsEnabled}
-                onCheckedChange={(checked) =>
-                  updateSettings({ hostRequestNotificationsEnabled: checked })
-                }
-                aria-label={gt`T3 Connect join requests`}
-              />
-            }
-          />
+          <>
+            <SettingsRow
+              {...setting("host-request-notifications")}
+              description={
+                <T>
+                  Show a notification when a machine asks to join. Dismissing or rejecting a request
+                  silences new notifications for 24 hours.
+                </T>
+              }
+              control={
+                <Switch
+                  checked={settings.hostRequestNotificationsEnabled}
+                  onCheckedChange={(checked) =>
+                    updateSettings({ hostRequestNotificationsEnabled: checked })
+                  }
+                  aria-label={gt`T3 Connect join requests`}
+                />
+              }
+            />
+            <SettingsRow
+              {...setting("desktop-close-to-tray")}
+              devicePreference
+              description={
+                <T>
+                  Clicking the close button keeps T3 Code, running agents, discussions, and mobile
+                  connections alive in the background system tray.
+                </T>
+              }
+              control={
+                <Switch
+                  checked={settings.desktopCloseToTray}
+                  onCheckedChange={(checked) => updateSettings({ desktopCloseToTray: checked })}
+                  aria-label={gt`Close window to system tray`}
+                />
+              }
+            />
+            <SettingsRow
+              {...setting("desktop-island-enabled")}
+              devicePreference
+              description={
+                <T>
+                  Show a floating capsule at the top of the screen with live multi-project
+                  discussions and implementation progress without interrupting fullscreen video.
+                </T>
+              }
+              control={
+                <Switch
+                  checked={settings.desktopIslandEnabled}
+                  onCheckedChange={(checked) => updateSettings({ desktopIslandEnabled: checked })}
+                  aria-label={gt`Desktop Dynamic Island`}
+                />
+              }
+            />
+            <SettingsRow
+              {...setting("desktop-island-idle-mode")}
+              devicePreference
+              description={
+                <T>
+                  Choose whether the Dynamic Island stays as a compact pill or hides automatically
+                  when no tasks are running.
+                </T>
+              }
+              control={
+                <div className="w-full sm:w-44">
+                  <Select
+                    value={settings.desktopIslandIdleMode}
+                    disabled={!settings.desktopIslandEnabled}
+                    onValueChange={(value) => {
+                      if (isDesktopIslandIdleMode(value)) {
+                        updateSettings({ desktopIslandIdleMode: value });
+                      }
+                    }}
+                  >
+                    <SelectTrigger size="sm" aria-label={gt`Island when idle`}>
+                      <SelectValue>
+                        {m(DESKTOP_ISLAND_IDLE_MODE_LABELS[settings.desktopIslandIdleMode])}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup align="end" alignItemWithTrigger={false}>
+                      {DesktopIslandIdleMode.literals.map((idleMode) => (
+                        <SelectItem hideIndicator key={idleMode} value={idleMode}>
+                          {m(DESKTOP_ISLAND_IDLE_MODE_LABELS[idleMode])}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+              }
+            />
+            <SettingsRow
+              {...setting("desktop-island-notify-completions")}
+              devicePreference
+              description={
+                <T>
+                  Play a chime and show an Island banner when an implementation finishes, a
+                  discussion round reaches conclusion, or a stage review completes.
+                </T>
+              }
+              control={
+                <Switch
+                  checked={settings.desktopIslandNotifyCompletions}
+                  onCheckedChange={(checked) =>
+                    updateSettings({ desktopIslandNotifyCompletions: checked })
+                  }
+                  aria-label={gt`Notify on completions & conclusions`}
+                />
+              }
+            />
+            <SettingsRow
+              {...setting("notification-sound-style")}
+              devicePreference
+              description={
+                <T>
+                  Choose the chime style for completion, attention, and error alerts across
+                  implementations and discussions.
+                </T>
+              }
+              control={
+                <div className="flex w-full items-center gap-2 sm:w-auto">
+                  <div className="min-w-0 flex-1 sm:w-44 sm:flex-none">
+                    <Select
+                      value={settings.notificationSoundStyle}
+                      onValueChange={(value) => {
+                        if (isNotificationSoundStyle(value)) {
+                          updateSettings({ notificationSoundStyle: value });
+                        }
+                      }}
+                    >
+                      <SelectTrigger size="sm" aria-label={gt`Sound style`}>
+                        <SelectValue>
+                          {m(NOTIFICATION_SOUND_STYLE_LABELS[settings.notificationSoundStyle])}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup align="end" alignItemWithTrigger={false}>
+                        {NotificationSoundStyle.literals.map((style) => (
+                          <SelectItem hideIndicator key={style} value={style}>
+                            {m(NOTIFICATION_SOUND_STYLE_LABELS[style])}
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() =>
+                      void playConfiguredNotificationCue("completion", { force: true })
+                    }
+                  >
+                    {gt({ context: "noun, a sample of the voice" })`Preview`}
+                  </Button>
+                </div>
+              }
+            />
+          </>
         ) : null}
       </SettingsSection>
 

@@ -43,6 +43,7 @@ import * as DesktopState from "./DesktopState.ts";
 import * as DesktopRemoteUpdates from "../updates/DesktopRemoteUpdates.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
+import * as DesktopIsland from "../window/DesktopIsland.ts";
 import * as DesktopTray from "../window/DesktopTray.ts";
 import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
@@ -326,6 +327,7 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: bool
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
   const snapShot = yield* DesktopSnapShot.DesktopSnapShot;
   const tray = yield* DesktopTray.DesktopTray;
+  const island = yield* DesktopIsland.DesktopIsland;
   const appActivation = yield* DesktopAppActivation.DesktopAppActivation;
   const settings = yield* desktopSettings.get;
   if (settings.localEnvironmentEnabled && (!backendStarted || (yield* Ref.get(state.quitting)))) {
@@ -342,6 +344,9 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: bool
     Effect.catch((error) => logStartupError("desktop app control socket unavailable", { error })),
   );
   yield* Effect.forkScoped(tray.initialize, {
+    startImmediately: true,
+  });
+  yield* Effect.forkScoped(island.initialize, {
     startImmediately: true,
   });
   // Only the user's own login shell PATH shows every t3 a new terminal runs; a fresh install has

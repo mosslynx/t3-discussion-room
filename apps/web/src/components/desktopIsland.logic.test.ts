@@ -1,0 +1,576 @@
+import {
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  DISCUSSION_ARCHIVED_TAG,
+  DISCUSSION_WORKFLOW,
+  discussionProjectTag,
+  type WorkflowRun,
+} from "@t3tools/contracts/workflow";
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  buildDesktopIslandSnapshot,
+  cleanIslandSnippet,
+  evaluateEnvironmentDiscussionsForIsland,
+  evaluateEnvironmentThreadsForIsland,
+  pickHighestPriorityTransition,
+  resolveDesktopIslandLocale,
+  sameDesktopIslandSnapshot,
+} from "./desktopIsland.logic";
+
+const ENV_ID = EnvironmentId.make("env-1");
+const BASE_NOW_ISO = "2027-01-01T12:00:00.000Z";
+const BASE_NOW_MS = Date.parse(BASE_NOW_ISO);
+
+function makeThreadShell(
+  overrides: Partial<{
+    id: string;
+    projectId: string;
+    title: string;
+    status: OrchestrationV2ThreadShell["status"];
+    latestRunId: string | null;
+    activeRunId: string | null;
+    updatedAt: string;
+    completedAt: string | null;
+    archivedAt: string | null;
+    lineage: OrchestrationV2ThreadShell["lineage"];
+    pendingRuntimeRequest: OrchestrationV2ThreadShell["pendingRuntimeRequest"];
+    latestVisibleMessage: OrchestrationV2ThreadShell["latestVisibleMessage"];
+    pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"];
+    runningSubagentCount: number;
+    lastError: string | null;
+    lastErrorClass: OrchestrationV2ThreadShell["lastErrorClass"];
+  }> = {},
+): OrchestrationV2ThreadShell {
+  const id = ThreadId.make(overrides.id ?? "thread-1");
+  const updatedAt = DateTime.makeUnsafe(overrides.updatedAt ?? BASE_NOW_ISO);
+  const completedAt =
+    overrides.completedAt === undefined
+      ? null
+      : overrides.completedAt === null
+        ? null
+        : DateTime.makeUnsafe(overrides.completedAt);
+  return {
+    id,
+    projectId: ProjectId.make(overrides.projectId ?? "proj-video"),
+    title: overrides.title ?? "Implement video pipeline",
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    lineage: overrides.lineage ?? {
+      rootThreadId: id,
+      parentThreadId: null,
+      relationshipToParent: null,
+    },
+    forkedFrom: null,
+    createdBy: "user",
+    creationSource: "web",
+    activeProviderThreadId: null,
+    latestRunId:
+      overrides.latestRunId === null ? null : RunId.make(overrides.latestRunId ?? "run-1"),
+    activeRunId:
+      overrides.activeRunId === undefined
+        ? null
+        : overrides.activeRunId === null
+          ? null
+          : RunId.make(overrides.activeRunId),
+    status: overrides.status ?? "running",
+    lastError: overrides.lastError ?? null,
+    lastErrorClass: overrides.lastErrorClass ?? null,
+    pendingRuntimeRequest: overrides.pendingRuntimeRequest ?? null,
+    latestVisibleMessage: overrides.latestVisibleMessage ?? null,
+    latestUserMessageAt: null,
+    hasActionableProposedPlan: false,
+    pendingBackgroundTasks: overrides.pendingBackgroundTasks ?? [],
+    ...(overrides.runningSubagentCount !== undefined
+      ? { runningSubagentCount: overrides.runningSubagentCount }
+      : {}),
+    itemCount: 1,
+    visibleItemCount: 1,
+    createdAt: updatedAt,
+    updatedAt,
+    latestRunRequestedAt: updatedAt,
+    latestRunStartedAt: updatedAt,
+    latestRunCompletedAt: completedAt,
+    archivedAt: overrides.archivedAt ? DateTime.makeUnsafe(overrides.archivedAt) : null,
+    settledOverride: null,
+    settledAt: null,
+    lastVisitedAt: null,
+    deletedAt: null,
+  } as OrchestrationV2ThreadShell;
+}
+
+function makeDiscussionRun(
+  overrides: Partial<{
+    runId: string;
+    projectId: string;
+    title: string;
+    status: WorkflowRun["status"];
+    detail: string | null;
+    updatedAt: string;
+    endedAt: string | null;
+    archived: boolean;
+  }> = {},
+): WorkflowRun {
+  const projectId = overrides.projectId ?? "proj-video";
+  const tags = [discussionProjectTag(projectId)];
+  if (overrides.archived) tags.push(DISCUSSION_ARCHIVED_TAG);
+  return {
+    runId: overrides.runId ?? "disc-1",
+    workflow: DISCUSSION_WORKFLOW,
+    version: 1,
+    title: overrides.title ?? "Architecture discussion",
+    status: overrides.status ?? "running",
+    detail: overrides.detail ?? null,
+    result: null,
+    pauses: 0,
+    retired: false,
+    resumesAt: null,
+    parentRunId: null,
+    parentStep: null,
+    tags,
+    startedAt: BASE_NOW_ISO,
+    updatedAt: overrides.updatedAt ?? BASE_NOW_ISO,
+    endedAt: overrides.endedAt ?? null,
+  };
+}
+
+function createBannerIdFactory() {
+  let seq = 0;
+  return () => `banner-${(seq += 1)}`;
+}
+
+describe("desktopIsland.logic", () => {
+  it("resolves locale and cleans concise markdown progress snippets", () => {
+    expect(resolveDesktopIslandLocale("zh", [], ["en-US"])).toBe("zh");
+    expect(resolveDesktopIslandLocale("system", ["zh-CN"], ["en-US"])).toBe("zh");
+    expect(resolveDesktopIslandLocale("en", ["zh-CN"], ["zh-CN"])).toBe("en");
+
+    expect(cleanIslandSnippet("  ## Heading\n\n- Running `vp test`  \n```ts\ncode\n```  ")).toBe(
+      "Heading Running vp test",
+    );
+    expect(cleanIslandSnippet("a".repeat(90), 20)).toBe(`${"a".repeat(19)}…`);
+  });
+
+  it("rolls up active and cross-project child subagents onto top-level implementation threads", () => {
+    const projects = new Map<string, string>([
+      [`${ENV_ID}:proj-video`, "video"],
+      [`${ENV_ID}:proj-xianfa`, "仙法对波"],
+      [`${ENV_ID}:proj-yunhai`, "云海狂飙"],
+    ]);
+
+    const parent = makeThreadShell({
+      id: "parent-1",
+      projectId: "proj-video",
+      title: "Build rendering pipeline",
+      status: "running",
+      latestVisibleMessage: {
+        id: MessageId.make("m-1"),
+        role: "assistant",
+        text: "Compiling shaders and running tests",
+        updatedAt: DateTime.makeUnsafe(BASE_NOW_ISO),
+      },
+    });
+    const sub1 = makeThreadShell({
+      id: "sub-1",
+      projectId: "proj-xianfa",
+      title: "Shader subagent",
+      status: "running",
+      lineage: {
+        rootThreadId: parent.id,
+        parentThreadId: parent.id,
+        relationshipToParent: "subagent",
+      },
+    });
+    const sub2 = makeThreadShell({
+      id: "sub-2",
+      projectId: "proj-yunhai",
+      title: "Physics subagent",
+      status: "running",
+      lineage: {
+        rootThreadId: parent.id,
+        parentThreadId: parent.id,
+        relationshipToParent: "subagent",
+      },
+    });
+    const workflowStepThread = makeThreadShell({
+      id: "wf-step-1",
+      projectId: "proj-video",
+      title: "Internal discussion step",
+      status: "running",
+      lineage: {
+        rootThreadId: ThreadId.make("wf-step-1"),
+        parentThreadId: null,
+        relationshipToParent: null,
+        workflowStep: true,
+      },
+    });
+
+    const result = evaluateEnvironmentThreadsForIsland({
+      environmentId: ENV_ID,
+      threads: [parent, sub1, sub2, workflowStepThread],
+      pendingSubagentRequests: new Map(),
+      delegatedUnderParent: new Set(),
+      projectTitlesByKey: projects,
+      previousBaselines: new Map(),
+      hydrated: false,
+      locale: "zh",
+      nowMs: BASE_NOW_MS,
+      nextBannerId: createBannerIdFactory(),
+    });
+
+    // Only top-level non-workflowStep thread appears; subagents roll up into subagentSummary.
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({
+      title: "Build rendering pipeline",
+      status: "running",
+      statusLabel: "实施中",
+      progressDetail: "Compiling shaders and running tests",
+      subagentSummary: "2 个子代理运行中 · 仙法对波、云海狂飙",
+      needsUser: false,
+    });
+    // Hydration baseline does not emit transition banners.
+    expect(result.transitions).toEqual([]);
+  });
+
+  it("emits thread completion, attention, and failure transition banners only after hydration", () => {
+    const projects = new Map<string, string>([[`${ENV_ID}:proj-video`, "video"]]);
+    const nextBannerId = createBannerIdFactory();
+
+    const initialThreads = [
+      makeThreadShell({ id: "t-done", status: "running", latestRunId: "r-1" }),
+      makeThreadShell({ id: "t-ask", status: "running", latestRunId: "r-2" }),
+      makeThreadShell({ id: "t-fail", status: "running", latestRunId: "r-3" }),
+    ];
+
+    const seed = evaluateEnvironmentThreadsForIsland({
+      environmentId: ENV_ID,
+      threads: initialThreads,
+      pendingSubagentRequests: new Map(),
+      delegatedUnderParent: new Set(),
+      projectTitlesByKey: projects,
+      previousBaselines: new Map(),
+      hydrated: false,
+      locale: "zh",
+      nowMs: BASE_NOW_MS,
+      nextBannerId,
+    });
+    expect(seed.transitions).toEqual([]);
+
+    const updatedThreads = [
+      makeThreadShell({
+        id: "t-done",
+        title: "Refactor audio",
+        status: "completed",
+        latestRunId: "r-1",
+        completedAt: "2027-01-01T12:01:00.000Z",
+      }),
+      makeThreadShell({
+        id: "t-ask",
+        title: "Run migration",
+        status: "running",
+        latestRunId: "r-2",
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make("req-1"),
+          kind: "command",
+          createdAt: DateTime.makeUnsafe("2027-01-01T12:01:05.000Z"),
+        },
+      }),
+      makeThreadShell({
+        id: "t-fail",
+        title: "Build release",
+        status: "failed",
+        latestRunId: "r-3",
+        lastError: "Exit code 1",
+        updatedAt: "2027-01-01T12:01:02.000Z",
+      }),
+    ];
+
+    const next = evaluateEnvironmentThreadsForIsland({
+      environmentId: ENV_ID,
+      threads: updatedThreads,
+      pendingSubagentRequests: new Map(),
+      delegatedUnderParent: new Set(),
+      projectTitlesByKey: projects,
+      previousBaselines: seed.baselines,
+      hydrated: true,
+      locale: "zh",
+      nowMs: BASE_NOW_MS + 65_000,
+      nextBannerId,
+    });
+
+    expect(next.transitions.map((t) => [t.cue, t.banner.title])).toEqual([
+      ["completion", "实施已完成"],
+      ["attention", "需要审批"],
+      ["error", "任务执行失败"],
+    ]);
+
+    const highest = pickHighestPriorityTransition(next.transitions);
+    expect(highest?.cue).toBe("attention");
+    expect(highest?.banner.tone).toBe("attention");
+    expect(highest?.banner.expiresAtMs).toBe(BASE_NOW_MS + 65_000 + 5_500);
+
+    // Re-evaluating the exact same snapshot does not emit duplicate transitions.
+    const repeat = evaluateEnvironmentThreadsForIsland({
+      environmentId: ENV_ID,
+      threads: updatedThreads,
+      pendingSubagentRequests: new Map(),
+      delegatedUnderParent: new Set(),
+      projectTitlesByKey: projects,
+      previousBaselines: next.baselines,
+      hydrated: true,
+      locale: "zh",
+      nowMs: BASE_NOW_MS + 66_000,
+      nextBannerId,
+    });
+    expect(repeat.transitions).toEqual([]);
+  });
+
+  it("detects discussion room completion, confirmation pause, and failure transitions", () => {
+    const projects = new Map<string, string>([[`${ENV_ID}:proj-game`, "game"]]);
+    const nextBannerId = createBannerIdFactory();
+
+    const initialRuns = [
+      makeDiscussionRun({
+        runId: "d-1",
+        projectId: "proj-game",
+        title: "Combat balance",
+        status: "running",
+      }),
+      makeDiscussionRun({
+        runId: "d-2",
+        projectId: "proj-game",
+        title: "Boss AI",
+        status: "running",
+      }),
+      makeDiscussionRun({
+        runId: "d-3",
+        projectId: "proj-game",
+        title: "Audio mix",
+        status: "running",
+      }),
+      makeDiscussionRun({
+        runId: "d-archived",
+        projectId: "proj-game",
+        title: "Old archived room",
+        status: "running",
+        archived: true,
+      }),
+    ];
+
+    const seed = evaluateEnvironmentDiscussionsForIsland({
+      environmentId: ENV_ID,
+      runs: initialRuns,
+      projectTitlesByKey: projects,
+      previousBaselines: new Map(),
+      hydrated: false,
+      locale: "zh",
+      nowMs: BASE_NOW_MS,
+      nextBannerId,
+    });
+    expect(seed.transitions).toEqual([]);
+    expect(seed.items).toHaveLength(3);
+    expect(seed.items.every((item) => item.kindLabel === "讨论室")).toBe(true);
+
+    const updatedRuns = [
+      makeDiscussionRun({
+        runId: "d-1",
+        projectId: "proj-game",
+        title: "Combat balance",
+        status: "waiting",
+        detail: "Round 2 summary ready",
+        updatedAt: "2027-01-01T12:02:00.000Z",
+      }),
+      makeDiscussionRun({
+        runId: "d-2",
+        projectId: "proj-game",
+        title: "Boss AI",
+        status: "paused",
+        detail: "进入下一阶段前暂停，等我确认",
+        updatedAt: "2027-01-01T12:02:05.000Z",
+      }),
+      makeDiscussionRun({
+        runId: "d-3",
+        projectId: "proj-game",
+        title: "Audio mix",
+        status: "stopped",
+        detail: "Model timeout",
+        updatedAt: "2027-01-01T12:02:03.000Z",
+        endedAt: "2027-01-01T12:02:03.000Z",
+      }),
+    ];
+
+    const next = evaluateEnvironmentDiscussionsForIsland({
+      environmentId: ENV_ID,
+      runs: updatedRuns,
+      projectTitlesByKey: projects,
+      previousBaselines: seed.baselines,
+      hydrated: true,
+      locale: "zh",
+      nowMs: BASE_NOW_MS + 130_000,
+      nextBannerId,
+    });
+
+    expect(next.transitions.map((t) => [t.cue, t.banner.title])).toEqual([
+      ["attention", "讨论室等待你确认"],
+      ["error", "讨论室执行异常"],
+      ["completion", "讨论室本轮已完成"],
+    ]);
+
+    const pausedItem = next.items.find((item) => item.id === `discussion:${ENV_ID}:d-2`);
+    expect(pausedItem).toMatchObject({
+      status: "attention",
+      statusLabel: "待确认",
+      needsUser: true,
+    });
+
+    const completedItem = next.items.find((item) => item.id === `discussion:${ENV_ID}:d-1`);
+    expect(completedItem).toMatchObject({
+      status: "completed",
+      statusLabel: "本轮完成",
+      needsUser: false,
+    });
+  });
+
+  it("groups multi-project items with attention-first sorting and crisp collapsed headlines", () => {
+    const projects = new Map<string, string>([
+      [`${ENV_ID}:p-video`, "video"],
+      [`${ENV_ID}:p-game`, "game"],
+      [`${ENV_ID}:p-huaban`, "huaban"],
+    ]);
+
+    const runningItems = [
+      {
+        id: "t-1",
+        target: {
+          kind: "thread" as const,
+          environmentId: ENV_ID,
+          projectId: "p-video",
+          threadId: "t-1",
+        },
+        title: "Encode trailer",
+        kindLabel: "实施",
+        status: "running" as const,
+        statusLabel: "实施中",
+        progressDetail: null,
+        subagentSummary: null,
+        updatedAtMs: BASE_NOW_MS + 1000,
+        needsUser: false,
+      },
+      {
+        id: "d-1",
+        target: {
+          kind: "discussion" as const,
+          environmentId: ENV_ID,
+          projectId: "p-game",
+          runId: "d-1",
+        },
+        title: "Level pacing",
+        kindLabel: "讨论室",
+        status: "running" as const,
+        statusLabel: "讨论中",
+        progressDetail: null,
+        subagentSummary: null,
+        updatedAtMs: BASE_NOW_MS + 2000,
+        needsUser: false,
+      },
+      {
+        id: "t-2",
+        target: {
+          kind: "thread" as const,
+          environmentId: ENV_ID,
+          projectId: "p-huaban",
+          threadId: "t-2",
+        },
+        title: "Export palette",
+        kindLabel: "实施",
+        status: "running" as const,
+        statusLabel: "实施中",
+        progressDetail: null,
+        subagentSummary: null,
+        updatedAtMs: BASE_NOW_MS + 500,
+        needsUser: false,
+      },
+    ];
+
+    const multiProjectSnap = buildDesktopIslandSnapshot({
+      enabled: true,
+      idleMode: "compact",
+      soundMuted: false,
+      locale: "zh",
+      items: runningItems,
+      projectTitlesByKey: projects,
+      banner: null,
+      nowMs: BASE_NOW_MS + 3000,
+    });
+
+    expect(multiProjectSnap.runningProjectCount).toBe(3);
+    expect(multiProjectSnap.runningTaskCount).toBe(3);
+    expect(multiProjectSnap.attentionCount).toBe(0);
+    expect(multiProjectSnap.headline).toBe("3 个项目进行中");
+    expect(multiProjectSnap.subheadline).toBe("game · video · huaban");
+    expect(sameDesktopIslandSnapshot(multiProjectSnap, { ...multiProjectSnap })).toBe(true);
+
+    // Adding an attention item sorts that project first and switches the headline to attention.
+    const withAttention = buildDesktopIslandSnapshot({
+      enabled: true,
+      idleMode: "compact",
+      soundMuted: false,
+      locale: "zh",
+      items: [
+        ...runningItems,
+        {
+          id: "t-attn",
+          target: {
+            kind: "thread",
+            environmentId: ENV_ID,
+            projectId: "p-huaban",
+            threadId: "t-attn",
+          },
+          title: "Confirm SVG overwrite",
+          kindLabel: "实施",
+          status: "attention",
+          statusLabel: "待审批",
+          progressDetail: "Waiting for approval",
+          subagentSummary: null,
+          updatedAtMs: BASE_NOW_MS + 4000,
+          needsUser: true,
+        },
+      ],
+      projectTitlesByKey: projects,
+      banner: null,
+      nowMs: BASE_NOW_MS + 4500,
+    });
+
+    expect(withAttention.groups[0]?.projectTitle).toBe("huaban");
+    expect(withAttention.headline).toBe("huaban · 待审批");
+    expect(withAttention.subheadline).toBe("Confirm SVG overwrite");
+
+    // Idle snapshot when no active items exist.
+    const idleSnap = buildDesktopIslandSnapshot({
+      enabled: true,
+      idleMode: "auto-hide",
+      soundMuted: true,
+      locale: "en",
+      items: [],
+      projectTitlesByKey: projects,
+      banner: null,
+      nowMs: BASE_NOW_MS + 5000,
+    });
+    expect(idleSnap.headline).toBe("T3 Idle");
+    expect(idleSnap.subheadline).toBeNull();
+    expect(sameDesktopIslandSnapshot(withAttention, idleSnap)).toBe(false);
+  });
+});

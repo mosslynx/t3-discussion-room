@@ -83,6 +83,7 @@ import * as DesktopBrowserHost from "./preview/DesktopBrowserHost.ts";
 import * as LoopbackTunnel from "./preview/LoopbackTunnel.ts";
 import * as PreviewManager from "./preview/Manager.ts";
 import * as PreviewPasskeys from "./preview/Passkeys.ts";
+import * as DesktopIsland from "./window/DesktopIsland.ts";
 import * as DesktopTray from "./window/DesktopTray.ts";
 import * as DesktopWindow from "./window/DesktopWindow.ts";
 import * as DesktopWslBackend from "./wsl/DesktopWslBackend.ts";
@@ -205,6 +206,12 @@ const layerDesktopTray = DesktopTray.layer.pipe(
   Layer.provideMerge(layerDesktopFoundation),
 );
 
+const layerDesktopIsland = DesktopIsland.layer.pipe(
+  Layer.provideMerge(layerDesktopTray),
+  Layer.provideMerge(layerDesktopWindow),
+  Layer.provideMerge(layerDesktopFoundation),
+);
+
 const layerDesktopShellEnvironment = DesktopShellEnvironment.layer.pipe(
   Layer.provide(
     Layer.succeed(
@@ -260,7 +267,7 @@ const layerDesktopApplication = Layer.mergeAll(
 ).pipe(
   Layer.provideMerge(DesktopCustomFrontend.layer),
   Layer.provideMerge(layerDesktopSnapShot),
-  Layer.provideMerge(layerDesktopTray),
+  Layer.provideMerge(layerDesktopIsland),
   Layer.provideMerge(
     DesktopUpdates.layer.pipe(
       Layer.provide(DesktopUpdatePolicy.layer),

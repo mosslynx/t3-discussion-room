@@ -2183,6 +2183,7 @@ const make = Effect.gen(function* () {
 
   const resolveTarget = Effect.fn("OrchestratorMcpService.resolveTarget")(function* (input: {
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
+    readonly projectId?: ProjectId;
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
@@ -2190,6 +2191,7 @@ const make = Effect.gen(function* () {
     /** A retry replays its accepted command; refusing it here would lose that replay. */
     readonly skipAgentModeRefusal?: boolean;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
+    const targetProjectId = input.projectId ?? input.parent.thread.projectId;
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
     const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
@@ -2221,7 +2223,7 @@ const make = Effect.gen(function* () {
         const enabledForProject =
           input.skipProjectEnablementFilter === true ||
           (yield* threadManagement.isProviderInstanceEnabledForProject({
-            projectId: input.parent.thread.projectId,
+            projectId: targetProjectId,
             instanceId: candidate.instanceId,
           }));
         if (enabledForProject) {
@@ -2325,7 +2327,7 @@ const make = Effect.gen(function* () {
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
       options = savedModelOptions(
-        resolveProjectSettings(settings, input.parent.thread.projectId).settings,
+        resolveProjectSettings(settings, targetProjectId).settings,
         provider,
         model,
       );
@@ -3559,15 +3561,8 @@ const make = Effect.gen(function* () {
           : readTask(scope, taskId, false, true);
       }
       const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-      if (
-        input.target?.projectId !== undefined &&
-        input.target.projectId !== parent.thread.projectId
-      ) {
-        return yield* failure(
-          "invalid_request",
-          "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
-        );
-      }
+      const targetProjectId = input.target?.projectId ?? parent.thread.projectId;
+      const isCrossProject = targetProjectId !== parent.thread.projectId;
       const parentRun =
         ThreadManagementService.latestActiveRun(parent) ??
         (yield* backgroundSubagentRun(scope, parent.thread.id));
@@ -3589,11 +3584,27 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const targetProject =
+        isCrossProject && !isRetryOfAcceptedDelegation
+          ? yield* requireProject(targetProjectId)
+          : undefined;
+      if (targetProject !== undefined && targetProject.archivedAt != null) {
+        return yield* failure(
+          "invalid_request",
+          `Project "${targetProject.title}" (${targetProject.id}) is archived.`,
+        );
+      }
       const target = yield* resolveTargetRechecking({
         parent,
+        projectId: targetProjectId,
         target: input.target,
         providers,
-        cwd: yield* parentWorkspaceCwd(parent),
+        cwd:
+          targetProject !== undefined
+            ? targetProject.workspaceRoot
+            : isCrossProject
+              ? undefined
+              : yield* parentWorkspaceCwd(parent),
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });
@@ -3610,82 +3621,102 @@ const make = Effect.gen(function* () {
       const childRepositories = Effect.fn("OrchestratorMcpService.childRepositories")(function* () {
         const repositories = yield* threadLaunch
           .childWorktreeRepositories({
-            projectId: parent.thread.projectId,
-            parentWorktreePath: parent.thread.worktreePath,
+            projectId: targetProjectId,
+            parentWorktreePath: isCrossProject ? null : parent.thread.worktreePath,
           })
           .pipe(
             Effect.mapError((error) =>
               failure(
                 "invalid_request",
-                `${error.detail} Use isolation "shared" to work in the parent's folder.`,
+                isCrossProject
+                  ? `${error.detail} Use isolation "shared" to work in the target project's folder.`
+                  : `${error.detail} Use isolation "shared" to work in the parent's folder.`,
               ),
             ),
           );
         if (repositories === undefined) return {};
         // At the project root these are every repository, picked because the agent cannot name
         // them; a parent's task folder holds ones someone chose.
-        return parent.thread.worktreePath === null
+        return isCrossProject || parent.thread.worktreePath === null
           ? { repositories, discoveredOptional: true }
           : { repositories };
       });
       if (
         input.isolation === "worktree" &&
         !isRetryOfAcceptedDelegation &&
-        (yield* threadLaunch.isNonGitProject(parent.thread.projectId))
+        (yield* threadLaunch.isNonGitProject(targetProjectId))
       ) {
         const repositories = yield* childRepositories();
         // A plain project folder has no commit of its own: each repository starts from the
         // parent's branch where it has it, and `HEAD` leaves it on its default branch.
         workspaceStrategy = {
           type: "worktree",
-          baseRef: parent.thread.branch ?? "HEAD",
+          baseRef: isCrossProject ? "HEAD" : (parent.thread.branch ?? "HEAD"),
           ...repositories,
         };
       } else if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
-        const project = yield* requireProject(parent.thread.projectId);
+        const project = targetProject ?? (yield* requireProject(targetProjectId));
         const base = yield* gitDriver
           .resolveCommit({
-            cwd: parent.thread.worktreePath ?? project.workspaceRoot,
+            cwd: isCrossProject
+              ? project.workspaceRoot
+              : (parent.thread.worktreePath ?? project.workspaceRoot),
             revision: "HEAD",
           })
           .pipe(
             Effect.mapError(() =>
-              failure("invalid_request", "Unable to resolve the parent checkout commit."),
+              failure(
+                "invalid_request",
+                isCrossProject
+                  ? `Unable to resolve the checkout commit in project "${project.title}" (${project.workspaceRoot}).`
+                  : "Unable to resolve the parent checkout commit.",
+              ),
             ),
           );
-        // Launch preparation creates the worktree from the project root, so a
-        // parent checkout in another repository (such as a Git folder inside
-        // Scratch) would hand it a commit it cannot find.
-        if (parent.thread.worktreePath !== null) {
-          yield* gitDriver
-            .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
-            .pipe(
-              Effect.mapError(() =>
-                failure(
-                  "invalid_request",
-                  `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+        let baseRef: string;
+        if (isCrossProject) {
+          const currentBranch = yield* gitDriver
+            .resolveBranchName(project.workspaceRoot, "HEAD")
+            .pipe(Effect.orElseSucceed(() => null));
+          baseRef = currentBranch ?? base.commitSha;
+        } else {
+          // Launch preparation creates the worktree from the project root, so a
+          // parent checkout in another repository (such as a Git folder inside
+          // Scratch) would hand it a commit it cannot find.
+          if (parent.thread.worktreePath !== null) {
+            yield* gitDriver
+              .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
+              .pipe(
+                Effect.mapError(() =>
+                  failure(
+                    "invalid_request",
+                    `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                  ),
                 ),
-              ),
-            );
+              );
+          }
+          // Other repositories in the project can only match a branch name, so name the
+          // parent's branch when it still points at the parent's commit.
+          const branch = parent.thread.branch;
+          const branchAtBase =
+            branch !== null &&
+            (yield* gitDriver
+              .resolveCommit({ cwd: project.workspaceRoot, revision: `refs/heads/${branch}` })
+              .pipe(
+                Effect.map((resolved) => resolved.commitSha === base.commitSha),
+                Effect.orElseSucceed(() => false),
+              ));
+          baseRef = branchAtBase ? branch : base.commitSha;
         }
-        // Other repositories in the project can only match a branch name, so name the
-        // parent's branch when it still points at the parent's commit.
-        const branch = parent.thread.branch;
-        const branchAtBase =
-          branch !== null &&
-          (yield* gitDriver
-            .resolveCommit({ cwd: project.workspaceRoot, revision: `refs/heads/${branch}` })
-            .pipe(
-              Effect.map((resolved) => resolved.commitSha === base.commitSha),
-              Effect.orElseSucceed(() => false),
-            ));
         workspaceStrategy = {
           type: "worktree",
-          baseRef: branchAtBase ? branch : base.commitSha,
+          baseRef,
           startFromOrigin: false,
           // Past its cap the launch's default selection takes no nested repository. A parent in a
           // worktree keeps the launch default: its saved selection may name untracked folders.
-          ...(parent.thread.worktreePath === null ? yield* childRepositories() : {}),
+          ...(isCrossProject || parent.thread.worktreePath === null
+            ? yield* childRepositories()
+            : {}),
         };
       }
       const parentNodeId = parentRun.rootNodeId;
@@ -3705,6 +3736,7 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
+              ...(isCrossProject ? { projectId: targetProjectId } : {}),
               task: taskPrompt(input),
               ...(title === undefined ? {} : { title }),
               modelSelection: target.modelSelection,

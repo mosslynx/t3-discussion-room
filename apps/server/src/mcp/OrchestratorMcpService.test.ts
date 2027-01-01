@@ -2974,6 +2974,211 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       ),
   );
 
+  it.effect(
+    "delegates locally into another project with worktree or shared isolation, honoring target branch and enablement",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const git = yield* GitVcsDriver.GitVcsDriver;
+          const targetWorkspaceRoot = yield* fileSystem.realPath(
+            yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-mcp-delegate-cross-proj-" }),
+          );
+          for (const args of [
+            ["init", "-b", "master"],
+            ["config", "user.email", "delegate@example.test"],
+            ["config", "user.name", "Delegate"],
+            ["commit", "--allow-empty", "-m", "target-root"],
+          ]) {
+            yield* git.execute({
+              operation: "delegate-cross-project-test",
+              cwd: targetWorkspaceRoot,
+              args,
+            });
+          }
+          const targetProjectId = ProjectId.make("project:mcp-cross-target");
+          const archivedProjectId = ProjectId.make("project:mcp-cross-archived");
+          const altInstanceId = ProviderInstanceId.make("codex-alt");
+          const commands: Array<OrchestrationV2ServerCommand> = [];
+          const checkedProjects: Array<ProjectId> = [];
+          const childWorktreeCalls: Array<{
+            readonly projectId: ProjectId;
+            readonly parentWorktreePath: string | null;
+          }> = [];
+          const task = makeSubagent({
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId,
+            providerInstanceId: altInstanceId,
+            model: "gpt-5.4",
+            status: "running",
+          });
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+            // Both bare target.projectId and passing the local environmentId resolve locally.
+            const worktreeResult = yield* service.delegateTask(scope, {
+              task: "Update target docs.",
+              isolation: "worktree",
+              mode: "async",
+              target: {
+                environmentId: scope.environmentId,
+                projectId: targetProjectId,
+                driverKind: ProviderDriverKind.make("codex"),
+              },
+              clientRequestId: "delegate-cross-project-worktree-1",
+            });
+            assert.equal(worktreeResult.status, "running");
+
+            const sharedResult = yield* service.delegateTask(scope, {
+              task: "Inspect target docs.",
+              isolation: "shared",
+              mode: "async",
+              target: {
+                projectId: targetProjectId,
+                providerInstanceId: altInstanceId,
+              },
+              clientRequestId: "delegate-cross-project-shared-1",
+            });
+            assert.equal(sharedResult.status, "running");
+
+            const archivedError = yield* Effect.flip(
+              service.delegateTask(scope, {
+                task: "Should fail.",
+                target: { projectId: archivedProjectId },
+                clientRequestId: "delegate-cross-project-archived-1",
+              }),
+            );
+            assert.equal(archivedError.code, "invalid_request");
+            assert.include(archivedError.message, "archived");
+
+            const missingError = yield* Effect.flip(
+              service.delegateTask(scope, {
+                task: "Should fail.",
+                target: { projectId: ProjectId.make("project:missing") },
+                clientRequestId: "delegate-cross-project-missing-1",
+              }),
+            );
+            assert.equal(missingError.code, "invalid_request");
+            assert.include(missingError.message, "not found");
+
+            assert.equal(commands.length, 2);
+            const first = commands[0] as Extract<
+              OrchestrationV2ServerCommand,
+              { readonly type: "delegated_task.request" }
+            >;
+            assert.equal(first.projectId, targetProjectId);
+            assert.equal(first.modelSelection.instanceId, altInstanceId);
+            assert.deepEqual(first.workspaceStrategy, {
+              type: "worktree",
+              baseRef: "master",
+              startFromOrigin: false,
+            });
+            assert.deepEqual(childWorktreeCalls, [
+              { projectId: targetProjectId, parentWorktreePath: null },
+            ]);
+            assert.isTrue(checkedProjects.every((id) => id === targetProjectId));
+
+            const second = commands[1] as Extract<
+              OrchestrationV2ServerCommand,
+              { readonly type: "delegated_task.request" }
+            >;
+            assert.equal(second.projectId, targetProjectId);
+            assert.isUndefined(second.workspaceStrategy);
+          }).pipe(
+            Effect.provide(
+              layerOrchestratorMcp({
+                providers: [
+                  providerSnapshot({
+                    instanceId: codexInstanceId,
+                    driver: ProviderDriverKind.make("codex"),
+                    model: "gpt-5.4",
+                  }),
+                  providerSnapshot({
+                    instanceId: altInstanceId,
+                    driver: ProviderDriverKind.make("codex"),
+                    model: "gpt-5.4",
+                  }),
+                ],
+                adapterInstanceIds: [codexInstanceId, altInstanceId],
+                wrapThreads: (real) =>
+                  ThreadManagementService.ThreadManagementService.of({
+                    ...real,
+                    hasReceipt: () => Effect.succeed(false),
+                    getThreadRecords: (threadId) =>
+                      Effect.succeed(
+                        threadId === parentThreadId
+                          ? (() => {
+                              const parent = parentProjection(commands.length > 0 ? [task] : []);
+                              return {
+                                ...parent,
+                                thread: {
+                                  ...parent.thread,
+                                  worktreePath: "/parent-wt",
+                                  branch: "t3/parent-feature",
+                                },
+                              };
+                            })()
+                          : childProjection,
+                      ),
+                    isProviderInstanceEnabledForProject: ({ projectId: checkedId, instanceId }) => {
+                      checkedProjects.push(checkedId);
+                      return Effect.succeed(
+                        checkedId === targetProjectId && instanceId === altInstanceId,
+                      );
+                    },
+                    dispatch: (command) =>
+                      Effect.sync(() => {
+                        commands.push(command);
+                        return {
+                          sequence: commands.length,
+                          storedEvents: [subagentUpdatedEvent(commands.length, task)],
+                        };
+                      }),
+                  }),
+                wrapProjects: (real) =>
+                  ProjectService.ProjectService.of({
+                    ...real,
+                    getById: (id) => {
+                      if (id === targetProjectId) {
+                        return Effect.succeedSome(
+                          makeProject({
+                            id: targetProjectId,
+                            title: "target-game",
+                            workspaceRoot: targetWorkspaceRoot,
+                          }),
+                        );
+                      }
+                      if (id === archivedProjectId) {
+                        return Effect.succeedSome({
+                          ...makeProject({
+                            id: archivedProjectId,
+                            title: "archived-game",
+                            workspaceRoot: targetWorkspaceRoot,
+                          }),
+                          archivedAt: "2026-06-21T00:00:00.000Z",
+                        });
+                      }
+                      return Effect.succeedNone;
+                    },
+                  }),
+                wrapThreadLaunch: (real) =>
+                  ThreadLaunchService.ThreadLaunchService.of({
+                    ...real,
+                    isNonGitProject: () => Effect.succeed(false),
+                    childWorktreeRepositories: (input) => {
+                      childWorktreeCalls.push(input);
+                      return Effect.undefined;
+                    },
+                  }),
+              }),
+            ),
+          );
+        }),
+      ),
+  );
+
   it.effect("driver-only delegation skips an instance the project turned off", () =>
     Effect.gen(function* () {
       const altInstanceId = ProviderInstanceId.make("codex-alt");

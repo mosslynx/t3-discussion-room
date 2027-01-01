@@ -2,8 +2,15 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import { msg, type Msg } from "gt-react";
 
+import {
+  ensureNotificationAudioContext,
+  getSharedNotificationAudioContext,
+  playAppleNotificationChime,
+  registerClassicNotificationPlayback,
+} from "./appleNotificationAudio";
 import completionUrl from "./assets/notification-completion.mp3";
 import inputUrl from "./assets/notification-input.mp3";
+import { getClientSettings } from "./hooks/useSettings";
 
 type NotificationMode = ClientSettings["notificationMode"];
 export const NOTIFICATION_MODE_LABELS = {
@@ -81,7 +88,6 @@ export function setNotificationBadge(count: number) {
   void bridge?.setNotificationBadge({ count, image }).catch(() => undefined);
 }
 
-let audioContext: AudioContext | undefined;
 const buffers = new Map<string, Promise<AudioBuffer>>();
 /** When each sound's current playback ends, on the audio context's clock. */
 const playingUntil = new Map<string, number>();
@@ -103,30 +109,38 @@ function loadNotificationBuffer(context: AudioContext, url: string): Promise<Aud
 
 /** Called from a gesture so browsers allow later background playback. */
 export function unlockNotificationAudio() {
-  // Firefox's dom.webaudio.enabled=false removes AudioContext.
-  if (typeof AudioContext === "undefined") return;
-  const firstUnlock = audioContext === undefined;
-  audioContext ??= new AudioContext();
-  void audioContext.resume().catch(() => undefined);
-  if (!firstUnlock) return;
+  const { context, created } = ensureNotificationAudioContext({ allowCreate: true });
+  if (!context || !created) return;
   // Fetch and decode during interaction so the first alert is ready when the thread finishes.
   for (const url of [completionUrl, inputUrl]) {
-    void loadNotificationBuffer(audioContext, url).catch(() => undefined);
+    void loadNotificationBuffer(context, url).catch(() => undefined);
   }
 }
 
-export async function playNotificationSound(
+async function playClassicBufferSound(
   kind: "completion" | "input",
   shouldPlay: () => boolean,
+  options?: { readonly allowCreate?: boolean; readonly force?: boolean },
 ) {
-  if (!audioContext || audioContext.state !== "running") return;
-  const context = audioContext;
+  const context =
+    options?.allowCreate === true
+      ? ensureNotificationAudioContext({ allowCreate: true }).context
+      : getSharedNotificationAudioContext();
+  if (!context) return;
+  if (context.state === "suspended" && options?.allowCreate === true) {
+    try {
+      await context.resume();
+    } catch {
+      return;
+    }
+  }
+  if (context.state !== "running") return;
   const url = kind === "completion" ? completionUrl : inputUrl;
   try {
     const decoded = await loadNotificationBuffer(context, url);
     if (!shouldPlay() || context.state !== "running") return;
     // Coalesce same-sound bursts after decode to avoid clipping; input and completion alerts keep separate slots.
-    if (context.currentTime < (playingUntil.get(url) ?? 0)) return;
+    if (!options?.force && context.currentTime < (playingUntil.get(url) ?? 0)) return;
     const source = context.createBufferSource();
     source.buffer = decoded;
     source.connect(context.destination);
@@ -135,4 +149,39 @@ export async function playNotificationSound(
   } catch {
     // A failed load is retried on the next alert.
   }
+}
+
+registerClassicNotificationPlayback((kind, options) =>
+  playClassicBufferSound(
+    kind,
+    () => options?.force === true || !getClientSettings().desktopIslandSoundMuted,
+    {
+      allowCreate:
+        options?.force === true ||
+        (typeof window !== "undefined" && window.desktopBridge !== undefined),
+      force: options?.force === true,
+    },
+  ),
+);
+
+export async function playNotificationSound(
+  kind: "completion" | "input",
+  shouldPlay: () => boolean,
+) {
+  const settings = getClientSettings();
+  if (settings.desktopIslandSoundMuted) return;
+  if (settings.notificationSoundStyle === "apple") {
+    const context =
+      typeof window !== "undefined" && window.desktopBridge !== undefined
+        ? ensureNotificationAudioContext({ allowCreate: true }).context
+        : getSharedNotificationAudioContext();
+    if (context) {
+      const result = await playAppleNotificationChime(
+        kind === "completion" ? "completion" : "attention",
+        { context, shouldPlay },
+      );
+      if (result !== "unsupported") return;
+    }
+  }
+  await playClassicBufferSound(kind, shouldPlay);
 }

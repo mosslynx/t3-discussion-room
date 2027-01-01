@@ -33,6 +33,7 @@ import {
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -55,6 +56,11 @@ const codexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
 
 interface LaunchFixtureOptions {
   readonly workspaceRoot: string;
+  readonly extraProjects?: ReadonlyArray<{
+    readonly id: ProjectId;
+    readonly title: string;
+    readonly workspaceRoot: string;
+  }>;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
@@ -71,7 +77,7 @@ interface LaunchFixtureOptions {
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
   const project = {
     id: projectId,
-    title: "Project",
+    title: "Project" as string,
     workspaceRoot: options.workspaceRoot,
     repositoryIdentity: null,
     faviconPath: null,
@@ -85,6 +91,22 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     updatedAt: "2026-06-20T00:00:00.000Z",
     deletedAt: null,
   } as const;
+
+  const projectsById = new Map<ProjectId, typeof project>([
+    [projectId, project],
+    ...(options.extraProjects ?? []).map(
+      (extra) =>
+        [
+          extra.id,
+          {
+            ...project,
+            id: extra.id,
+            title: extra.title,
+            workspaceRoot: extra.workspaceRoot,
+          },
+        ] as const,
+    ),
+  ]);
 
   const setupCalls: Array<ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput> = [];
   const base = McpToolkitSupport.makeMcpTestBaseLayer({
@@ -112,8 +134,14 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
       Effect.map(ProjectService.ProjectService, (service) =>
         ProjectService.ProjectService.of({
           ...service,
-          getById: (id) => Effect.succeed(id === projectId ? Option.some(project) : Option.none()),
-          getByWorkspaceRoot: () => Effect.succeedSome(project),
+          getById: (id) => Effect.succeed(Option.fromUndefinedOr(projectsById.get(id))),
+          getByWorkspaceRoot: (workspaceRoot) =>
+            Effect.succeed(
+              Option.fromUndefinedOr(
+                [...projectsById.values()].find((entry) => entry.workspaceRoot === workspaceRoot) ??
+                  project,
+              ),
+            ),
         }),
       ),
     ),
@@ -932,6 +960,176 @@ it.live("a chosen thread or task title names the branch without asking a model",
       assert.equal(yield* delegate("untitled"), "generated-branch-1");
     }).pipe(Effect.provide(makeLaunchFixture({ workspaceRoot: repo }).layer)),
   ),
+);
+
+it.live(
+  "cross-project delegated_task.request prepares a target-project worktree, isolates shared children, and checks target provider enablement",
+  () =>
+    withGitRepo("launch-cross-parent-", ({ tmp, repo: parentRepo, git }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const targetRepo = path.join(tmp, "target-game");
+        yield* fs.makeDirectory(targetRepo);
+        for (const args of [
+          ["init", "-b", "master"],
+          ["config", "user.email", "launch@example.test"],
+          ["config", "user.name", "Launch"],
+          ["commit", "--allow-empty", "-m", "target-master-commit"],
+        ]) {
+          yield* git.execute({ operation: "launch-cross-test", cwd: targetRepo, args });
+        }
+        const parentHead = (yield* git.resolveCommit({ cwd: parentRepo, revision: "HEAD" }))
+          .commitSha;
+        const targetHead = (yield* git.resolveCommit({ cwd: targetRepo, revision: "HEAD" }))
+          .commitSha;
+        assert.notEqual(parentHead, targetHead);
+
+        const targetProjectId = ProjectId.make("project:launch-cross-target");
+        const disabledProjectId = ProjectId.make("project:launch-cross-disabled");
+        const fixture = makeLaunchFixture({
+          workspaceRoot: parentRepo,
+          extraProjects: [
+            { id: targetProjectId, title: "Target Game", workspaceRoot: targetRepo },
+            { id: disabledProjectId, title: "Disabled Game", workspaceRoot: targetRepo },
+          ],
+          serverSettings: {
+            projectSettingsOverrides: {
+              [disabledProjectId]: {
+                providerInstances: {
+                  [modelSelection.instanceId]: { enabled: false },
+                },
+              },
+            },
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const projectStore = yield* ProjectStore.ProjectStoreV2;
+          for (const [index, extra] of [
+            { id: targetProjectId, title: "Target Game", workspaceRoot: targetRepo },
+            { id: disabledProjectId, title: "Disabled Game", workspaceRoot: targetRepo },
+          ].entries()) {
+            yield* projectStore.apply({
+              sequence: index + 1,
+              eventId: EventId.make(`event-cross-project-${index + 1}`),
+              aggregateKind: "project",
+              aggregateId: extra.id,
+              occurredAt: "2026-06-20T00:00:00.000Z",
+              commandId: null,
+              causationEventId: null,
+              correlationId: null,
+              metadata: {},
+              type: "project.created",
+              payload: {
+                projectId: extra.id,
+                title: extra.title,
+                workspaceRoot: extra.workspaceRoot,
+                defaultModelSelection: modelSelection,
+                scripts: [],
+                createdAt: "2026-06-20T00:00:00.000Z",
+                updatedAt: "2026-06-20T00:00:00.000Z",
+              },
+            });
+          }
+          const launched = yield* launches.launch({
+            ...launchInput({
+              command: "command:launch:cross-parent",
+              message: "Parent implementation",
+              workspace: { type: "worktree", baseRef: "main" },
+            }),
+            title: "Parent work",
+          });
+          const parent = yield* preparationSettled(launched.threadId);
+          assert.isNotNull(parent.thread.worktreePath);
+          assert.isNotNull(parent.thread.branch);
+          const parentRun = parent.runs[0]!;
+
+          // 1. Cross-project worktree delegation creates a worktree in targetRepo from master.
+          const wtCommandId = CommandId.make("command:delegate:cross-wt");
+          const wtDispatched = yield* threads.dispatch({
+            type: "delegated_task.request",
+            commandId: wtCommandId,
+            parentThreadId: parent.thread.id,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            projectId: targetProjectId,
+            task: "Update game docs",
+            title: "Game docs update",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            workspaceStrategy: { type: "worktree", baseRef: "master", startFromOrigin: false },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const wtChildRun = wtDispatched.storedEvents.flatMap(({ event }) =>
+            event.type === "run.created" ? [event.payload] : [],
+          )[0]!;
+          yield* launches.prepareRun({
+            commandId: wtCommandId,
+            threadId: wtChildRun.threadId,
+            runId: wtChildRun.id,
+          });
+          const wtChild = yield* preparationSettled(wtChildRun.threadId);
+          assert.equal(wtChild.thread.projectId, targetProjectId);
+          assert.equal(wtChild.thread.lineage.parentThreadId, parent.thread.id);
+          assert.equal(wtChild.thread.lineage.relationshipToParent, "subagent");
+          assert.equal(wtChild.thread.branch, "t3/game-docs-update");
+          assert.isNotNull(wtChild.thread.worktreePath);
+          const childHead = (yield* git.resolveCommit({
+            cwd: wtChild.thread.worktreePath!,
+            revision: "HEAD",
+          })).commitSha;
+          assert.equal(childHead, targetHead);
+
+          // 2. Cross-project shared delegation clears parent worktree/branch instead of leaking them.
+          const sharedDispatched = yield* threads.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make("command:delegate:cross-shared"),
+            parentThreadId: parent.thread.id,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            projectId: targetProjectId,
+            task: "Read game docs",
+            title: "Game docs read",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const sharedChildRun = sharedDispatched.storedEvents.flatMap(({ event }) =>
+            event.type === "run.created" ? [event.payload] : [],
+          )[0]!;
+          const sharedChild = yield* threads.getThreadProjection(sharedChildRun.threadId);
+          assert.equal(sharedChild.thread.projectId, targetProjectId);
+          assert.isNull(sharedChild.thread.worktreePath);
+          assert.isNull(sharedChild.thread.branch);
+
+          // 3. Target project provider enablement is enforced even when parent project enables it.
+          const disabledError = yield* Effect.flip(
+            threads.dispatch({
+              type: "delegated_task.request",
+              commandId: CommandId.make("command:delegate:cross-disabled"),
+              parentThreadId: parent.thread.id,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              projectId: disabledProjectId,
+              task: "Should be rejected",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdBy: "agent",
+              creationSource: "mcp",
+            }),
+          );
+          assert.equal(disabledError._tag, "ThreadManagementProviderInstanceDisabledError");
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
 );
 
 it.live("a custom generated branch name that is taken gets a free suffix", () =>

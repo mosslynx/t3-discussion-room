@@ -1,6 +1,11 @@
 import type * as Electron from "electron";
 
-const holds = new WeakMap<Electron.WebContents, Set<string>>();
+export type BackgroundThrottlingHoldReason =
+  | "frame-capture"
+  | "thread-popouts"
+  | "desktop-background";
+
+const holds = new WeakMap<Electron.WebContents, Set<BackgroundThrottlingHoldReason>>();
 
 /**
  * Keeps a hidden page running while `reason` needs it. Chromium has one throttling switch per
@@ -8,10 +13,10 @@ const holds = new WeakMap<Electron.WebContents, Set<string>>();
  */
 export function holdBackgroundThrottlingOff(
   contents: Electron.WebContents,
-  reason: "frame-capture" | "thread-popouts",
+  reason: BackgroundThrottlingHoldReason,
   held: boolean,
 ): void {
-  const reasons = holds.get(contents) ?? new Set<string>();
+  const reasons = holds.get(contents) ?? new Set<BackgroundThrottlingHoldReason>();
   holds.set(contents, reasons);
   if (held) reasons.add(reason);
   else reasons.delete(reason);

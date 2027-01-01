@@ -838,16 +838,6 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("test voice speech model transcription recognition")],
   },
   {
-    id: "keep-running-in-tray",
-    title: msg("Keep running in tray"),
-    to: "/settings/labs",
-    searchTerms: [
-      msg("beta system tray background close window minimize hide server agents remote"),
-    ],
-    desktopOnly: true,
-    nonMacOnly: true,
-  },
-  {
     id: "auto-settle-inactive-threads",
     title: msg("Auto-settle inactive threads"),
     to: "/settings/threads",
@@ -906,6 +896,53 @@ const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/general",
     desktopOnly: true,
     searchTerms: [msg("Notifications"), msg("Add machine")],
+  },
+  {
+    id: "desktop-close-to-tray",
+    title: msg("Close window to system tray"),
+    to: "/settings/general",
+    desktopOnly: true,
+    searchTerms: [
+      msg("Notifications"),
+      msg("system tray background close window minimize hide agents discussions mobile"),
+    ],
+  },
+  {
+    id: "desktop-island-enabled",
+    title: msg("Desktop Dynamic Island"),
+    to: "/settings/general",
+    desktopOnly: true,
+    searchTerms: [
+      msg("Notifications"),
+      msg("dynamic island floating capsule top screen progress discussions fullscreen video"),
+    ],
+  },
+  {
+    id: "desktop-island-idle-mode",
+    title: msg("Island when idle"),
+    to: "/settings/general",
+    desktopOnly: true,
+    searchTerms: [msg("Notifications"), msg("dynamic island idle compact pill auto-hide")],
+  },
+  {
+    id: "desktop-island-notify-completions",
+    title: msg("Notify on completions & conclusions"),
+    to: "/settings/general",
+    desktopOnly: true,
+    searchTerms: [
+      msg("Notifications"),
+      msg("dynamic island completion conclusion discussion round stage review banner chime"),
+    ],
+  },
+  {
+    id: "notification-sound-style",
+    title: msg("Sound style"),
+    to: "/settings/general",
+    desktopOnly: true,
+    searchTerms: [
+      msg("Notifications"),
+      msg("sound chime audio apple harmonic classic preview alert"),
+    ],
   },
   {
     id: "in-app-notifications",

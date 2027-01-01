@@ -1,0 +1,1534 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title>T3 Code Dynamic Island</title>
+    <style>
+      :root {
+        --bg: rgba(10, 11, 15, 0.95);
+        --border: rgba(255, 255, 255, 0.12);
+        --border-strong: rgba(255, 255, 255, 0.2);
+        --specular: inset 0 1px 0 rgba(255, 255, 255, 0.15);
+        --shadow: 0 14px 34px -8px rgba(0, 0, 0, 0.62), 0 4px 12px rgba(0, 0, 0, 0.38);
+        --text-primary: #f5f7fa;
+        --text-secondary: #9ba3b0;
+        --text-tertiary: #b7c0cd;
+        --card-bg: rgba(255, 255, 255, 0.04);
+        --card-bg-hover: rgba(255, 255, 255, 0.085);
+        --card-border: rgba(255, 255, 255, 0.065);
+        --card-border-hover: rgba(255, 255, 255, 0.15);
+        --sky: #38bdf8;
+        --sky-text: #7dd3fc;
+        --sky-bg: rgba(56, 189, 248, 0.15);
+        --sky-border: rgba(56, 189, 248, 0.3);
+        --amber: #ff9f0a;
+        --amber-text: #ffb84d;
+        --amber-bg: rgba(255, 159, 10, 0.17);
+        --amber-border: rgba(255, 159, 10, 0.36);
+        --emerald: #30d158;
+        --emerald-text: #4ce270;
+        --emerald-bg: rgba(48, 209, 88, 0.16);
+        --emerald-border: rgba(48, 209, 88, 0.32);
+        --coral: #ff453a;
+        --coral-text: #ff6961;
+        --coral-bg: rgba(255, 69, 58, 0.16);
+        --coral-border: rgba(255, 69, 58, 0.34);
+        --indigo-text: #a5b4fc;
+        --indigo-bg: rgba(129, 140, 248, 0.16);
+        --slate-text: #cbd5e1;
+        --slate-bg: rgba(148, 163, 184, 0.15);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        color: var(--text-primary);
+        font-family:
+          -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI",
+          "PingFang SC", "Microsoft YaHei UI", sans-serif;
+        font-variant-numeric: tabular-nums;
+        -webkit-font-smoothing: antialiased;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+
+      #stage {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        justify-content: center;
+        align-items: flex-start;
+        padding-top: 8px;
+        pointer-events: none;
+      }
+
+      #island-surface {
+        position: relative;
+        pointer-events: auto;
+        background: var(--bg);
+        backdrop-filter: blur(24px) saturate(180%);
+        -webkit-backdrop-filter: blur(24px) saturate(180%);
+        border: 1px solid var(--border);
+        box-shadow: var(--specular), var(--shadow);
+        color: var(--text-primary);
+        overflow: hidden;
+        transform: translateZ(0);
+        transition:
+          width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+          border-radius 220ms cubic-bezier(0.22, 1, 0.36, 1),
+          opacity 160ms ease,
+          transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+          border-color 180ms ease;
+      }
+
+      #island-surface[data-empty="true"] {
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      #island-surface.is-dragging {
+        cursor: grabbing;
+        border-color: var(--border-strong);
+      }
+
+      #island-surface[data-mode="idle"] {
+        height: 28px;
+        width: auto;
+        max-width: 280px;
+        border-radius: 999px;
+        padding: 0 12px;
+        display: flex;
+        align-items: center;
+        cursor: pointer;
+      }
+
+      #island-surface[data-mode="compact"] {
+        height: 34px;
+        width: auto;
+        max-width: 372px;
+        border-radius: 999px;
+        padding: 0 13px;
+        display: flex;
+        align-items: center;
+        cursor: pointer;
+      }
+
+      #island-surface[data-mode="compact"][data-attention="true"] {
+        border-color: rgba(255, 159, 10, 0.32);
+      }
+
+      #island-surface[data-mode="banner"] {
+        width: 364px;
+        border-radius: 20px;
+        padding: 11px 13px;
+        cursor: pointer;
+      }
+
+      #island-surface[data-mode="banner"][data-tone="completion"] {
+        border-color: var(--emerald-border);
+      }
+
+      #island-surface[data-mode="banner"][data-tone="attention"] {
+        border-color: var(--amber-border);
+      }
+
+      #island-surface[data-mode="banner"][data-tone="error"] {
+        border-color: var(--coral-border);
+      }
+
+      #island-surface[data-mode="expanded"] {
+        width: 376px;
+        border-radius: 22px;
+        padding: 12px;
+      }
+
+      button {
+        font: inherit;
+        color: inherit;
+        background: none;
+        border: 0;
+        padding: 0;
+        margin: 0;
+        cursor: pointer;
+      }
+
+      button:focus-visible {
+        outline: 1.5px solid var(--sky);
+        outline-offset: 1px;
+      }
+
+      .view {
+        display: none;
+      }
+
+      #island-surface[data-mode="idle"] .view-idle {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+      }
+
+      #island-surface[data-mode="compact"] .view-compact {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        width: 100%;
+      }
+
+      #island-surface[data-mode="banner"] .view-banner {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        min-width: 0;
+      }
+
+      #island-surface[data-mode="expanded"] .view-expanded {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+
+      .monogram {
+        width: 14px;
+        height: 14px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: none;
+      }
+
+      .monogram-dot {
+        width: 5px;
+        height: 5px;
+        border-radius: 999px;
+        background: #d8dee9;
+      }
+
+      .idle-label {
+        font-size: 12px;
+        font-weight: 500;
+        color: #d6dde8;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .idle-recent {
+        font-size: 11.5px;
+        color: var(--text-secondary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .muted-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--text-secondary);
+        flex: none;
+      }
+
+      .muted-badge[hidden] {
+        display: none;
+      }
+
+      .compact-indicator {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex: none;
+      }
+
+      .indicator-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 20px;
+        padding: 0 7px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1;
+      }
+
+      .indicator-pill.is-attention {
+        background: var(--amber-bg);
+        border: 1px solid var(--amber-border);
+        color: var(--amber-text);
+      }
+
+      .indicator-pill.is-running {
+        background: var(--sky-bg);
+        border: 1px solid var(--sky-border);
+        color: var(--sky-text);
+      }
+
+      .status-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        flex: none;
+      }
+
+      .status-dot.is-sky {
+        background: var(--sky);
+        box-shadow: 0 0 0 2.5px rgba(56, 189, 248, 0.22);
+      }
+
+      .status-dot.is-amber {
+        background: var(--amber);
+        box-shadow: 0 0 0 2.5px rgba(255, 159, 10, 0.22);
+      }
+
+      .status-dot.is-idle {
+        background: #9ba3b0;
+        box-shadow: 0 0 0 2.5px rgba(155, 163, 176, 0.18);
+      }
+
+      .compact-copy {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+        flex: 1;
+        overflow: hidden;
+      }
+
+      .compact-headline {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--text-primary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex-shrink: 1;
+        min-width: 0;
+      }
+
+      .compact-sep {
+        color: rgba(255, 255, 255, 0.3);
+        font-size: 12px;
+        flex: none;
+      }
+
+      .compact-sub {
+        font-size: 12px;
+        color: var(--text-secondary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex-shrink: 2;
+        min-width: 0;
+      }
+
+      .compact-chevron {
+        color: rgba(255, 255, 255, 0.42);
+        display: inline-flex;
+        align-items: center;
+        flex: none;
+      }
+
+      .banner-icon {
+        width: 28px;
+        height: 28px;
+        border-radius: 9px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: none;
+        margin-top: 1px;
+      }
+
+      .banner-icon.is-completion {
+        background: var(--emerald-bg);
+        border: 1px solid var(--emerald-border);
+        color: var(--emerald);
+      }
+
+      .banner-icon.is-attention {
+        background: var(--amber-bg);
+        border: 1px solid var(--amber-border);
+        color: var(--amber);
+      }
+
+      .banner-icon.is-error {
+        background: var(--coral-bg);
+        border: 1px solid var(--coral-border);
+        color: var(--coral);
+      }
+
+      .banner-body {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .banner-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+
+      .banner-chip {
+        display: inline-block;
+        max-width: 224px;
+        padding: 1px 6px;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.085);
+        color: #cfd7e3;
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 1.5;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .banner-controls {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        flex: none;
+      }
+
+      .banner-btn {
+        width: 22px;
+        height: 22px;
+        border-radius: 7px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--text-secondary);
+        transition:
+          background-color 140ms ease,
+          color 140ms ease;
+      }
+
+      .banner-btn:hover {
+        background: rgba(255, 255, 255, 0.12);
+        color: var(--text-primary);
+      }
+
+      .banner-title {
+        margin-top: 4px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-primary);
+        line-height: 1.35;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .banner-detail {
+        margin-top: 2px;
+        font-size: 12px;
+        color: var(--text-tertiary);
+        line-height: 1.4;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        word-break: break-word;
+      }
+
+      .board-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding-bottom: 10px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        cursor: grab;
+      }
+
+      .board-header:active {
+        cursor: grabbing;
+      }
+
+      .board-header-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .board-summary {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--text-primary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .board-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex: none;
+      }
+
+      .icon-btn {
+        width: 26px;
+        height: 26px;
+        border-radius: 8px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--text-secondary);
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid transparent;
+        transition:
+          background-color 140ms ease,
+          color 140ms ease,
+          border-color 140ms ease;
+      }
+
+      .icon-btn:hover {
+        background: rgba(255, 255, 255, 0.11);
+        color: var(--text-primary);
+      }
+
+      .icon-btn[aria-pressed="true"].is-muted {
+        background: var(--amber-bg);
+        border-color: var(--amber-border);
+        color: var(--amber-text);
+      }
+
+      .icon-btn[aria-pressed="true"].is-pinned {
+        background: var(--sky-bg);
+        border-color: var(--sky-border);
+        color: var(--sky-text);
+      }
+
+      .inline-banner {
+        margin-top: 9px;
+        padding: 8px 10px;
+        border-radius: 13px;
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+        transition: background-color 140ms ease;
+      }
+
+      .inline-banner:hover {
+        background: rgba(255, 255, 255, 0.09);
+      }
+
+      .inline-banner[hidden] {
+        display: none;
+      }
+
+      .inline-banner.is-completion {
+        border-color: var(--emerald-border);
+      }
+
+      .inline-banner.is-attention {
+        border-color: var(--amber-border);
+      }
+
+      .inline-banner.is-error {
+        border-color: var(--coral-border);
+      }
+
+      .inline-banner-copy {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .inline-banner-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--text-primary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .inline-banner-detail {
+        margin-top: 1px;
+        font-size: 11px;
+        color: var(--text-secondary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .groups-scroll {
+        margin-top: 9px;
+        max-height: 370px;
+        overflow-y: auto;
+        overflow-x: hidden;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding-right: 2px;
+      }
+
+      .groups-scroll::-webkit-scrollbar {
+        width: 4px;
+      }
+
+      .groups-scroll::-webkit-scrollbar-track {
+        background: transparent;
+      }
+
+      .groups-scroll::-webkit-scrollbar-thumb {
+        background: rgba(255, 255, 255, 0.16);
+        border-radius: 999px;
+      }
+
+      .groups-scroll::-webkit-scrollbar-thumb:hover {
+        background: rgba(255, 255, 255, 0.28);
+      }
+
+      .project-group {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .project-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 0 2px;
+      }
+
+      .project-title-wrap {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .project-glyph {
+        color: var(--text-secondary);
+        display: inline-flex;
+        align-items: center;
+        flex: none;
+      }
+
+      .project-title {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: #d4dce7;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .project-counts {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex: none;
+      }
+
+      .count-chip {
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 600;
+        display: inline-flex;
+        align-items: center;
+        line-height: 1;
+      }
+
+      .count-chip.is-running {
+        background: var(--sky-bg);
+        color: var(--sky-text);
+      }
+
+      .count-chip.is-attention {
+        background: var(--amber-bg);
+        color: var(--amber-text);
+      }
+
+      .project-items {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .item-card {
+        width: 100%;
+        text-align: left;
+        border-radius: 13px;
+        padding: 9px 10px;
+        background: var(--card-bg);
+        border: 1px solid var(--card-border);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        transition:
+          background-color 140ms ease,
+          border-color 140ms ease;
+      }
+
+      .item-card:hover {
+        background: var(--card-bg-hover);
+        border-color: var(--card-border-hover);
+      }
+
+      .item-card.is-attention {
+        border-color: rgba(255, 159, 10, 0.28);
+        background: rgba(255, 159, 10, 0.055);
+      }
+
+      .item-card.is-attention:hover {
+        background: rgba(255, 159, 10, 0.105);
+        border-color: rgba(255, 159, 10, 0.44);
+      }
+
+      .item-top {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .kind-pill {
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 6px;
+        font-size: 10.5px;
+        font-weight: 600;
+        display: inline-flex;
+        align-items: center;
+        flex: none;
+      }
+
+      .kind-pill.is-discussion {
+        background: var(--indigo-bg);
+        color: var(--indigo-text);
+      }
+
+      .kind-pill.is-thread {
+        background: var(--slate-bg);
+        color: var(--slate-text);
+      }
+
+      .item-title {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--text-primary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex: 1;
+        min-width: 0;
+      }
+
+      .status-pill {
+        height: 18px;
+        padding: 0 7px;
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 600;
+        display: inline-flex;
+        align-items: center;
+        flex: none;
+      }
+
+      .status-pill.is-attention {
+        background: var(--amber-bg);
+        color: var(--amber-text);
+      }
+
+      .status-pill.is-running {
+        background: var(--sky-bg);
+        color: var(--sky-text);
+      }
+
+      .status-pill.is-completed {
+        background: var(--emerald-bg);
+        color: var(--emerald-text);
+      }
+
+      .status-pill.is-failed {
+        background: var(--coral-bg);
+        color: var(--coral-text);
+      }
+
+      .status-pill.is-idle {
+        background: rgba(255, 255, 255, 0.08);
+        color: var(--text-secondary);
+      }
+
+      .item-progress {
+        font-size: 11.5px;
+        color: var(--text-tertiary);
+        line-height: 1.4;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        word-break: break-word;
+      }
+
+      .item-subagent {
+        font-size: 11px;
+        color: #93a8c4;
+        line-height: 1.35;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .empty-board {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 4px 2px;
+      }
+
+      .empty-text {
+        font-size: 12px;
+        color: var(--text-secondary);
+      }
+
+      .empty-open-btn {
+        height: 26px;
+        padding: 0 10px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.1);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        font-size: 11.5px;
+        font-weight: 500;
+        color: var(--text-primary);
+        flex: none;
+        transition: background-color 140ms ease;
+      }
+
+      .empty-open-btn:hover {
+        background: rgba(255, 255, 255, 0.17);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage">
+      <div id="island-surface" data-mode="idle" data-empty="true">
+        <div class="view view-idle" id="view-idle">
+          <span class="monogram" aria-hidden="true"><span class="monogram-dot"></span></span>
+          <span class="idle-label" id="idle-label"></span>
+          <span class="idle-recent" id="idle-recent" hidden></span>
+          <span class="muted-badge" id="idle-muted" hidden aria-hidden="true"></span>
+        </div>
+
+        <div class="view view-compact" id="view-compact">
+          <div class="compact-indicator" id="compact-indicator"></div>
+          <div class="compact-copy">
+            <span class="compact-headline" id="compact-headline"></span>
+            <span class="compact-sep" id="compact-sep" hidden>·</span>
+            <span class="compact-sub" id="compact-sub" hidden></span>
+          </div>
+          <span class="muted-badge" id="compact-muted" hidden aria-hidden="true"></span>
+          <span class="compact-chevron" id="compact-chevron" aria-hidden="true"></span>
+        </div>
+
+        <div class="view view-banner" id="view-banner">
+          <div class="banner-icon" id="banner-icon" aria-hidden="true"></div>
+          <div class="banner-body">
+            <div class="banner-top">
+              <span class="banner-chip" id="banner-chip"></span>
+              <div class="banner-controls">
+                <button type="button" class="banner-btn" id="banner-expand" data-no-drag></button>
+                <button type="button" class="banner-btn" id="banner-dismiss" data-no-drag></button>
+              </div>
+            </div>
+            <div class="banner-title" id="banner-title"></div>
+            <div class="banner-detail" id="banner-detail"></div>
+          </div>
+        </div>
+
+        <div class="view view-expanded" id="view-expanded">
+          <div class="board-header" id="board-header">
+            <div class="board-header-left">
+              <span class="status-dot is-idle" id="board-dot" aria-hidden="true"></span>
+              <span class="board-summary" id="board-summary"></span>
+            </div>
+            <div class="board-actions">
+              <button
+                type="button"
+                class="icon-btn is-muted"
+                id="btn-mute"
+                data-no-drag
+                aria-pressed="false"
+              ></button>
+              <button
+                type="button"
+                class="icon-btn is-pinned"
+                id="btn-pin"
+                data-no-drag
+                aria-pressed="false"
+              ></button>
+              <button type="button" class="icon-btn" id="btn-open" data-no-drag></button>
+            </div>
+          </div>
+          <div class="inline-banner" id="inline-banner" hidden data-no-drag>
+            <div class="inline-banner-copy">
+              <div class="inline-banner-title" id="inline-banner-title"></div>
+              <div class="inline-banner-detail" id="inline-banner-detail"></div>
+            </div>
+            <button
+              type="button"
+              class="banner-btn"
+              id="inline-banner-dismiss"
+              data-no-drag
+            ></button>
+          </div>
+          <div class="groups-scroll" id="groups-scroll" data-no-drag></div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      (() => {
+        const api = window.islandPreload;
+        if (!api) return;
+
+        const DRAG_THRESHOLD_PX = 5;
+        const LEAVE_GRACE_MS = 140;
+
+        const ICONS = {
+          muted:
+            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>',
+          unmuted:
+            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>',
+          pin: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>',
+          open: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14L21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
+          chevronDown:
+            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
+          close:
+            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+          folder:
+            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
+          attentionSmall:
+            '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+          bannerCompletion:
+            '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+          bannerAttention:
+            '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+          bannerError:
+            '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
+        };
+
+        const surface = document.getElementById("island-surface");
+        const idleLabelEl = document.getElementById("idle-label");
+        const idleRecentEl = document.getElementById("idle-recent");
+        const idleMutedEl = document.getElementById("idle-muted");
+        const compactIndicatorEl = document.getElementById("compact-indicator");
+        const compactHeadlineEl = document.getElementById("compact-headline");
+        const compactSepEl = document.getElementById("compact-sep");
+        const compactSubEl = document.getElementById("compact-sub");
+        const compactMutedEl = document.getElementById("compact-muted");
+        const compactChevronEl = document.getElementById("compact-chevron");
+        const bannerIconEl = document.getElementById("banner-icon");
+        const bannerChipEl = document.getElementById("banner-chip");
+        const bannerExpandBtn = document.getElementById("banner-expand");
+        const bannerDismissBtn = document.getElementById("banner-dismiss");
+        const bannerTitleEl = document.getElementById("banner-title");
+        const bannerDetailEl = document.getElementById("banner-detail");
+        const boardDotEl = document.getElementById("board-dot");
+        const boardSummaryEl = document.getElementById("board-summary");
+        const btnMute = document.getElementById("btn-mute");
+        const btnPin = document.getElementById("btn-pin");
+        const btnOpen = document.getElementById("btn-open");
+        const inlineBannerEl = document.getElementById("inline-banner");
+        const inlineBannerTitleEl = document.getElementById("inline-banner-title");
+        const inlineBannerDetailEl = document.getElementById("inline-banner-detail");
+        const inlineBannerDismissBtn = document.getElementById("inline-banner-dismiss");
+        const groupsScrollEl = document.getElementById("groups-scroll");
+
+        idleMutedEl.innerHTML = ICONS.muted;
+        compactMutedEl.innerHTML = ICONS.muted;
+        compactChevronEl.innerHTML = ICONS.chevronDown;
+        bannerExpandBtn.innerHTML = ICONS.chevronDown;
+        bannerDismissBtn.innerHTML = ICONS.close;
+        inlineBannerDismissBtn.innerHTML = ICONS.close;
+        btnPin.innerHTML = ICONS.pin;
+        btnOpen.innerHTML = ICONS.open;
+
+        let snapshot = null;
+        let hovered = false;
+        let pinned = false;
+        let bannerHovered = false;
+        let leaveTimer = null;
+        let hitTestInteractive = false;
+        let lastPointer = null;
+        let drag = null;
+        let suppressClickUntil = 0;
+        let lastGroupsRenderKey = "";
+
+        function setHitTest(interactive) {
+          if (hitTestInteractive === interactive) return;
+          hitTestInteractive = interactive;
+          api.setHitTest(interactive);
+        }
+
+        function isPointOverSurface(clientX, clientY) {
+          if (surface.dataset.empty === "true") return false;
+          const rect = surface.getBoundingClientRect();
+          return (
+            clientX >= rect.left &&
+            clientX <= rect.right &&
+            clientY >= rect.top &&
+            clientY <= rect.bottom
+          );
+        }
+
+        function syncHitTestFromLastPointer() {
+          if (drag && drag.dragging) {
+            setHitTest(true);
+            return;
+          }
+          if (!lastPointer) {
+            setHitTest(false);
+            return;
+          }
+          setHitTest(isPointOverSurface(lastPointer.x, lastPointer.y));
+        }
+
+        function isZh() {
+          return snapshot ? snapshot.locale === "zh" : true;
+        }
+
+        function resolveMode(s) {
+          if (pinned) return "expanded";
+          if (hovered && !bannerHovered) return "expanded";
+          if (s.banner !== null) return "banner";
+          if (hovered) return "expanded";
+          if (s.runningTaskCount > 0 || s.attentionCount > 0) return "compact";
+          return "idle";
+        }
+
+        function formatBoardSummary(s) {
+          const zh = s.locale === "zh";
+          const parts = [];
+          if (s.runningProjectCount > 0) {
+            parts.push(
+              zh
+                ? `${s.runningProjectCount} 个项目进行中`
+                : `${s.runningProjectCount} ${s.runningProjectCount === 1 ? "project" : "projects"} active`,
+            );
+          } else if (s.runningTaskCount > 0) {
+            parts.push(
+              zh
+                ? `${s.runningTaskCount} 项任务进行中`
+                : `${s.runningTaskCount} ${s.runningTaskCount === 1 ? "task" : "tasks"} running`,
+            );
+          }
+          if (s.attentionCount > 0) {
+            parts.push(zh ? `${s.attentionCount} 项待确认` : `${s.attentionCount} need attention`);
+          }
+          if (parts.length > 0) return parts.join(" · ");
+          return zh ? "暂无运行中任务" : "No running tasks";
+        }
+
+        function countRecentItems(s) {
+          let total = 0;
+          for (const group of s.groups) {
+            total += group.items.length;
+          }
+          return total;
+        }
+
+        function renderGroups(s) {
+          const key = JSON.stringify({ locale: s.locale, groups: s.groups });
+          if (key === lastGroupsRenderKey) return;
+          lastGroupsRenderKey = key;
+
+          const prevScrollTop = groupsScrollEl.scrollTop;
+          const fragment = document.createDocumentFragment();
+          const zh = s.locale === "zh";
+
+          if (s.groups.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "empty-board";
+
+            const text = document.createElement("span");
+            text.className = "empty-text";
+            text.textContent = zh ? "当前没有运行中的任务" : "All quiet — no active tasks";
+
+            const openBtn = document.createElement("button");
+            openBtn.type = "button";
+            openBtn.className = "empty-open-btn";
+            openBtn.setAttribute("data-no-drag", "");
+            openBtn.textContent = zh ? "打开主界面" : "Open T3 Code";
+            openBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              api.sendAction({ type: "open-main-window" });
+            });
+
+            empty.append(text, openBtn);
+            fragment.append(empty);
+          } else {
+            for (const group of s.groups) {
+              const section = document.createElement("section");
+              section.className = "project-group";
+
+              const header = document.createElement("div");
+              header.className = "project-header";
+
+              const titleWrap = document.createElement("div");
+              titleWrap.className = "project-title-wrap";
+
+              const glyph = document.createElement("span");
+              glyph.className = "project-glyph";
+              glyph.setAttribute("aria-hidden", "true");
+              glyph.innerHTML = ICONS.folder;
+
+              const title = document.createElement("span");
+              title.className = "project-title";
+              title.textContent = group.projectTitle;
+
+              titleWrap.append(glyph, title);
+              header.append(titleWrap);
+
+              if (group.runningCount > 0 || group.attentionCount > 0) {
+                const counts = document.createElement("div");
+                counts.className = "project-counts";
+
+                if (group.attentionCount > 0) {
+                  const chip = document.createElement("span");
+                  chip.className = "count-chip is-attention";
+                  chip.textContent = zh
+                    ? `${group.attentionCount} 待确认`
+                    : `${group.attentionCount} waiting`;
+                  counts.append(chip);
+                }
+
+                if (group.runningCount > 0) {
+                  const chip = document.createElement("span");
+                  chip.className = "count-chip is-running";
+                  chip.textContent = zh
+                    ? `${group.runningCount} 进行中`
+                    : `${group.runningCount} running`;
+                  counts.append(chip);
+                }
+
+                header.append(counts);
+              }
+
+              section.append(header);
+
+              const itemsWrap = document.createElement("div");
+              itemsWrap.className = "project-items";
+
+              for (const item of group.items) {
+                const card = document.createElement("button");
+                card.type = "button";
+                card.className =
+                  "item-card" +
+                  (item.status === "attention" || item.needsUser ? " is-attention" : "");
+                card.setAttribute("data-no-drag", "");
+                card.addEventListener("click", (event) => {
+                  event.stopPropagation();
+                  api.sendAction({ type: "open-target", target: item.target });
+                });
+
+                const top = document.createElement("div");
+                top.className = "item-top";
+
+                const kindPill = document.createElement("span");
+                kindPill.className =
+                  "kind-pill " +
+                  (item.target.kind === "discussion" ? "is-discussion" : "is-thread");
+                kindPill.textContent = item.kindLabel;
+
+                const itemTitle = document.createElement("span");
+                itemTitle.className = "item-title";
+                itemTitle.textContent = item.title;
+
+                const statusPill = document.createElement("span");
+                statusPill.className = "status-pill is-" + item.status;
+                statusPill.textContent = item.statusLabel;
+
+                top.append(kindPill, itemTitle, statusPill);
+                card.append(top);
+
+                if (item.progressDetail && item.progressDetail.trim().length > 0) {
+                  const progress = document.createElement("div");
+                  progress.className = "item-progress";
+                  progress.textContent = item.progressDetail;
+                  card.append(progress);
+                }
+
+                if (item.subagentSummary && item.subagentSummary.trim().length > 0) {
+                  const sub = document.createElement("div");
+                  sub.className = "item-subagent";
+                  const trimmed = item.subagentSummary.trim();
+                  sub.textContent = trimmed.startsWith("↳") ? trimmed : `↳ ${trimmed}`;
+                  card.append(sub);
+                }
+
+                itemsWrap.append(card);
+              }
+
+              section.append(itemsWrap);
+              fragment.append(section);
+            }
+          }
+
+          groupsScrollEl.replaceChildren(fragment);
+          groupsScrollEl.scrollTop = prevScrollTop;
+        }
+
+        function render() {
+          if (!snapshot) {
+            surface.dataset.empty = "true";
+            syncHitTestFromLastPointer();
+            return;
+          }
+
+          const s = snapshot;
+          const zh = isZh();
+          document.documentElement.lang = zh ? "zh-CN" : "en";
+          surface.dataset.empty = "false";
+
+          if (s.banner === null) {
+            bannerHovered = false;
+          }
+
+          const mode = resolveMode(s);
+          surface.dataset.mode = mode;
+          surface.dataset.attention = s.attentionCount > 0 ? "true" : "false";
+          surface.dataset.tone = s.banner ? s.banner.tone : "";
+
+          // Mode 1: Idle Mini-Pill
+          const recentCount = countRecentItems(s);
+          idleLabelEl.textContent = zh ? "空闲" : "Idle";
+          if (recentCount > 0) {
+            idleRecentEl.hidden = false;
+            idleRecentEl.textContent = zh
+              ? `· ${recentCount} 项近期完成`
+              : `· ${recentCount} recent`;
+          } else {
+            idleRecentEl.hidden = true;
+            idleRecentEl.textContent = "";
+          }
+          idleMutedEl.hidden = !s.soundMuted;
+
+          // Mode 2: Compact Working / Attention Pill
+          const indicatorFrag = document.createDocumentFragment();
+          if (s.attentionCount > 0) {
+            const pill = document.createElement("span");
+            pill.className = "indicator-pill is-attention";
+            pill.innerHTML = ICONS.attentionSmall;
+            const countSpan = document.createElement("span");
+            countSpan.textContent = String(s.attentionCount);
+            pill.append(countSpan);
+            indicatorFrag.append(pill);
+          } else if (s.runningTaskCount > 0) {
+            const pill = document.createElement("span");
+            pill.className = "indicator-pill is-running";
+            const dot = document.createElement("span");
+            dot.className = "status-dot is-sky";
+            const countSpan = document.createElement("span");
+            countSpan.textContent = String(s.runningTaskCount);
+            pill.append(dot, countSpan);
+            indicatorFrag.append(pill);
+          }
+          compactIndicatorEl.replaceChildren(indicatorFrag);
+          compactHeadlineEl.textContent = s.headline;
+          const hasSub = Boolean(s.subheadline && s.subheadline.trim().length > 0);
+          compactSepEl.hidden = !hasSub;
+          compactSubEl.hidden = !hasSub;
+          compactSubEl.textContent = hasSub ? s.subheadline : "";
+          compactMutedEl.hidden = !s.soundMuted;
+
+          // Mode 3: Event Pop-Out Banner
+          if (s.banner) {
+            bannerIconEl.className = "banner-icon is-" + s.banner.tone;
+            bannerIconEl.innerHTML =
+              s.banner.tone === "completion"
+                ? ICONS.bannerCompletion
+                : s.banner.tone === "attention"
+                  ? ICONS.bannerAttention
+                  : ICONS.bannerError;
+            bannerChipEl.textContent = s.banner.projectTitle;
+            bannerTitleEl.textContent = s.banner.title;
+            bannerDetailEl.textContent = s.banner.detail;
+            const expandTitle = zh ? "展开任务面板" : "Expand live board";
+            bannerExpandBtn.title = expandTitle;
+            bannerExpandBtn.setAttribute("aria-label", expandTitle);
+            const dismissTitle = zh ? "关闭提示" : "Dismiss";
+            bannerDismissBtn.title = dismissTitle;
+            bannerDismissBtn.setAttribute("aria-label", dismissTitle);
+
+            inlineBannerEl.hidden = false;
+            inlineBannerEl.className = "inline-banner is-" + s.banner.tone;
+            inlineBannerTitleEl.textContent = `${s.banner.projectTitle} · ${s.banner.title}`;
+            inlineBannerDetailEl.textContent = s.banner.detail;
+            inlineBannerDismissBtn.title = dismissTitle;
+            inlineBannerDismissBtn.setAttribute("aria-label", dismissTitle);
+          } else {
+            inlineBannerEl.hidden = true;
+          }
+
+          // Mode 4: Expanded Multi-Project Live Board
+          boardDotEl.className =
+            "status-dot " +
+            (s.attentionCount > 0 ? "is-amber" : s.runningTaskCount > 0 ? "is-sky" : "is-idle");
+          boardSummaryEl.textContent = formatBoardSummary(s);
+
+          btnMute.innerHTML = s.soundMuted ? ICONS.muted : ICONS.unmuted;
+          btnMute.setAttribute("aria-pressed", s.soundMuted ? "true" : "false");
+          const muteLabel = s.soundMuted
+            ? zh
+              ? "取消静音"
+              : "Unmute notification sound"
+            : zh
+              ? "提示音静音"
+              : "Mute notification sound";
+          btnMute.title = muteLabel;
+          btnMute.setAttribute("aria-label", muteLabel);
+
+          btnPin.setAttribute("aria-pressed", pinned ? "true" : "false");
+          const pinLabel = pinned
+            ? zh
+              ? "取消固定展开"
+              : "Unpin expanded board"
+            : zh
+              ? "固定展开面板"
+              : "Pin expanded board";
+          btnPin.title = pinLabel;
+          btnPin.setAttribute("aria-label", pinLabel);
+
+          const openLabel = zh ? "打开主窗口" : "Open T3 Code";
+          btnOpen.title = openLabel;
+          btnOpen.setAttribute("aria-label", openLabel);
+
+          if (mode === "expanded") {
+            renderGroups(s);
+          }
+
+          requestAnimationFrame(syncHitTestFromLastPointer);
+        }
+
+        function clearLeaveTimer() {
+          if (leaveTimer !== null) {
+            clearTimeout(leaveTimer);
+            leaveTimer = null;
+          }
+        }
+
+        surface.addEventListener("pointerenter", () => {
+          clearLeaveTimer();
+          if (!snapshot) return;
+          const currentMode = surface.dataset.mode;
+          if (currentMode === "banner" && snapshot.banner !== null) {
+            bannerHovered = true;
+          }
+          hovered = true;
+          render();
+        });
+
+        surface.addEventListener("pointerleave", () => {
+          clearLeaveTimer();
+          leaveTimer = setTimeout(() => {
+            leaveTimer = null;
+            if (drag && drag.dragging) return;
+            hovered = false;
+            bannerHovered = false;
+            render();
+            syncHitTestFromLastPointer();
+          }, LEAVE_GRACE_MS);
+        });
+
+        window.addEventListener("mousemove", (event) => {
+          lastPointer = { x: event.clientX, y: event.clientY };
+          if (drag && drag.dragging) {
+            setHitTest(true);
+            return;
+          }
+          setHitTest(isPointOverSurface(event.clientX, event.clientY));
+        });
+
+        document.addEventListener("mouseleave", () => {
+          lastPointer = null;
+          if (!(drag && drag.dragging)) {
+            setHitTest(false);
+          }
+        });
+
+        window.addEventListener("blur", () => {
+          if (!(drag && drag.dragging)) {
+            setHitTest(false);
+          }
+        });
+
+        surface.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          api.showContextMenu();
+        });
+
+        surface.addEventListener("pointerdown", (event) => {
+          if (event.button !== 0) return;
+          const target = event.target;
+          if (target instanceof Element && target.closest("button, [data-no-drag]")) {
+            return;
+          }
+          drag = {
+            pointerId: event.pointerId,
+            startScreenX: event.screenX,
+            startScreenY: event.screenY,
+            startWinX: window.screenX,
+            startWinY: window.screenY,
+            dragging: false,
+          };
+        });
+
+        window.addEventListener("pointermove", (event) => {
+          lastPointer = { x: event.clientX, y: event.clientY };
+          if (!drag || event.pointerId !== drag.pointerId) return;
+          const dx = event.screenX - drag.startScreenX;
+          const dy = event.screenY - drag.startScreenY;
+          if (!drag.dragging && Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
+            drag.dragging = true;
+            suppressClickUntil = performance.now() + 260;
+            surface.classList.add("is-dragging");
+            setHitTest(true);
+          }
+          if (drag.dragging) {
+            api.moveWindow(Math.round(drag.startWinX + dx), Math.round(drag.startWinY + dy));
+          }
+        });
+
+        function finishDrag(event) {
+          if (!drag || event.pointerId !== drag.pointerId) return;
+          const activeDrag = drag;
+          drag = null;
+          surface.classList.remove("is-dragging");
+          if (activeDrag.dragging) {
+            const dx = event.screenX - activeDrag.startScreenX;
+            const dy = event.screenY - activeDrag.startScreenY;
+            suppressClickUntil = performance.now() + 260;
+            api.endDrag(
+              Math.round(activeDrag.startWinX + dx),
+              Math.round(activeDrag.startWinY + dy),
+            );
+          }
+          syncHitTestFromLastPointer();
+        }
+
+        window.addEventListener("pointerup", finishDrag);
+        window.addEventListener("pointercancel", finishDrag);
+
+        surface.addEventListener("dblclick", (event) => {
+          const target = event.target;
+          if (target instanceof Element && target.closest("button, [data-no-drag]")) {
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          suppressClickUntil = performance.now() + 260;
+          api.resetPosition();
+        });
+
+        surface.addEventListener("click", (event) => {
+          if (performance.now() < suppressClickUntil) return;
+          const target = event.target;
+          if (target instanceof Element && target.closest("button, [data-no-drag]")) {
+            return;
+          }
+          if (!snapshot) return;
+          const mode = surface.dataset.mode;
+          if (mode === "banner" && snapshot.banner) {
+            api.sendAction({ type: "open-target", target: snapshot.banner.target });
+          } else if (mode === "idle" || mode === "compact") {
+            api.sendAction({ type: "open-main-window" });
+          }
+        });
+
+        bannerExpandBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          bannerHovered = false;
+          hovered = true;
+          render();
+        });
+
+        bannerDismissBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (snapshot && snapshot.banner) {
+            bannerHovered = false;
+            api.sendAction({ type: "dismiss-banner", bannerId: snapshot.banner.id });
+          }
+        });
+
+        inlineBannerEl.addEventListener("click", (event) => {
+          const target = event.target;
+          if (target instanceof Element && target.closest("button")) return;
+          if (snapshot && snapshot.banner) {
+            api.sendAction({ type: "open-target", target: snapshot.banner.target });
+          }
+        });
+
+        inlineBannerDismissBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (snapshot && snapshot.banner) {
+            api.sendAction({ type: "dismiss-banner", bannerId: snapshot.banner.id });
+          }
+        });
+
+        btnMute.addEventListener("click", (event) => {
+          event.stopPropagation();
+          api.sendAction({ type: "toggle-mute" });
+        });
+
+        btnPin.addEventListener("click", (event) => {
+          event.stopPropagation();
+          pinned = !pinned;
+          bannerHovered = false;
+          render();
+        });
+
+        btnOpen.addEventListener("click", (event) => {
+          event.stopPropagation();
+          api.sendAction({ type: "open-main-window" });
+        });
+
+        api.onSnapshot((nextSnapshot) => {
+          snapshot = nextSnapshot;
+          render();
+        });
+      })();
+    </script>
+  </body>
+</html>

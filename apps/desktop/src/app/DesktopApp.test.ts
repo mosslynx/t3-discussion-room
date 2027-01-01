@@ -54,6 +54,7 @@ import * as PreviewPasskeys from "../preview/Passkeys.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
+import * as DesktopIsland from "../window/DesktopIsland.ts";
 import * as DesktopTray from "../window/DesktopTray.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
@@ -186,6 +187,14 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
         Effect.provideService(DesktopTray.DesktopTray, {
           initialize: stub.record("tray"),
           configure: () => Effect.void,
+          setTooltipSummary: () => Effect.void,
+          setIslandMenuState: () => Effect.void,
+        }),
+        Effect.provideService(DesktopIsland.DesktopIsland, {
+          initialize: Effect.void,
+          configure: () => Effect.void,
+          publishSnapshot: () => Effect.void,
+          toggleFromTray: Effect.void,
         }),
         Effect.provideService(DesktopState.DesktopState, {
           quitting,

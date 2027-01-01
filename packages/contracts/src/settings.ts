@@ -299,6 +299,12 @@ export const NotificationMode = Schema.Literals([
 ]);
 export type NotificationMode = typeof NotificationMode.Type;
 
+export const DesktopIslandIdleMode = Schema.Literals(["compact", "auto-hide"]);
+export type DesktopIslandIdleMode = typeof DesktopIslandIdleMode.Type;
+
+export const NotificationSoundStyle = Schema.Literals(["apple", "classic"]);
+export type NotificationSoundStyle = typeof NotificationSoundStyle.Type;
+
 export const QuitConfirmationMode = Schema.Literals(["direct", "hold", "double-click"]);
 export type QuitConfirmationMode = typeof QuitConfirmationMode.Type;
 const DEFAULT_QUIT_CONFIRMATION_MODE: QuitConfirmationMode = "hold";
@@ -539,6 +545,18 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_QUIT_CONFIRMATION_MODE)),
   ),
   keepRunningInTray: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  desktopCloseToTray: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  desktopIslandEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  desktopIslandIdleMode: DesktopIslandIdleMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("compact" as const)),
+  ),
+  desktopIslandSoundMuted: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  desktopIslandNotifyCompletions: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(true)),
+  ),
+  notificationSoundStyle: NotificationSoundStyle.pipe(
+    Schema.withDecodingDefault(Effect.succeed("apple" as const)),
+  ),
   confirmThreadArchive: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   confirmTerminalClose: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   confirmThreadDelete: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),

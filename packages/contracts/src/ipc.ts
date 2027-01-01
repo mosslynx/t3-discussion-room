@@ -1328,7 +1328,114 @@ export interface DesktopBridge {
     prepare: (locale: string) => Promise<DesktopAppleSpeechResult>;
     transcribe: (input: { locale: string; pcm: Uint8Array }) => Promise<DesktopAppleSpeechResult>;
   };
+  /** Always-on-top desktop Dynamic Island live status and action bridge. */
+  island?: {
+    publishSnapshot: (snapshot: DesktopIslandSnapshot) => Promise<void>;
+    onAction: (listener: (action: DesktopIslandAction) => void) => () => void;
+  };
 }
+
+export const DesktopIslandTargetSchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("thread"),
+    environmentId: EnvironmentId,
+    projectId: TrimmedNonEmptyString,
+    threadId: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("discussion"),
+    environmentId: EnvironmentId,
+    projectId: TrimmedNonEmptyString,
+    runId: TrimmedNonEmptyString,
+  }),
+]);
+export type DesktopIslandTarget = typeof DesktopIslandTargetSchema.Type;
+
+export const DesktopIslandItemStatusSchema = Schema.Literals([
+  "running",
+  "attention",
+  "completed",
+  "failed",
+  "idle",
+]);
+export type DesktopIslandItemStatus = typeof DesktopIslandItemStatusSchema.Type;
+
+export const DesktopIslandItemSchema = Schema.Struct({
+  id: Schema.String,
+  target: DesktopIslandTargetSchema,
+  title: Schema.String,
+  kindLabel: Schema.String,
+  status: DesktopIslandItemStatusSchema,
+  statusLabel: Schema.String,
+  progressDetail: Schema.NullOr(Schema.String),
+  subagentSummary: Schema.NullOr(Schema.String),
+  updatedAtMs: Schema.Number,
+  needsUser: Schema.Boolean,
+});
+export type DesktopIslandItem = typeof DesktopIslandItemSchema.Type;
+
+export const DesktopIslandProjectGroupSchema = Schema.Struct({
+  projectKey: Schema.String,
+  projectTitle: Schema.String,
+  runningCount: Schema.Int,
+  attentionCount: Schema.Int,
+  items: Schema.Array(DesktopIslandItemSchema),
+});
+export type DesktopIslandProjectGroup = typeof DesktopIslandProjectGroupSchema.Type;
+
+export const DesktopIslandBannerSchema = Schema.Struct({
+  id: Schema.String,
+  tone: Schema.Literals(["completion", "attention", "error"]),
+  projectTitle: Schema.String,
+  title: Schema.String,
+  detail: Schema.String,
+  target: DesktopIslandTargetSchema,
+  expiresAtMs: Schema.Number,
+});
+export type DesktopIslandBanner = typeof DesktopIslandBannerSchema.Type;
+
+export const DesktopIslandSnapshotSchema = Schema.Struct({
+  enabled: Schema.Boolean,
+  idleMode: Schema.Literals(["compact", "auto-hide"]),
+  soundMuted: Schema.Boolean,
+  locale: Schema.Literals(["zh", "en"]),
+  runningProjectCount: Schema.Int,
+  runningTaskCount: Schema.Int,
+  attentionCount: Schema.Int,
+  headline: Schema.String,
+  subheadline: Schema.NullOr(Schema.String),
+  groups: Schema.Array(DesktopIslandProjectGroupSchema),
+  banner: Schema.NullOr(DesktopIslandBannerSchema),
+});
+export type DesktopIslandSnapshot = typeof DesktopIslandSnapshotSchema.Type;
+
+export const DesktopIslandActionSchema = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("open-target"),
+    target: DesktopIslandTargetSchema,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("open-main-window"),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("toggle-mute"),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("set-idle-mode"),
+    idleMode: Schema.Literals(["compact", "auto-hide"]),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("dismiss-banner"),
+    bannerId: Schema.String,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("hide-island"),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("show-island"),
+  }),
+]);
+export type DesktopIslandAction = typeof DesktopIslandActionSchema.Type;
 
 /** Renderer callback invoked by Electron with a fresh user gesture before display-media capture. */
 export const DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER = "__t3DesktopPreviewRecordingCapture";

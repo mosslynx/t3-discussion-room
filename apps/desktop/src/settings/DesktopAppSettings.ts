@@ -35,6 +35,7 @@ export type CustomFrontend = typeof CustomFrontend.Type;
 
 export interface DesktopSettings {
   readonly customFrontend: CustomFrontend | null;
+  readonly islandPosition: DesktopIslandPosition | null;
   readonly localEnvironmentEnabled: boolean;
   readonly linuxPasswordStore: LinuxPasswordStorePreference;
   readonly mainWindowBounds: DesktopWindowBounds | null;
@@ -70,6 +71,11 @@ export const DesktopWindowBoundsSchema = Schema.Struct({
   height: Schema.Int.check(Schema.isGreaterThanOrEqualTo(MIN_MAIN_WINDOW_SIZE.height)),
 });
 export type DesktopWindowBounds = typeof DesktopWindowBoundsSchema.Type;
+export const DesktopIslandPositionSchema = Schema.Struct({
+  x: Schema.Int,
+  y: Schema.Int,
+});
+export type DesktopIslandPosition = typeof DesktopIslandPositionSchema.Type;
 export const DEFAULT_MAIN_WINDOW_SIZE = {
   width: 1100,
   height: 780,
@@ -77,6 +83,7 @@ export const DEFAULT_MAIN_WINDOW_SIZE = {
 
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   customFrontend: null,
+  islandPosition: null,
   localEnvironmentEnabled: true,
   linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
   mainWindowBounds: null,
@@ -98,6 +105,11 @@ const DesktopWindowBoundsDocument = Schema.Struct({
   height: Schema.Number,
 });
 
+const DesktopIslandPositionDocument = Schema.Struct({
+  x: Schema.Number,
+  y: Schema.Number,
+});
+
 // A value this build cannot read drops only its own key, so the rest of the file
 // still loads and is written back instead of every setting resetting to defaults.
 const optionalReadableKey = <S extends Schema.Top>(schema: S) =>
@@ -105,6 +117,7 @@ const optionalReadableKey = <S extends Schema.Top>(schema: S) =>
 
 const DesktopSettingsDocument = Schema.Struct({
   customFrontend: optionalReadableKey(CustomFrontend),
+  islandPosition: optionalReadableKey(Schema.NullOr(DesktopIslandPositionDocument)),
   localEnvironmentEnabled: optionalReadableKey(Schema.Boolean),
   linuxPasswordStore: optionalReadableKey(Schema.Unknown),
   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
@@ -128,6 +141,8 @@ const decodeDesktopSettingsJson = Schema.decodeEffect(DesktopSettingsJson);
 const encodeDesktopSettingsJson = Schema.encodeEffect(DesktopSettingsJson);
 const decodeDesktopWindowBounds = Schema.decodeUnknownOption(DesktopWindowBoundsSchema);
 const desktopWindowBoundsEquivalence = Schema.toEquivalence(DesktopWindowBoundsSchema);
+const decodeDesktopIslandPosition = Schema.decodeUnknownOption(DesktopIslandPositionSchema);
+const desktopIslandPositionEquivalence = Schema.toEquivalence(DesktopIslandPositionSchema);
 
 const settingsChange = (settings: DesktopSettings, changed: boolean): DesktopSettingsChange => ({
   settings,
@@ -165,6 +180,9 @@ export class DesktopAppSettings extends Context.Service<
     readonly getPreferences: Effect.Effect<DesktopSettings>;
     readonly setCustomFrontend: (
       frontend: CustomFrontend | null,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setIslandPosition: (
+      position: DesktopIslandPosition | null,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setLocalEnvironmentEnabled: (
       enabled: boolean,
@@ -222,12 +240,17 @@ export function normalizeMainWindowBounds(value: unknown): DesktopWindowBounds |
   return Option.getOrNull(decodeDesktopWindowBounds(value));
 }
 
+export function normalizeIslandPosition(value: unknown): DesktopIslandPosition | null {
+  return Option.getOrNull(decodeDesktopIslandPosition(value));
+}
+
 function normalizeDesktopSettingsDocument(
   parsed: DesktopSettingsDocument,
   appVersion: string,
 ): DesktopSettings {
   const defaultSettings = resolveDefaultDesktopSettings(appVersion);
   const mainWindowBounds = normalizeMainWindowBounds(parsed.mainWindowBounds);
+  const islandPosition = normalizeIslandPosition(parsed.islandPosition);
   const parsedUpdateChannel = Option.fromNullishOr(parsed.updateChannel);
   const isLegacySettings = parsed.updateChannelConfiguredByUser === undefined;
   const updateChannelConfiguredByUser =
@@ -240,6 +263,7 @@ function normalizeDesktopSettingsDocument(
 
   return {
     customFrontend: parsed.customFrontend ?? null,
+    islandPosition,
     localEnvironmentEnabled: parsed.localEnvironmentEnabled !== false,
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
     mainWindowBounds,
@@ -265,6 +289,9 @@ function toDesktopSettingsDocument(
   const document: Mutable<DesktopSettingsDocument> = {};
 
   if (settings.customFrontend) document.customFrontend = settings.customFrontend;
+  if (settings.islandPosition !== null) {
+    document.islandPosition = settings.islandPosition;
+  }
   if (settings.localEnvironmentEnabled !== defaults.localEnvironmentEnabled) {
     document.localEnvironmentEnabled = settings.localEnvironmentEnabled;
   }
@@ -334,6 +361,27 @@ function setMainWindowBounds(
         mainWindowBounds: bounds,
         mainWindowMaximized: isMaximized,
       };
+}
+
+function setIslandPosition(
+  settings: DesktopSettings,
+  position: DesktopIslandPosition | null,
+): DesktopSettings {
+  const normalized = position === null ? null : normalizeIslandPosition(position);
+  if (settings.islandPosition === null && normalized === null) {
+    return settings;
+  }
+  if (
+    settings.islandPosition !== null &&
+    normalized !== null &&
+    desktopIslandPositionEquivalence(settings.islandPosition, normalized)
+  ) {
+    return settings;
+  }
+  return {
+    ...settings,
+    islandPosition: normalized,
+  };
 }
 
 function setTailscaleServe(
@@ -623,6 +671,14 @@ export const make = Effect.gen(function* () {
     setCustomFrontend: Effect.fn("desktop.settings.setCustomFrontend")((customFrontend) =>
       persist((settings) => ({ ...settings, customFrontend })),
     ),
+    setIslandPosition: Effect.fn("desktop.settings.setIslandPosition")(function* (position) {
+      yield* Effect.annotateCurrentSpan({
+        x: position?.x ?? null,
+        y: position?.y ?? null,
+      });
+
+      return yield* persist((settings) => setIslandPosition(settings, position));
+    }),
     setLocalEnvironmentEnabled: Effect.fn("desktop.settings.setLocalEnvironmentEnabled")(
       function* (enabled) {
         yield* Effect.annotateCurrentSpan({ enabled });
@@ -722,6 +778,9 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
         setCustomFrontend: Effect.fn("DesktopAppSettings.setCustomFrontend")((customFrontend) =>
           update((settings) => ({ ...settings, customFrontend })),
         ),
+        setIslandPosition: Effect.fn("DesktopAppSettings.setIslandPosition")(function (position) {
+          return update((settings) => setIslandPosition(settings, position));
+        }),
         setLocalEnvironmentEnabled: Effect.fn("DesktopAppSettings.setLocalEnvironmentEnabled")(
           function (enabled) {
             return update((settings) => setLocalEnvironmentEnabled(settings, enabled));

@@ -12,6 +12,14 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopAppSettings from "./DesktopAppSettings.ts";
 
 const DesktopSettingsPatch = Schema.Struct({
+  islandPosition: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        x: Schema.Number,
+        y: Schema.Number,
+      }),
+    ),
+  ),
   linuxPasswordStore: Schema.optionalKey(
     Schema.Literals(["auto", "gnome-libsecret", "kwallet", "kwallet5", "kwallet6"]),
   ),
@@ -251,6 +259,7 @@ describe("DesktopSettings", () => {
 
         assert.deepEqual(yield* settings.load, {
           customFrontend: null,
+          islandPosition: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
@@ -281,6 +290,7 @@ describe("DesktopSettings", () => {
 
         assert.deepEqual(yield* settings.load, {
           customFrontend: null,
+          islandPosition: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
@@ -389,6 +399,36 @@ describe("DesktopSettings", () => {
         const loaded = yield* settings.load;
         assert.equal(loaded.wslBackendEnabled, true);
         assert.equal(loaded.wslDistro, "Ubuntu-22.04");
+      }),
+    ),
+  );
+
+  it.effect("persists and resets islandPosition leniently", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+
+        assert.isNull((yield* settings.load).islandPosition);
+
+        const saved = yield* settings.setIslandPosition({ x: 640, y: 12 });
+        assert.isTrue(saved.changed);
+        assert.deepEqual(saved.settings.islandPosition, { x: 640, y: 12 });
+        assert.isFalse((yield* settings.setIslandPosition({ x: 640, y: 12 })).changed);
+        assert.deepEqual((yield* settings.load).islandPosition, { x: 640, y: 12 });
+
+        const reset = yield* settings.setIslandPosition(null);
+        assert.isTrue(reset.changed);
+        assert.isNull((yield* settings.load).islandPosition);
+
+        yield* fileSystem.writeFileString(
+          environment.desktopSettingsPath,
+          `{ "islandPosition": { "x": "bad", "y": 8 }, "serverExposureMode": "network-accessible" }\n`,
+        );
+        const recovered = yield* settings.load;
+        assert.isNull(recovered.islandPosition);
+        assert.equal(recovered.serverExposureMode, "network-accessible");
       }),
     ),
   );

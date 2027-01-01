@@ -1342,7 +1342,13 @@ export const make = Effect.gen(function* () {
         return;
       firstRevealComplete = true;
       pendingMainReveals.delete(window);
-      window.webContents.setBackgroundThrottling(true);
+      const keepBackgroundUnthrottled =
+        (yield* Ref.get(desktopState.closeToTray)) || (yield* Ref.get(desktopState.islandEnabled));
+      holdBackgroundThrottlingOff(
+        window.webContents,
+        "desktop-background",
+        keepBackgroundUnthrottled,
+      );
       if (persistedSettings.mainWindowMaximized) window.maximize();
       yield* electronWindow.reveal(window);
       yield* dismissConnectingSplash;
@@ -1355,6 +1361,12 @@ export const make = Effect.gen(function* () {
 
     // Desktop IPC only answers the main window, so register it before its renderer can call in.
     yield* electronWindow.setMain(window);
+    if (
+      (yield* Ref.get(desktopState.closeToTray)) ||
+      (yield* Ref.get(desktopState.islandEnabled))
+    ) {
+      holdBackgroundThrottlingOff(window.webContents, "desktop-background", true);
+    }
     remoteRequestHeaderOwner = window;
     const detachRemoteRequestHeaders = installMainWindowRemoteRequestHeaderPolicy(
       window.webContents.session,

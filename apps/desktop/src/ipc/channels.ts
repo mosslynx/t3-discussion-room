@@ -169,3 +169,13 @@ export const START_FILE_DRAG_CHANNEL = "desktop:start-file-drag";
 export const IS_CUSTOM_FRONTEND_CHANNEL = "desktop:is-custom-frontend";
 export const RESTORE_BUNDLED_FRONTEND_CHANNEL = "desktop:restore-bundled-frontend";
 export const CHOOSE_CUSTOM_FRONTEND_CHANNEL = "desktop:choose-custom-frontend";
+
+export const ISLAND_PUBLISH_SNAPSHOT_CHANNEL = "desktop:island-publish-snapshot";
+export const ISLAND_ACTION_CHANNEL = "desktop:island-action";
+export const ISLAND_SNAPSHOT_CHANNEL = "desktop:island-overlay-snapshot";
+export const ISLAND_OVERLAY_ACTION_CHANNEL = "desktop:island-overlay-action";
+export const ISLAND_SET_HIT_TEST_CHANNEL = "desktop:island-set-hit-test";
+export const ISLAND_MOVE_WINDOW_CHANNEL = "desktop:island-move-window";
+export const ISLAND_END_DRAG_CHANNEL = "desktop:island-end-drag";
+export const ISLAND_RESET_POSITION_CHANNEL = "desktop:island-reset-position";
+export const ISLAND_CONTEXT_MENU_CHANNEL = "desktop:island-context-menu";

@@ -16,20 +16,65 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { m, onLocaleChange } from "../i18n/messages.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
+import { holdBackgroundThrottlingOff } from "./backgroundThrottling.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
+
+export interface DesktopTrayIslandMenuState {
+  readonly enabled: boolean;
+  readonly visible: boolean;
+  readonly onToggle: () => Effect.Effect<void>;
+}
 
 export class DesktopTray extends Context.Service<
   DesktopTray,
   {
     readonly initialize: Effect.Effect<void>;
     readonly configure: (enabled: boolean) => Effect.Effect<void>;
+    readonly setTooltipSummary: (summary: string | null) => Effect.Effect<void>;
+    readonly setIslandMenuState: (menuState: DesktopTrayIslandMenuState) => Effect.Effect<void>;
   }
 >()("@t3tools/desktop/window/DesktopTray") {}
 
 const { logWarning } = makeComponentLogger("desktop-tray");
 
+function formatTrayTooltip(displayName: string, summary: string | null): string {
+  const trimmed = summary?.trim() ?? "";
+  return trimmed.length > 0 ? `${displayName} · ${trimmed}` : displayName;
+}
+
+export interface DesktopTrayInstance {
+  setToolTip(toolTip: string): void;
+  setContextMenu(menu: Electron.Menu): void;
+  on(event: "click", listener: () => void): unknown;
+  destroy(): void;
+}
+
+export interface DesktopTrayPlatform {
+  readonly createTray: (
+    iconPaths: DesktopAssets.DesktopIconPaths,
+    platform: NodeJS.Platform,
+  ) => DesktopTrayInstance | null;
+  readonly buildMenu: (template: readonly Electron.MenuItemConstructorOptions[]) => Electron.Menu;
+}
+
+const defaultDesktopTrayPlatform: DesktopTrayPlatform = {
+  createTray: (iconPaths, platform) => {
+    if (platform === "win32") {
+      const icoPath = Option.getOrNull(iconPaths.ico);
+      return icoPath === null ? null : new Electron.Tray(icoPath);
+    }
+    const pngPath = Option.getOrNull(iconPaths.png);
+    if (pngPath === null) return null;
+    const image = Electron.nativeImage.createFromPath(pngPath).resize({ width: 32, height: 32 });
+    return image.isEmpty() ? null : new Electron.Tray(image);
+  },
+  buildMenu: (template) => Electron.Menu.buildFromTemplate([...template]),
+};
+
 /** @public */
-export const make = Effect.gen(function* () {
+export const make = Effect.fn("desktop.tray.make")(function* (
+  platform: DesktopTrayPlatform = defaultDesktopTrayPlatform,
+) {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const assets = yield* DesktopAssets.DesktopAssets;
   const state = yield* DesktopState.DesktopState;
@@ -40,7 +85,17 @@ export const make = Effect.gen(function* () {
   const context = yield* Effect.context<never>();
   const runPromise = Effect.runPromiseWith(context);
   const configureMutex = yield* Semaphore.make(1);
-  let tray: Electron.Tray | null = null;
+  let tray: DesktopTrayInstance | null = null;
+  let tooltipSummary: string | null = null;
+  let appliedTooltip: string | null = null;
+  let islandMenuState: DesktopTrayIslandMenuState | null = null;
+
+  const syncBackgroundThrottling = Effect.gen(function* () {
+    const main = yield* electronWindow.main;
+    if (Option.isNone(main) || main.value.isDestroyed()) return;
+    const held = (yield* Ref.get(state.closeToTray)) || (yield* Ref.get(state.islandEnabled));
+    holdBackgroundThrottlingOff(main.value.webContents, "desktop-background", held);
+  });
 
   const activate = () => {
     void runPromise(
@@ -50,10 +105,32 @@ export const make = Effect.gen(function* () {
     );
   };
 
-  const applyContextMenu = (target: Electron.Tray) => {
+  const toggleIsland = () => {
+    const current = islandMenuState;
+    if (current === null) {
+      activate();
+      return;
+    }
+    void runPromise(
+      current
+        .onToggle()
+        .pipe(
+          Effect.catchCause((cause) =>
+            logWarning("failed to toggle Dynamic Island from tray", { cause }),
+          ),
+        ),
+    );
+  };
+
+  const applyContextMenu = (target: DesktopTrayInstance) => {
+    const islandLabel =
+      islandMenuState?.visible === true
+        ? m(msg("Hide Dynamic Island"))
+        : m(msg("Show Dynamic Island"));
     target.setContextMenu(
-      Electron.Menu.buildFromTemplate([
+      platform.buildMenu([
         { label: m(msg`Open ${{ appName: environment.displayName }}`), click: activate },
+        { label: islandLabel, click: toggleIsland },
         { type: "separator" },
         {
           label: m(msg`Quit ${{ appName: environment.displayName }}`),
@@ -63,6 +140,13 @@ export const make = Effect.gen(function* () {
         },
       ]),
     );
+  };
+
+  const applyTooltip = (target: DesktopTrayInstance) => {
+    const nextTooltip = formatTrayTooltip(environment.displayName, tooltipSummary);
+    if (nextTooltip === appliedTooltip) return;
+    appliedTooltip = nextTooltip;
+    target.setToolTip(nextTooltip);
   };
 
   const unsubscribeLocaleChange = onLocaleChange(() => {
@@ -77,13 +161,18 @@ export const make = Effect.gen(function* () {
   const destroyTray = Effect.sync(() => {
     const previous = tray;
     tray = null;
+    appliedTooltip = null;
     previous?.destroy();
   });
 
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       unsubscribeLocaleChange();
-    }).pipe(Effect.andThen(Ref.set(state.closeToTray, false)), Effect.andThen(destroyTray)),
+    }).pipe(
+      Effect.andThen(Ref.set(state.closeToTray, false)),
+      Effect.andThen(syncBackgroundThrottling),
+      Effect.andThen(destroyTray),
+    ),
   );
 
   const applyEnabled = Effect.gen(function* () {
@@ -91,28 +180,22 @@ export const make = Effect.gen(function* () {
     const iconPaths = yield* assets.iconPaths;
     // Tray icons need a real image; a missing or undecodable asset leaves the
     // feature off so window close keeps its normal quit behavior.
-    const created = yield* Effect.sync(() => {
-      if (environment.platform === "win32") {
-        const icoPath = Option.getOrNull(iconPaths.ico);
-        return icoPath === null ? null : new Electron.Tray(icoPath);
-      }
-      const pngPath = Option.getOrNull(iconPaths.png);
-      if (pngPath === null) return null;
-      const image = Electron.nativeImage.createFromPath(pngPath).resize({ width: 32, height: 32 });
-      return image.isEmpty() ? null : new Electron.Tray(image);
-    });
+    const created = yield* Effect.sync(() => platform.createTray(iconPaths, environment.platform));
     if (created === null) {
       yield* logWarning("no tray icon image is available; close to tray stays off");
       return;
     }
     tray = created;
-    tray.setToolTip(environment.displayName);
+    appliedTooltip = null;
+    applyTooltip(tray);
     applyContextMenu(tray);
     tray.on("click", activate);
     yield* Ref.set(state.closeToTray, true);
+    yield* syncBackgroundThrottling;
   }).pipe(
     Effect.catchCause((cause) =>
       Ref.set(state.closeToTray, false).pipe(
+        Effect.andThen(syncBackgroundThrottling),
         Effect.andThen(
           destroyTray.pipe(
             Effect.catchCause((cleanupCause) =>
@@ -128,6 +211,7 @@ export const make = Effect.gen(function* () {
   const applyDisabled = Effect.gen(function* () {
     if (tray === null) return;
     yield* Ref.set(state.closeToTray, false);
+    yield* syncBackgroundThrottling;
     yield* destroyTray;
     const mainWindow = yield* electronWindow.currentMainOrFirst;
     if (
@@ -146,7 +230,7 @@ export const make = Effect.gen(function* () {
   return DesktopTray.of({
     initialize: clientSettings.get.pipe(
       Effect.flatMap((stored) =>
-        Option.isSome(stored) && stored.value.keepRunningInTray ? applyEnabled : Effect.void,
+        Option.isNone(stored) || stored.value.desktopCloseToTray ? applyEnabled : Effect.void,
       ),
       // Covers the read too, so a toggle made meanwhile is applied after it, not overwritten.
       configureMutex.withPermits(1),
@@ -164,7 +248,27 @@ export const make = Effect.gen(function* () {
           Effect.catchCause((cause) => logWarning("failed to update the system tray", { cause })),
         );
     }),
+    setTooltipSummary: Effect.fn("desktop.tray.setTooltipSummary")(function* (summary) {
+      yield* Effect.sync(() => {
+        tooltipSummary = summary;
+        if (tray !== null) {
+          applyTooltip(tray);
+        }
+      });
+    }),
+    setIslandMenuState: Effect.fn("desktop.tray.setIslandMenuState")(function* (nextState) {
+      yield* Effect.sync(() => {
+        const labelChanged =
+          islandMenuState === null ||
+          islandMenuState.visible !== nextState.visible ||
+          islandMenuState.enabled !== nextState.enabled;
+        islandMenuState = nextState;
+        if (tray !== null && labelChanged) {
+          applyContextMenu(tray);
+        }
+      });
+    }),
   });
 });
 
-export const layer = Layer.effect(DesktopTray, make);
+export const layer = Layer.effect(DesktopTray, make());
