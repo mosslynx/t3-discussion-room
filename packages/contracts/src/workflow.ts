@@ -173,8 +173,11 @@ export const DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS = [0, 1, 2, 3] a
 export const MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS = 50;
 export const DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS = 4_000;
 
-export const DiscussionStageReviewFollowUps = Schema.Literals(
-  DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+export const DiscussionStageReviewFollowUps = NonNegativeInt.check(
+  Schema.isBetween({
+    minimum: 0,
+    maximum: MAX_DISCUSSION_FOLLOW_UPS,
+  }),
 );
 export type DiscussionStageReviewFollowUps = typeof DiscussionStageReviewFollowUps.Type;
 
@@ -410,6 +413,7 @@ export const DiscussionStageReviewRequest = Schema.Struct({
   stage: Schema.optionalKey(TrimmedNonEmptyString),
   focus: Schema.optionalKey(TrimmedNonEmptyString),
   followUps: Schema.optionalKey(DiscussionStageReviewFollowUps),
+  autoSummarize: Schema.optionalKey(Schema.Boolean),
   maxAutoRevisions: Schema.optionalKey(DiscussionStageReviewMaxAutoRevisions),
 });
 export type DiscussionStageReviewRequest = typeof DiscussionStageReviewRequest.Type;
@@ -570,6 +574,7 @@ export const DiscussionStageReviewRecord = Schema.Struct({
       maximum: MAX_DISCUSSION_FOLLOW_UPS,
     }),
   ),
+  autoSummarize: Schema.optionalKey(Schema.Boolean),
   maxAutoRevisions: Schema.optionalKey(
     NonNegativeInt.check(
       Schema.isBetween({
@@ -1283,6 +1288,166 @@ export function isDiscussionStageReviewSuperseded(
 export const DISCUSSION_FOLLOW_UPS = 2;
 export const DISCUSSION_PASS = "[[PASS]]";
 
+export const DiscussionAiFollowUpConfigChange = Schema.Struct({
+  enabled: Schema.Boolean,
+  followUps: Schema.optionalKey(DiscussionStageReviewFollowUps),
+  autoSummarize: Schema.optionalKey(Schema.Boolean),
+  afterTurn: Schema.optionalKey(Schema.Int),
+});
+export type DiscussionAiFollowUpConfigChange = typeof DiscussionAiFollowUpConfigChange.Type;
+export const discussionAiFollowUpConfigStep = (seq: number) => `ai-follow-up-${seq}`;
+const decodeAiFollowUpConfigChange = Schema.decodeUnknownOption(DiscussionAiFollowUpConfigChange);
+
+export function resolveDiscussionAiFollowUpConfig(steps: ReadonlyArray<DiscussionStep>): {
+  readonly enabled: boolean;
+  readonly followUps: DiscussionStageReviewFollowUps | undefined;
+  readonly autoSummarize: boolean | undefined;
+  readonly afterTurn: number | undefined;
+  readonly nextStepSeq: number;
+} {
+  let enabled = true;
+  let followUps: DiscussionStageReviewFollowUps | undefined;
+  let autoSummarize: boolean | undefined;
+  let afterTurn: number | undefined;
+  let nextStepSeq = 0;
+  let applied = -1;
+  for (const step of steps) {
+    const match = /^ai-follow-up-(\d+)$/.exec(step.name);
+    if (!match) continue;
+    const seq = Number(match[1]);
+    if (!Number.isSafeInteger(seq)) continue;
+    nextStepSeq = Math.max(nextStepSeq, seq + 1);
+    if (step.status !== "completed" || seq < applied) continue;
+    const decoded = decodeAiFollowUpConfigChange(step.result);
+    if (Option.isSome(decoded)) {
+      enabled = decoded.value.enabled;
+      followUps = decoded.value.followUps;
+      autoSummarize = decoded.value.autoSummarize;
+      afterTurn = decoded.value.afterTurn;
+      applied = seq;
+    }
+  }
+  return { enabled, followUps, autoSummarize, afterTurn, nextStepSeq };
+}
+
+function isUserGroupDiscussionAudience(
+  message: Pick<DiscussionMessage, "visibility" | "shareOnly"> & {
+    readonly reviewTarget?: DiscussionMessage["reviewTarget"];
+    readonly autopilotTurn?: DiscussionMessage["autopilotTurn"];
+  },
+): boolean {
+  return (
+    (message.visibility === "public" || message.visibility === "group") &&
+    message.shareOnly !== true &&
+    message.reviewTarget === undefined &&
+    message.autopilotTurn === undefined
+  );
+}
+
+function extractAudienceFollowUpDefaults(
+  audience: Pick<NonNullable<DiscussionInput["chat"]>, "automatic" | "followUps" | "autoSummarize">,
+): {
+  readonly followUps: DiscussionStageReviewFollowUps | undefined;
+  readonly autoSummarize: boolean | undefined;
+} {
+  if (!audience.automatic) {
+    return { followUps: 0, autoSummarize: false };
+  }
+  if (audience.followUps === undefined) {
+    return {
+      followUps: undefined,
+      autoSummarize:
+        audience.autoSummarize === undefined
+          ? undefined
+          : audience.autoSummarize === true || typeof audience.autoSummarize === "number",
+    };
+  }
+  const clamped = Math.min(
+    MAX_DISCUSSION_FOLLOW_UPS,
+    Math.max(MIN_DISCUSSION_FOLLOW_UPS, audience.followUps),
+  );
+  return {
+    followUps: clamped,
+    autoSummarize: audience.autoSummarize === true || typeof audience.autoSummarize === "number",
+  };
+}
+
+export function resolveEffectiveDiscussionAiStageReviewDefaults(
+  steps: ReadonlyArray<DiscussionStep>,
+  initialChat?: DiscussionInput["chat"] | null,
+): {
+  readonly enabled: boolean;
+  readonly followUps: DiscussionStageReviewFollowUps | undefined;
+  readonly autoSummarize: boolean | undefined;
+  readonly latestUserGroupTurn: number;
+  readonly nextStepSeq: number;
+} {
+  const config = resolveDiscussionAiFollowUpConfig(steps);
+  let latestUserGroupTurn = -1;
+  let latestFromTurn: {
+    readonly followUps: DiscussionStageReviewFollowUps | undefined;
+    readonly autoSummarize: boolean | undefined;
+  } | null = null;
+
+  for (const step of steps) {
+    if (step.status !== "completed" || !step.name.startsWith("message-")) continue;
+    const match = /^message-(\d+)$/.exec(step.name);
+    if (!match) continue;
+    const turn = Number(match[1]);
+    if (!Number.isSafeInteger(turn) || turn <= latestUserGroupTurn) continue;
+    const decoded = decodeDiscussionMessageOption(step.result);
+    if (Option.isNone(decoded) || !isUserGroupDiscussionAudience(decoded.value)) continue;
+    latestUserGroupTurn = turn;
+    latestFromTurn = extractAudienceFollowUpDefaults(decoded.value);
+  }
+
+  if (latestFromTurn === null && initialChat && isUserGroupDiscussionAudience(initialChat)) {
+    latestUserGroupTurn = 0;
+    latestFromTurn = extractAudienceFollowUpDefaults(initialChat);
+  }
+
+  if (!config.enabled) {
+    return {
+      enabled: false,
+      followUps: undefined,
+      autoSummarize: undefined,
+      latestUserGroupTurn,
+      nextStepSeq: config.nextStepSeq,
+    };
+  }
+
+  if (
+    config.followUps !== undefined &&
+    (config.afterTurn === undefined || config.afterTurn >= latestUserGroupTurn)
+  ) {
+    return {
+      enabled: true,
+      followUps: config.followUps,
+      autoSummarize: config.autoSummarize ?? config.followUps > 0,
+      latestUserGroupTurn,
+      nextStepSeq: config.nextStepSeq,
+    };
+  }
+
+  if (latestFromTurn !== null) {
+    return {
+      enabled: true,
+      followUps: latestFromTurn.followUps,
+      autoSummarize: latestFromTurn.autoSummarize,
+      latestUserGroupTurn,
+      nextStepSeq: config.nextStepSeq,
+    };
+  }
+
+  return {
+    enabled: true,
+    followUps: config.followUps,
+    autoSummarize: config.autoSummarize,
+    latestUserGroupTurn,
+    nextStepSeq: config.nextStepSeq,
+  };
+}
+
 export const DiscussionSummaryPoint = Schema.Struct({
   text: TrimmedNonEmptyString,
   members: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
@@ -1354,6 +1519,11 @@ export const DiscussionAction = Schema.Struct({
       summaryModel: Schema.optionalKey(DiscussionSummaryModel),
     }),
     Schema.TaggedStruct("setSummaryModel", DiscussionSummaryConfigChange.fields),
+    Schema.TaggedStruct("setAiFollowUpConfig", {
+      enabled: Schema.Boolean,
+      followUps: Schema.optionalKey(DiscussionStageReviewFollowUps),
+      autoSummarize: Schema.optionalKey(Schema.Boolean),
+    }),
     Schema.TaggedStruct("setMemberModel", {
       member: NonNegativeInt,
       ...discussionModel.fields,

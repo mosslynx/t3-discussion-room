@@ -934,8 +934,13 @@ export function DiscussionAutopilotSheet(props: DiscussionAutopilotSheetProps) {
             {/* Discussion follow-ups */}
             <View className="flex-row items-center justify-between gap-2 rounded-xl border border-border-subtle bg-grouped-card px-3 py-2.5">
               <Text className="text-2xs text-foreground-muted">{gt`Discussion follow-ups`}</Text>
-              <View className="flex-row items-center gap-1">
-                {DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS.map((preset) => {
+              <View className="flex-row flex-wrap items-center justify-end gap-1">
+                {((DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS as ReadonlyArray<number>).includes(
+                  draft.followUps,
+                )
+                  ? DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS
+                  : [...DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS, draft.followUps]
+                ).map((preset) => {
                   const selected = draft.followUps === preset;
                   return (
                     <Pressable

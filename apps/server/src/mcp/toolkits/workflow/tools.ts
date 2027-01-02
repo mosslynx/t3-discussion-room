@@ -172,7 +172,7 @@ const DiscussionAutopilotPauseTool = Tool.make("t3_discussion_autopilot_pause", 
 
 const DiscussionImplementTool = Tool.make("t3_discussion_implement", {
   description:
-    "Dispatch implementation work for a discussion. Members can omit `runId`. Continues the latest active linked thread or starts one (default workspace: worktree). Use `createNew: true` to start another. Choose `member` (active name, @name or zero-based index) or `modelSelection` from `orchestrator_capabilities`. On continuation these and `workspace` must match. Pass `threadId` alone to continue a specific thread as-is. Enable `stageReview: true` (optional `stage`, `focus`, `followUps`) only when the user asks for automatic stage review.",
+    "Dispatch implementation work for a discussion. Members can omit `runId`. Continues the latest active linked thread or starts one (default workspace: worktree). Use `createNew: true` to start another. Choose `member` (active name, @name or zero-based index) or `modelSelection` from `orchestrator_capabilities`. On continuation these and `workspace` must match. Pass `threadId` alone to continue a specific thread as-is. Enable `stageReview: true` (optional `stage`, `focus`, `followUps` 0-50, `autoSummarize`; defaults inherit the room's auto follow-up config when enabled) only when the user asks for automatic stage review.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     runId: Schema.optional(TrimmedNonEmptyString),
@@ -183,6 +183,7 @@ const DiscussionImplementTool = Tool.make("t3_discussion_implement", {
     stage: Schema.optional(TrimmedNonEmptyString),
     focus: Schema.optional(TrimmedNonEmptyString),
     followUps: Schema.optional(DiscussionStageReviewFollowUps),
+    autoSummarize: Schema.optional(Schema.Boolean),
     workspace: Schema.optional(Schema.Literals(["worktree", "root"])),
     member: Schema.optional(Schema.Union([NonNegativeInt, TrimmedNonEmptyString])),
     modelSelection: Schema.optional(OrchestratorMcpModelSelection),

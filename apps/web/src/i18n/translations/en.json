@@ -13203,6 +13203,7 @@
   "b6c1b8ce67a8b0de": "Group chat",
   "91bbeafdb84a419a": "Independent",
   "63c2fafcf84e577b": "Off (single round)",
+  "8d194019962076c7": "AI dispatches use this config",
   "4b6e9dc2ac14de1a": "Autopilot armed",
   "80086ed7cbcfd30d": "Shared messages",
   "707c33514f122147": ["Each model uses your quota and a separate worktree at commit", " ", { "i": 1, "v": "v" }, ". Attach uncommitted changes to share them."],

@@ -355,6 +355,55 @@ describe("applyAntigravityAcpModelSelection", () => {
       expect(selections).toEqual(["model=gemini-removed (unlisted)"]);
     }),
   );
+
+  it.effect(
+    "retries when the model catalog is transiently empty at startup and reports upstream transport failure if still empty",
+    () =>
+      Effect.gen(function* () {
+        let reads = 0;
+        let sets = 0;
+        const recoveringRuntime = {
+          getConfigOptions: Effect.sync(() => {
+            reads += 1;
+            return reads >= 2 ? [modelConfig] : [];
+          }),
+          setConfigOption: Effect.fn("recoveringSetConfigOption")(function* (
+            configId: string,
+            value: string | boolean,
+          ) {
+            sets += 1;
+            if (sets === 1) {
+              return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+                `Unknown model ID: ${String(value)}`,
+              );
+            }
+            expect(configId).toBe("model");
+            return { configOptions: [modelConfig] };
+          }),
+        };
+        const recovered = yield* applyAntigravityAcpModelSelection({
+          runtime: recoveringRuntime,
+          model: "gemini-saved",
+          emptyCatalogRetryDelaysMs: [0, 0],
+          mapError: (cause) => cause,
+        });
+        expect(recovered).toBe("gemini-saved");
+        expect(sets).toBe(2);
+
+        const persistentEmpty = makeModelRuntime(
+          [],
+          EffectAcpErrors.AcpRequestError.invalidParams("Unknown model ID: gemini-4-neon"),
+        );
+        const failure = yield* applyAntigravityAcpModelSelection({
+          runtime: persistentEmpty.runtime,
+          model: "gemini-4-neon",
+          emptyCatalogRetryDelaysMs: [0, 0],
+          mapError: (cause) => cause,
+        }).pipe(Effect.flip);
+        expect(failure._tag).toBe("AcpTransportError");
+        expect(persistentEmpty.selections).toHaveLength(3);
+      }),
+  );
 });
 
 const imageAttachment = {

@@ -100,9 +100,11 @@ import {
   isDiscussionArchived,
   isDiscussionPinned,
   isDiscussionValidReplyText,
+  resolveDiscussionAiFollowUpConfig,
   resolveDiscussionMemberModels,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
+  resolveEffectiveDiscussionAiStageReviewDefaults,
   type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
   type WorkflowRunDetail,
@@ -490,6 +492,10 @@ function DiscussionNewView(props: {
     label: "discussion start",
     reportFailure: false,
   });
+  const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
+    label: "discussion update",
+    reportFailure: false,
+  });
 
   const ownerKey = `new:${useRoute().key}`;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clear orphaned model picker sessions when leaving the new-discussion setup screen.
@@ -717,6 +723,7 @@ function DiscussionNewView(props: {
   );
   const [followUps, setFollowUps] = useState(handoff?.followUps ?? 3);
   const [autoSummarize, setAutoSummarize] = useState(handoff?.autoSummarize ?? false);
+  const [draftAiFollowUpInherit, setDraftAiFollowUpInherit] = useState(true);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
     handoff?.runtimeMode ?? "approval-required",
   );
@@ -1016,6 +1023,16 @@ function DiscussionNewView(props: {
     }
     attemptRef.current = null;
     clearComposerDraftContent(props.draftKey);
+    if (!draftAiFollowUpInherit) {
+      void updateDiscussion({
+        environmentId: props.environmentId,
+        input: {
+          runId: result.value.runId,
+          turn: 0,
+          action: { _tag: "setAiFollowUpConfig", enabled: false },
+        },
+      });
+    }
     void saveDiscussionLineup({
       environmentId: props.environmentId,
       projectId: project.id,
@@ -1286,6 +1303,8 @@ function DiscussionNewView(props: {
               onChangeRuntimeMode={setRuntimeMode}
               t3Tools={t3Tools}
               onChangeT3Tools={setT3Tools}
+              aiFollowUpInherit={draftAiFollowUpInherit}
+              onChangeAiFollowUpInherit={setDraftAiFollowUpInherit}
               showSummaryModelRow
               summaryModel={draftSummaryModel}
               serverConfig={serverConfig}
@@ -1520,6 +1539,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       }
     >
   >(() => new Map());
+  const [pendingAiFollowUpConfig, setPendingAiFollowUpConfig] = useState<{
+    readonly runKey: string;
+    readonly id: number;
+    readonly enabled: boolean;
+    readonly expectedStepSeq: number;
+  } | null>(null);
+  const nextAiFollowUpRequestIdRef = useRef(0);
   const nextMemberModelRequestIdRef = useRef(0);
   const [memberSelectionOverrides, setMemberSelectionOverrides] = useState<
     ReadonlyMap<number, { readonly runKey: string; readonly value: ModelSelection }>
@@ -3629,6 +3655,76 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     refreshDiscussionDetail();
   };
 
+  const serverAiFollowUpResolution =
+    input && data ? resolveDiscussionAiFollowUpConfig(data.steps) : null;
+  const serverAiFollowUpStepSeq = serverAiFollowUpResolution?.nextStepSeq ?? 0;
+  const activePendingAiFollowUpConfig =
+    pendingAiFollowUpConfig !== null &&
+    pendingAiFollowUpConfig.runKey === runKey &&
+    serverAiFollowUpStepSeq < pendingAiFollowUpConfig.expectedStepSeq
+      ? pendingAiFollowUpConfig
+      : null;
+  const effectiveAiFollowUpInherit =
+    activePendingAiFollowUpConfig !== null
+      ? activePendingAiFollowUpConfig.enabled
+      : (serverAiFollowUpResolution?.enabled ?? true);
+  const canEditAiFollowUpConfig = Boolean(
+    run && !ended && !archived && run.status !== "paused" && canUpdate,
+  );
+
+  const syncAiFollowUpConfig = async (params: {
+    readonly enabled: boolean;
+    readonly followUpsOverride?: number | undefined;
+  }) => {
+    if (!run || !input || !data || !canEditAiFollowUpConfig) return;
+    const currentMode = params.followUpsOverride !== undefined ? "free" : effectiveResponseMode;
+    const targetFollowUps =
+      currentMode === "free" ? clampDiscussionFollowUps(params.followUpsOverride ?? followUps) : 0;
+    const targetAutoSummarize = currentMode === "free" ? autoSummarize : false;
+    const currentDefaults = resolveEffectiveDiscussionAiStageReviewDefaults(data.steps, input.chat);
+    if (!params.enabled && effectiveAiFollowUpInherit === false) return;
+    if (
+      params.enabled &&
+      effectiveAiFollowUpInherit === true &&
+      currentDefaults.enabled &&
+      currentDefaults.followUps === targetFollowUps &&
+      (currentDefaults.autoSummarize ?? targetFollowUps > 0) === targetAutoSummarize
+    ) {
+      return;
+    }
+    const requestId = (nextAiFollowUpRequestIdRef.current += 1);
+    const expectedStepSeq =
+      Math.max(serverAiFollowUpStepSeq, activePendingAiFollowUpConfig?.expectedStepSeq ?? 0) + 1;
+    setPendingAiFollowUpConfig({
+      runKey,
+      id: requestId,
+      enabled: params.enabled,
+      expectedStepSeq,
+    });
+    const result = await updateDiscussion({
+      environmentId,
+      input: {
+        runId: run.runId,
+        turn: 0,
+        action: {
+          _tag: "setAiFollowUpConfig",
+          enabled: params.enabled,
+          ...(params.enabled
+            ? { followUps: targetFollowUps, autoSummarize: targetAutoSummarize }
+            : {}),
+        },
+      },
+    });
+    if (result._tag === "Failure") {
+      setPendingAiFollowUpConfig((current) => (current?.id === requestId ? null : current));
+      if (!isAtomCommandInterrupted(result)) {
+        setError(formatEnvironmentQueryError(result.cause, m));
+      }
+      return;
+    }
+    refreshDiscussionDetail();
+  };
+
   const handleSetMemberModel = async (
     memberIndex: number,
     nextSelection: ModelSelection,
@@ -3955,7 +4051,21 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       stageReviewEnabled: false,
       stageName: "",
       stageFocus: "",
-      stageFollowUps: DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+      stageFollowUps:
+        (() => {
+          const inherited = resolveEffectiveDiscussionAiStageReviewDefaults(
+            data?.steps ?? [],
+            input?.chat,
+          );
+          return inherited.enabled ? inherited.followUps : undefined;
+        })() ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+      stageAutoSummarize: (() => {
+        const inherited = resolveEffectiveDiscussionAiStageReviewDefaults(
+          data?.steps ?? [],
+          input?.chat,
+        );
+        return inherited.enabled ? inherited.autoSummarize : undefined;
+      })(),
       stageMaxAutoRevisions: 0,
       resolveStageReviewId: options?.resolveStageReviewId ?? null,
       brief,
@@ -4023,7 +4133,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         projectDefaults.projectSettings.settings.defaultRuntimeMode ??
         effectiveRuntimeMode,
       inheritMemberMemory: prev?.inheritMemberMemory ?? true,
-      followUps: prev?.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+      followUps:
+        prev?.followUps ??
+        (() => {
+          const inherited = resolveEffectiveDiscussionAiStageReviewDefaults(
+            data?.steps ?? [],
+            input?.chat,
+          );
+          return inherited.enabled ? inherited.followUps : undefined;
+        })() ??
+        DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
       useSwarm: prev?.useSwarm === true,
       pauseAfterStagePass: autopilotRecord?.pauseAfterStagePass ?? false,
       pauseRule: autopilotRecord?.pauseRule ?? "",
@@ -4663,6 +4782,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               ? { focus: implementDraft.stageFocus.trim() }
               : {}),
             followUps: implementDraft.stageFollowUps,
+            ...(implementDraft.stageAutoSummarize === undefined
+              ? {}
+              : { autoSummarize: implementDraft.stageAutoSummarize }),
             ...(supportsDiscussionStageAutoRevise && implementDraft.stageMaxAutoRevisions > 0
               ? { maxAutoRevisions: implementDraft.stageMaxAutoRevisions }
               : {}),
@@ -7201,8 +7323,26 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   onChangeRuntimeMode={setRuntimeMode}
                   t3Tools={t3Tools}
                   onChangeT3Tools={setT3Tools}
+                  aiFollowUpInherit={effectiveAiFollowUpInherit}
+                  onChangeAiFollowUpInherit={
+                    canEditAiFollowUpConfig
+                      ? (enabled, committedFollowUps) =>
+                          void syncAiFollowUpConfig({
+                            enabled,
+                            followUpsOverride: committedFollowUps,
+                          })
+                      : undefined
+                  }
                   busy={busy}
-                  onClose={() => setOptionsSheetOpen(false)}
+                  onClose={(committedFollowUps) => {
+                    setOptionsSheetOpen(false);
+                    if (effectiveAiFollowUpInherit) {
+                      void syncAiFollowUpConfig({
+                        enabled: true,
+                        followUpsOverride: committedFollowUps,
+                      });
+                    }
+                  }}
                 />
               ) : null}
 

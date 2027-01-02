@@ -1710,7 +1710,9 @@ it.effect(
       };
 
       const captured: Array<WorkflowStartDiscussionImplementationInput> = [];
-      const makeEnv = (detail: typeof baseDetail) =>
+      const makeEnv = (
+        detail: Omit<typeof baseDetail, "steps"> & { readonly steps: ReadonlyArray<WorkflowStep> },
+      ) =>
         McpToolAccess.HandlersLayer.layer(WorkflowHandlers.layer).pipe(
           Layer.provideMerge(
             Layer.mergeAll(
@@ -1811,5 +1813,121 @@ it.effect(
       expect(captured[1]).toMatchObject({ modelSelection, runtimeMode: "approval-required" });
       expect(captured[1]?.member).toBeUndefined();
       expect(captured[1]?.label).toBeUndefined();
+
+      // Inherits the room's user follow-up count (up to 50) and autoSummarize setting by default,
+      // respects setAiFollowUpConfig overrides/disablement, and lets explicit tool args override.
+      const inheritedFromTurnDetail = {
+        ...baseDetail,
+        steps: [
+          {
+            name: "message-0",
+            kind: "wait" as const,
+            status: "completed" as const,
+            attempts: 1,
+            detail: null,
+            threadId: null,
+            environmentId: null,
+            result: {
+              visibility: "public",
+              recipients: [0, 1],
+              automatic: true,
+              followUps: 20,
+              quotes: [],
+              question: "派实施员并沿用我的20次接话与不自动汇总设置",
+              models: participants.map(({ model: slug }) => ({ model: slug })),
+            },
+            said: null,
+            startedAt: "2027-01-01T00:00:00.000Z",
+            endedAt: "2027-01-01T00:00:00.000Z",
+          },
+          ...baseDetail.steps,
+        ],
+      };
+      yield* callImplement({
+        prompt: "沿用房间 20 次接话配置",
+        stageReview: true,
+      }).pipe(Effect.provide(makeEnv(inheritedFromTurnDetail)));
+      expect(captured[2]?.stageReview).toEqual({
+        followUps: 20,
+        autoSummarize: false,
+        maxAutoRevisions: 0,
+      });
+
+      const syncedPopoverDetail = {
+        ...inheritedFromTurnDetail,
+        steps: [
+          ...inheritedFromTurnDetail.steps,
+          {
+            name: "ai-follow-up-0",
+            kind: "step" as const,
+            status: "completed" as const,
+            attempts: 1,
+            detail: null,
+            threadId: null,
+            environmentId: null,
+            result: {
+              enabled: true,
+              followUps: 12,
+              autoSummarize: true,
+              afterTurn: 0,
+            },
+            said: null,
+            startedAt: "2027-01-01T00:01:00.000Z",
+            endedAt: "2027-01-01T00:01:00.000Z",
+          },
+        ],
+      };
+      yield* callImplement({
+        prompt: "沿用刚在气泡里改的 12 次 + 自动汇总",
+        stageReview: true,
+      }).pipe(Effect.provide(makeEnv(syncedPopoverDetail)));
+      expect(captured[3]?.stageReview).toEqual({
+        followUps: 12,
+        autoSummarize: true,
+        maxAutoRevisions: 0,
+      });
+
+      yield* callImplement({
+        prompt: "显式指定 30 次与关闭自动汇总",
+        stageReview: true,
+        followUps: 30,
+        autoSummarize: false,
+      }).pipe(Effect.provide(makeEnv(syncedPopoverDetail)));
+      expect(captured[4]?.stageReview).toEqual({
+        followUps: 30,
+        autoSummarize: false,
+        maxAutoRevisions: 0,
+      });
+
+      const disabledInheritDetail = {
+        ...syncedPopoverDetail,
+        steps: [
+          ...syncedPopoverDetail.steps,
+          {
+            name: "ai-follow-up-1",
+            kind: "step" as const,
+            status: "completed" as const,
+            attempts: 1,
+            detail: null,
+            threadId: null,
+            environmentId: null,
+            result: {
+              enabled: false,
+              afterTurn: 0,
+            },
+            said: null,
+            startedAt: "2027-01-01T00:02:00.000Z",
+            endedAt: "2027-01-01T00:02:00.000Z",
+          },
+        ],
+      };
+      yield* callImplement({
+        prompt: "关闭沿用后回退默认 2 次",
+        stageReview: true,
+      }).pipe(Effect.provide(makeEnv(disabledInheritDetail)));
+      expect(captured[5]?.stageReview).toEqual({
+        followUps: 2,
+        maxAutoRevisions: 0,
+      });
     }),
 );

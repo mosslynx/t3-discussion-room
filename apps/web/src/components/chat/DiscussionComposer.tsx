@@ -26,9 +26,11 @@ import {
   discussionScope,
   indexDiscussionStageReviews,
   isDiscussionArchived,
+  resolveDiscussionAiFollowUpConfig,
   resolveDiscussionMemberModels,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
+  resolveEffectiveDiscussionAiStageReviewDefaults,
   discussionMessageStep,
   type DiscussionMessage,
   type DiscussionRoundSummary,
@@ -1044,6 +1046,28 @@ export function DiscussionComposer({
       ? activePendingSummaryModel.value
       : (serverSummaryResolution?.summaryModel ?? null)
     : draftSummaryModel;
+  const [draftAiFollowUpInherit, setDraftAiFollowUpInherit] = useState(true);
+  const [pendingAiFollowUpConfig, setPendingAiFollowUpConfig] = useState<{
+    readonly id: number;
+    readonly enabled: boolean;
+    readonly expectedStepSeq: number;
+  } | null>(null);
+  const nextAiFollowUpRequestIdRef = useRef(0);
+  const serverAiFollowUpResolution =
+    input && data ? resolveDiscussionAiFollowUpConfig(data.steps) : null;
+  const serverAiFollowUpStepSeq = serverAiFollowUpResolution?.nextStepSeq ?? 0;
+  const activePendingAiFollowUpConfig =
+    pendingAiFollowUpConfig !== null &&
+    serverAiFollowUpStepSeq < pendingAiFollowUpConfig.expectedStepSeq
+      ? pendingAiFollowUpConfig
+      : null;
+  const effectiveAiFollowUpInherit = input
+    ? activePendingAiFollowUpConfig !== null
+      ? activePendingAiFollowUpConfig.enabled
+      : (serverAiFollowUpResolution?.enabled ?? true)
+    : draftAiFollowUpInherit;
+  const canEditAiFollowUpConfig =
+    !input || (!!run && !ended && !archived && run.status !== "paused" && canUpdate);
   const [pendingMemberModels, setPendingMemberModels] = useState<
     ReadonlyMap<
       number,
@@ -1482,6 +1506,63 @@ export function DiscussionComposer({
           title: gt`Could not update summary model`,
           description: failureMessage,
         });
+      }
+      return;
+    }
+    refresh();
+  };
+  const syncAiFollowUpConfig = async (params: {
+    readonly enabled: boolean;
+    readonly responseOverride?: "normal" | "free" | undefined;
+    readonly followUpsOverride?: number | undefined;
+    readonly autoSummarizeOverride?: boolean | undefined;
+  }) => {
+    if (!input) {
+      if (busy) return;
+      setDraftAiFollowUpInherit(params.enabled);
+      return;
+    }
+    if (!run || !data || !canEditAiFollowUpConfig) return;
+    const currentResponse = params.responseOverride ?? effectiveResponse;
+    const targetFollowUps =
+      currentResponse === "free"
+        ? clampDiscussionFollowUps(params.followUpsOverride ?? followUps)
+        : 0;
+    const targetAutoSummarize =
+      currentResponse === "free" ? (params.autoSummarizeOverride ?? autoSummarize) : false;
+    const currentDefaults = resolveEffectiveDiscussionAiStageReviewDefaults(data.steps, input.chat);
+    if (!params.enabled && effectiveAiFollowUpInherit === false) return;
+    if (
+      params.enabled &&
+      effectiveAiFollowUpInherit === true &&
+      currentDefaults.enabled &&
+      currentDefaults.followUps === targetFollowUps &&
+      (currentDefaults.autoSummarize ?? targetFollowUps > 0) === targetAutoSummarize
+    ) {
+      return;
+    }
+    const requestId = (nextAiFollowUpRequestIdRef.current += 1);
+    const expectedStepSeq =
+      Math.max(serverAiFollowUpStepSeq, activePendingAiFollowUpConfig?.expectedStepSeq ?? 0) + 1;
+    setPendingAiFollowUpConfig({ id: requestId, enabled: params.enabled, expectedStepSeq });
+    const result = await update({
+      environmentId,
+      input: {
+        runId: run.runId,
+        turn: 0,
+        action: {
+          _tag: "setAiFollowUpConfig",
+          enabled: params.enabled,
+          ...(params.enabled
+            ? { followUps: targetFollowUps, autoSummarize: targetAutoSummarize }
+            : {}),
+        },
+      },
+    });
+    if (result._tag === "Failure") {
+      setPendingAiFollowUpConfig((current) => (current?.id === requestId ? null : current));
+      if (!isAtomCommandInterrupted(result)) {
+        setError(formatEnvironmentQueryError(result.cause, m));
       }
       return;
     }
@@ -3012,6 +3093,16 @@ export function DiscussionComposer({
         else {
           attempt.current = null;
           clearSent(liveDraft);
+          if (!draftAiFollowUpInherit) {
+            void update({
+              environmentId,
+              input: {
+                runId: result.value.runId,
+                turn: 0,
+                action: { _tag: "setAiFollowUpConfig", enabled: false },
+              },
+            });
+          }
           if (armedAutopilot !== null) {
             setDraftAutopilotConfig(null);
             const rawImpl = armedAutopilot.implementer;
@@ -4375,6 +4466,26 @@ export function DiscussionComposer({
                   onOpenAutopilot={() => setAutopilotDialogMode("start")}
                   t3Tools={effectiveResponse === "share" ? false : t3Tools}
                   onT3ToolsChange={effectiveResponse === "share" ? undefined : setT3Tools}
+                  aiFollowUpInherit={effectiveAiFollowUpInherit}
+                  onAiFollowUpInheritChange={
+                    canEditAiFollowUpConfig
+                      ? (enabled, override) =>
+                          void syncAiFollowUpConfig({
+                            enabled,
+                            responseOverride: override?.response,
+                            followUpsOverride: override?.followUps,
+                          })
+                      : undefined
+                  }
+                  onFollowUpPopoverClose={(override) => {
+                    if (input && effectiveAiFollowUpInherit) {
+                      void syncAiFollowUpConfig({
+                        enabled: true,
+                        responseOverride: override?.response,
+                        followUpsOverride: override?.followUps,
+                      });
+                    }
+                  }}
                   onSelectGroup={() => {
                     if (effectiveResponse === "normal" || effectiveResponse === "free") return;
                     setResponse(canUseMultiMemberModes ? lastGroupResponse : "normal");

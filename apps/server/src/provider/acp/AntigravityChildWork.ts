@@ -1778,10 +1778,10 @@ async function hasUnreadWakingInboxMessage(
   return (await readUnreadWakingInboxMessage(profileRoot, sessionId)) === true;
 }
 
-async function readLastTranscriptLine(
+async function readTranscriptTailSteps(
   profileRoot: string,
   sessionId: string,
-): Promise<typeof TranscriptLine.Type | undefined> {
+): Promise<ReadonlyArray<TranscriptStep> | undefined> {
   const transcript = await antigravityManagedPath(
     profileRoot,
     ["antigravity-acp", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"],
@@ -1796,27 +1796,48 @@ async function readLastTranscriptLine(
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size === 0) return undefined;
     for (const byteCap of [PENDING_REPLY_TAIL_BYTES, TRANSCRIPT_BYTE_CAP]) {
-      const start = Math.max(0, stat.size - byteCap);
-      const buffer = Buffer.alloc(stat.size - start);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+      const tailStart = Math.max(0, stat.size - byteCap);
+      const readStart = Math.max(0, tailStart - 1);
+      const buffer = Buffer.alloc(stat.size - readStart);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, readStart);
       let end = bytesRead;
       while (end > 0 && (buffer[end - 1] === 0x0a || buffer[end - 1] === 0x0d)) {
         end -= 1;
       }
       if (end === 0) {
-        if (start === 0) return undefined;
+        if (tailStart === 0) return undefined;
         continue;
       }
       const trimmed = buffer.subarray(0, end);
-      const lastNewline = trimmed.lastIndexOf(0x0a);
-      if (lastNewline === -1 && start > 0) continue;
-      const line = trimmed.toString("utf8", lastNewline + 1);
-      return Option.getOrUndefined(decodeTranscriptLine(line));
+      let lineStart = 0;
+      if (tailStart > 0) {
+        const firstNewline = trimmed.indexOf(0x0a);
+        if (firstNewline === -1) continue;
+        lineStart = firstNewline + 1;
+      }
+      const steps = trimmed
+        .toString("utf8", lineStart)
+        .split("\n")
+        .flatMap((line) => {
+          const trimmedLine = line.trim();
+          if (trimmedLine.length === 0) return [];
+          const decoded = decodeTranscriptLine(trimmedLine);
+          return Option.isSome(decoded) ? [decoded.value] : [];
+        });
+      if (steps.length > 0) return steps;
     }
     return undefined;
   } finally {
     await handle.close();
   }
+}
+
+async function readLastTranscriptLine(
+  profileRoot: string,
+  sessionId: string,
+): Promise<typeof TranscriptLine.Type | undefined> {
+  const steps = await readTranscriptTailSteps(profileRoot, sessionId);
+  return steps?.at(-1);
 }
 
 /**
@@ -1928,11 +1949,23 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
 );
 
 const ANTIGRAVITY_PENDING_API_RETRY_WINDOW_MS = 2 * 60_000;
+const ANTIGRAVITY_PENDING_COMPACTION_WINDOW_MS = 5 * 60_000;
 const ANTIGRAVITY_API_RETRY_ATTEMPT = /^API error \(attempt \d+\):/u;
 const ANTIGRAVITY_NON_RETRYABLE_API_ERROR =
   /\b(?:QUOTA_EXHAUSTED|PERMISSION_DENIED|VALIDATION_REQUIRED|INVALID_THINKING_SIGNATURE|INLINE_MEDIA_BUDGET_EXCEEDED)\b|mediaresolve: request inline media budget exceeded|Invalid `signature` in `thinking` block|thinking\.signature: Field required/u;
 const ANTIGRAVITY_TRANSIENT_API_RETRY_ERROR =
-  /\b(?:stream reading error|unexpected EOF|EOF|stream idle timeout|context deadline exceeded|connection reset|forcibly closed|broken pipe|i\/o timeout|TLS handshake timeout|connection refused|network is unreachable|no such host|use of closed network connection|temporarily unavailable|RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|OVERLOADED)\b|(?:\bcode\s+|\bError\s+)(?:429|5\d\d)\b/iu;
+  /\b(?:stream reading error|unexpected EOF|EOF|stream idle timeout|context deadline exceeded|connection reset|forcibly closed|broken pipe|i\/o timeout|TLS handshake timeout|connection refused|network is unreachable|no such host|use of closed network connection|temporarily unavailable|Bad Gateway|Service Unavailable|Gateway Timeout|client connection lost|server closed idle connection|RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|OVERLOADED)\b|(?:\bcode\s+|\bError\s+)(?:429|5\d\d)\b/iu;
+
+function isFreshTranscriptStep(
+  step: TranscriptStep,
+  nowMillis: number,
+  windowMillis: number,
+): boolean {
+  const stepAt = parseTranscriptTimestamp(step.created_at);
+  if (stepAt === undefined) return false;
+  const ageMillis = nowMillis - DateTime.toEpochMillis(stepAt);
+  return ageMillis >= -30_000 && ageMillis <= windowMillis;
+}
 
 function isAntigravityPendingApiRetryStep(step: TranscriptStep, nowMillis: number): boolean {
   if (step.type !== "ERROR_MESSAGE") return false;
@@ -1942,18 +1975,46 @@ function isAntigravityPendingApiRetryStep(step: TranscriptStep, nowMillis: numbe
   }
   if (ANTIGRAVITY_NON_RETRYABLE_API_ERROR.test(step.error)) return false;
   if (!ANTIGRAVITY_TRANSIENT_API_RETRY_ERROR.test(step.error)) return false;
-  const stepAt = parseTranscriptTimestamp(step.created_at);
-  if (stepAt === undefined) return false;
-  const ageMillis = nowMillis - DateTime.toEpochMillis(stepAt);
-  return ageMillis >= -30_000 && ageMillis <= ANTIGRAVITY_PENDING_API_RETRY_WINDOW_MS;
+  return isFreshTranscriptStep(step, nowMillis, ANTIGRAVITY_PENDING_API_RETRY_WINDOW_MS);
 }
 
-/**
- * True when `agy` has a high-priority wake queued in the session's inbox, already dequeued as
- * the trailing `SYSTEM_MESSAGE` step in `transcript.jsonl` with no `PLANNER_RESPONSE` yet, or
- * recorded a fresh transient `API error (attempt N)` step while retrying internally.
- * Fails closed when records are missing, linked, or unreadable.
- */
+function hasPendingPlannerToolFollowUp(
+  steps: ReadonlyArray<TranscriptStep>,
+  nowMillis: number,
+): boolean {
+  let latestActivity: TranscriptStep | undefined;
+  let planner: TranscriptStep | undefined;
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index]!;
+    latestActivity ??= step;
+    if (!NON_TOOL_RESULT_STEP_TYPES.has(step.type)) {
+      continue;
+    }
+    if (step.type === "PLANNER_RESPONSE") {
+      planner = step;
+    }
+    break;
+  }
+  if (planner === undefined || latestActivity === undefined) return false;
+  const normalizedStatus = planner.status?.trim().toUpperCase();
+  if (
+    normalizedStatus === "CANCELED" ||
+    normalizedStatus === "CANCELLED" ||
+    normalizedStatus === "ERROR" ||
+    normalizedStatus === "FAILED"
+  ) {
+    return false;
+  }
+  const activeToolCalls = (planner.tool_calls ?? []).filter((call) => call.name !== "swarm_wait");
+  if (activeToolCalls.length === 0) return false;
+  return (
+    isFreshTranscriptStep(latestActivity, nowMillis, ANTIGRAVITY_PENDING_COMPACTION_WINDOW_MS) ||
+    isFreshTranscriptStep(planner, nowMillis, ANTIGRAVITY_PENDING_COMPACTION_WINDOW_MS)
+  );
+}
+
+// True while `agy` has an unread inbox wake, a trailing `SYSTEM_MESSAGE`, an active
+// `CHECKPOINT` / tool-calling `PLANNER_RESPONSE`, or a fresh transient `API error` retry.
 export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingReply")(
   function* (input: { readonly profileDirectory: string; readonly sessionId: string }) {
     if (!NATIVE_ID.test(input.sessionId)) return false;
@@ -1962,8 +2023,9 @@ export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingRepl
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
       if (profileRoot === undefined) return false;
       if (await hasUnreadWakingInboxMessage(profileRoot, input.sessionId)) return true;
-      const lastStep = await readLastTranscriptLine(profileRoot, input.sessionId);
-      if (lastStep === undefined) return false;
+      const steps = await readTranscriptTailSteps(profileRoot, input.sessionId);
+      const lastStep = steps?.at(-1);
+      if (lastStep === undefined || steps === undefined) return false;
       if (lastStep.type === "SYSTEM_MESSAGE") {
         return (
           lastStep.content === undefined ||
@@ -1971,7 +2033,11 @@ export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingRepl
           !lastStep.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
         );
       }
-      return isAntigravityPendingApiRetryStep(lastStep, nowMillis);
+      if (lastStep.type === "CHECKPOINT") {
+        return isFreshTranscriptStep(lastStep, nowMillis, ANTIGRAVITY_PENDING_COMPACTION_WINDOW_MS);
+      }
+      if (isAntigravityPendingApiRetryStep(lastStep, nowMillis)) return true;
+      return hasPendingPlannerToolFollowUp(steps, nowMillis);
     };
     return yield* Effect.tryPromise({
       try: read,

@@ -14573,6 +14573,7 @@
   "b6c1b8ce67a8b0de": "Czat grupowy",
   "91bbeafdb84a419a": "Niezależne",
   "63c2fafcf84e577b": "Wył. (jedna runda)",
+  "8d194019962076c7": "Zlecenia AI używają tej konfiguracji",
   "4b6e9dc2ac14de1a": "Autopilot gotowy",
   "80086ed7cbcfd30d": "Udostępnione wiadomości",
   "707c33514f122147": ["Każdy model zużywa Twój limit i korzysta z osobnego drzewa roboczego od commitu", " ", { "i": 1, "v": "v" }, ". Dołącz niezatwierdzone zmiany, by je udostępnić."],

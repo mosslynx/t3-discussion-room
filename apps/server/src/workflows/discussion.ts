@@ -639,7 +639,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               items.push(parts.join(", "));
             }
             const dispatchHint =
-              "`t3_discussion_implement` continues the latest active linked implementation thread or starts one if none is linked. Pass `createNew: true` to start another. Choose `member` (name or index) or `modelSelection` to select who runs it. Enable `stageReview: true` only when the user asks for automatic stage review.";
+              "`t3_discussion_implement` continues the latest active linked implementation thread or starts one if none is linked. Pass `createNew: true` to start another. Choose `member` (name or index) or `modelSelection` to select who runs it. Enable `stageReview: true` only when the user asks for automatic stage review (optional `followUps` 0-50 and `autoSummarize`; inherits the room's auto follow-up setting by default).";
             return [
               `Discussion context: runId=${jsonText(run.runId)}.`,
               `Active members: ${members.join(", ")}.`,

@@ -8847,6 +8847,8 @@
   "3ba6b92d6c934601": "Auto-summarize",
   "cb2da7d1ae8f28ed": "Summarize each round automatically when replies finish.",
   "41a05c471c3505c3": "Available when follow-up rounds are enabled.",
+  "2923b08c8a9438c7": "Поручения ИИ используют эту конфигурацию",
+  "62f5f387d48452fd": "Применять эту настройку дополнительных сообщений и сводки, когда ИИ запускает проверки этапов.",
   "138037ab9c398850": ["Include prior rounds (", ["count"], ")"],
   "2857d1a6be6bcc7f": "Share earlier main-room rounds with each member.",
   "d6e5337d57f34cdf": "Each member replies independently without seeing other answers.",

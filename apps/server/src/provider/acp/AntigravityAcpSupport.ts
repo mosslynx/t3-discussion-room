@@ -324,6 +324,8 @@ function resolveAntigravityModel(input: {
     : legacyAntigravityFamily(listed, input.defaultModel);
 }
 
+const ANTIGRAVITY_EMPTY_MODEL_CATALOG_RETRY_DELAYS_MS = [800, 1_600] as const;
+
 /** Never replace a saved selection with the default returned by a cold resume. */
 export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpModelSelection")(
   function* <E>(input: {
@@ -334,8 +336,9 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
     readonly model: string | null | undefined;
     readonly defaultModel?: string | undefined;
     readonly mapError: (cause: EffectAcpErrors.AcpError) => E;
+    readonly emptyCatalogRetryDelaysMs?: ReadonlyArray<number>;
   }): Effect.fn.Return<string | undefined, E> {
-    const configOptions = yield* input.runtime.getConfigOptions;
+    let configOptions = yield* input.runtime.getConfigOptions;
     const modelConfig = configOptions.find((option) => option.id === "model");
     const current = modelConfig?.type === "select" ? modelConfig.currentValue : undefined;
     const resolved = resolveAntigravityModel({
@@ -344,17 +347,48 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
       defaultModel: input.defaultModel,
     });
     if (resolved === undefined) return current;
-    const listed = antigravityModelOptions(configOptions).map((option) => option.value);
-    const unlisted = !listed.includes(resolved);
-    yield* input.runtime
-      .setConfigOption("model", resolved, {
-        // A live session keeps the list it opened with, so agy decides on models added since.
-        allowUnlistedValue: unlisted,
-        // agy can advertise a current model it has not bound yet, and then fails the first prompt.
-        resendCurrentValue: true,
-      })
-      .pipe(Effect.mapError(input.mapError));
-    return unlisted ? (legacyAntigravityFamily(listed, resolved) ?? resolved) : resolved;
+    const retryDelays =
+      input.emptyCatalogRetryDelaysMs ?? ANTIGRAVITY_EMPTY_MODEL_CATALOG_RETRY_DELAYS_MS;
+    let attempt = 0;
+    while (true) {
+      const listed = antigravityModelOptions(configOptions).map((option) => option.value);
+      const unlisted = !listed.includes(resolved);
+      const attemptResult = yield* Effect.result(
+        input.runtime.setConfigOption("model", resolved, {
+          // A live session keeps the list it opened with, so agy decides on models added since.
+          allowUnlistedValue: unlisted,
+          // agy can advertise a current model it has not bound yet, and then fails the first prompt.
+          resendCurrentValue: true,
+        }),
+      );
+      if (attemptResult._tag === "Success") {
+        return unlisted ? (legacyAntigravityFamily(listed, resolved) ?? resolved) : resolved;
+      }
+      const error = attemptResult.failure;
+      const catalogWasEmpty = listed.length === 0;
+      const isInvalidParams = error._tag === "AcpRequestError" && error.code === -32602;
+      if (catalogWasEmpty && isInvalidParams) {
+        if (attempt < retryDelays.length) {
+          const delayMs = retryDelays[attempt]!;
+          attempt += 1;
+          if (delayMs > 0) {
+            yield* Effect.sleep(`${delayMs} millis`);
+          }
+          configOptions = yield* input.runtime.getConfigOptions;
+          continue;
+        }
+        return yield* Effect.fail(
+          input.mapError(
+            new EffectAcpErrors.AcpTransportError({
+              detail:
+                "Antigravity could not load available models from Google (transient upstream network or gateway error). Retry in a moment.",
+              cause: error,
+            }),
+          ),
+        );
+      }
+      return yield* Effect.fail(input.mapError(error));
+    }
   },
 );
 

@@ -20,6 +20,7 @@ import {
   DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS,
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+  resolveEffectiveDiscussionAiStageReviewDefaults,
   type DiscussionAutopilotImplementerConfig,
   type DiscussionAutopilotRecord,
   type DiscussionAutopilotResumePreflightResult,
@@ -279,9 +280,21 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   const [inheritMemberMemoryOverride, setInheritMemberMemoryOverride] = useState<boolean | null>(
     seedImplementer ? seedImplementer.inheritMemberMemory : null,
   );
-  const [followUps, setFollowUps] = useState<DiscussionStageReviewFollowUps>(
-    seedImplementer?.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  const inheritedStageReviewDefaults = resolveEffectiveDiscussionAiStageReviewDefaults(
+    props.steps,
+    props.discussionInput?.chat,
   );
+  const [followUps, setFollowUps] = useState<DiscussionStageReviewFollowUps>(
+    () =>
+      seedImplementer?.followUps ??
+      (inheritedStageReviewDefaults.enabled ? inheritedStageReviewDefaults.followUps : undefined) ??
+      DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  );
+  const followUpOptions: ReadonlyArray<DiscussionStageReviewFollowUps> = (
+    DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS as ReadonlyArray<number>
+  ).includes(followUps)
+    ? DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS
+    : [...DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS, followUps];
   const [useSwarm, setUseSwarm] = useState(seedImplementer?.useSwarm === true);
   const [pauseAfterStagePass, setPauseAfterStagePass] = useState(
     seed?.pauseAfterStagePass ?? false,
@@ -1447,7 +1460,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                     aria-label={gt`Discussion follow-ups`}
                     className="inline-flex items-center rounded-lg bg-muted/50 p-0.5 text-xs"
                   >
-                    {DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS.map((preset) => (
+                    {followUpOptions.map((preset) => (
                       <button
                         key={preset}
                         type="button"

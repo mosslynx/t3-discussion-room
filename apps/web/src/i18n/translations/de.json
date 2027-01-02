@@ -13991,6 +13991,7 @@
   "b6c1b8ce67a8b0de": "Gruppenchat",
   "91bbeafdb84a419a": "Unabhängig",
   "63c2fafcf84e577b": "Aus (einzelne Runde)",
+  "8d194019962076c7": "KI-Beauftragungen nutzen diese Konfiguration",
   "4b6e9dc2ac14de1a": "Autopilot bereit",
   "80086ed7cbcfd30d": "Geteilte Nachrichten",
   "707c33514f122147": ["Jedes Modell verbraucht Kontingent und hat einen eigenen Worktree ab Commit", " ", { "i": 1, "v": "v" }, ". Hänge noch nicht eingecheckte Änderungen an, um sie zu teilen."],

@@ -73,6 +73,7 @@ import {
   type DiscussionMemberLatestThread,
   type DiscussionTurnIndexEntry,
   type DiscussionVisibility,
+  discussionAiFollowUpConfigStep,
   discussionAudienceOf,
   discussionAutopilotStep,
   DiscussionImplementationLink,
@@ -115,6 +116,7 @@ import {
   resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
   resolveDiscussionStageReviews,
+  resolveEffectiveDiscussionAiStageReviewDefaults,
   type WorkflowRunProgress,
   type WorkflowRunsUpdate,
   type WorkflowStepStatus,
@@ -391,6 +393,7 @@ const StageReviewAutoReviseIntent = Schema.Struct({
   stage: Schema.String,
   focus: Schema.optionalKey(Schema.String),
   followUps: Schema.Number,
+  autoSummarize: Schema.optionalKey(Schema.Boolean),
   snapshotOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
   verdict: Schema.optionalKey(DiscussionStageVerdict),
   expectedPauseRule: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -6902,6 +6905,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   stage: intent.stage,
                   ...(intent.focus === undefined ? {} : { focus: intent.focus }),
                   followUps: intent.followUps,
+                  ...(intent.autoSummarize === undefined
+                    ? {}
+                    : { autoSummarize: intent.autoSummarize }),
                   maxAutoRevisions: intent.maxAutoRevisions,
                   autoRevisionCount: intent.autoRevisionIndex,
                   discussionExecutionId: intent.discussionExecutionId,
@@ -9545,6 +9551,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             stage: current.stage,
             ...(current.focus === undefined ? {} : { focus: current.focus }),
             followUps: current.followUps,
+            ...(current.autoSummarize === undefined
+              ? {}
+              : { autoSummarize: current.autoSummarize }),
             ...(current.snapshotOid === undefined ? {} : { snapshotOid: current.snapshotOid }),
             verdict,
             idempotencyKey,
@@ -11151,13 +11160,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                       }
                     : {}),
                 };
+                const shouldAutoSummarize =
+                  requiresVerdict || (automatic && (activeRecord.autoSummarize ?? true));
                 const reviewMessage: DiscussionMessage = {
                   question,
                   visibility: "public",
                   recipients: activeMembers,
                   automatic,
                   ...(automatic ? { followUps: activeRecord.followUps } : {}),
-                  ...(automatic || requiresVerdict ? { autoSummarize: true } : {}),
+                  ...(shouldAutoSummarize ? { autoSummarize: true } : {}),
                   quotes: [],
                   models,
                   runtimeMode,
@@ -11788,6 +11799,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     followUps:
                       currentIntent.stageReview.followUps ??
                       DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+                    ...(currentIntent.stageReview.autoSummarize === undefined
+                      ? {}
+                      : { autoSummarize: currentIntent.stageReview.autoSummarize }),
                     ...(effectiveMaxAuto > 0
                       ? {
                           maxAutoRevisions:
@@ -16122,7 +16136,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             recipients: activeMembers,
             automatic,
             ...(automatic ? { followUps: precheck.source.followUps } : {}),
-            ...(automatic ? { autoSummarize: true } : {}),
+            ...(automatic && (precheck.source.autoSummarize ?? true)
+              ? { autoSummarize: true }
+              : {}),
             quotes: [],
             models,
             runtimeMode,
@@ -16149,6 +16165,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             stage,
             ...(precheck.source.focus === undefined ? {} : { focus: precheck.source.focus }),
             followUps: precheck.source.followUps,
+            ...(precheck.source.autoSummarize === undefined
+              ? {}
+              : { autoSummarize: precheck.source.autoSummarize }),
             discussionExecutionId: executionId,
             preparedTurn: targetTurn,
             preparedBranch: verified.branch,
@@ -18012,6 +18031,30 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           },
         );
       }
+      if (action._tag === "setAiFollowUpConfig") {
+        if (row.status === "paused")
+          return yield* new WorkflowInputError({
+            problem: "Resume this discussion before changing follow-up options.",
+          });
+        const stepRows = yield* store.steps(runId);
+        const decodedSteps = stepRows.map(({ name, status, result_json }) => ({
+          name,
+          status,
+          result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+        }));
+        const { latestUserGroupTurn, nextStepSeq } =
+          resolveEffectiveDiscussionAiStageReviewDefaults(decodedSteps, input.chat);
+        return yield* store.recordDiscussionChange(
+          runId,
+          discussionAiFollowUpConfigStep(nextStepSeq),
+          {
+            enabled: action.enabled,
+            ...(action.followUps === undefined ? {} : { followUps: action.followUps }),
+            ...(action.autoSummarize === undefined ? {} : { autoSummarize: action.autoSummarize }),
+            afterTurn: latestUserGroupTurn,
+          },
+        );
+      }
       if (action._tag === "setMemberModel") {
         if (row.status === "paused")
           return yield* new WorkflowInputError({
@@ -19123,6 +19166,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                         : { focus: input.stageReview.focus }),
                       followUps:
                         input.stageReview.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+                      ...(input.stageReview.autoSummarize === undefined
+                        ? {}
+                        : { autoSummarize: input.stageReview.autoSummarize }),
                       ...(effectiveMaxAuto > 0
                         ? {
                             maxAutoRevisions:

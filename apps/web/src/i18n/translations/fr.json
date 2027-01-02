@@ -13798,6 +13798,7 @@
   "b6c1b8ce67a8b0de": "Discussion groupée",
   "91bbeafdb84a419a": "Indépendant",
   "63c2fafcf84e577b": "Désactivé (un seul tour)",
+  "8d194019962076c7": "Les envois de l’IA utilisent cette configuration",
   "4b6e9dc2ac14de1a": "Autopilot prêt",
   "80086ed7cbcfd30d": "Messages partagés",
   "707c33514f122147": ["Chaque modèle consomme votre quota et utilise un arbre de travail distinct à partir du commit", " ", { "i": 1, "v": "v" }, ". Joignez les modifications non validées pour les partager."],

@@ -21,6 +21,7 @@ import {
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
   resolveActiveDiscussionStageReview,
+  resolveEffectiveDiscussionAiStageReviewDefaults,
   type DiscussionHistoryMeta,
   type DiscussionInput,
   type DiscussionStageReviewFollowUps,
@@ -287,9 +288,23 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const [stageReviewEnabled, setStageReviewEnabled] = useState(false);
   const [stageName, setStageName] = useState(() => props.request.initialStageName?.trim() ?? "");
   const [stageFocus, setStageFocus] = useState("");
-  const [stageFollowUps, setStageFollowUps] = useState<DiscussionStageReviewFollowUps>(
-    DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  const inheritedStageReviewDefaults = resolveEffectiveDiscussionAiStageReviewDefaults(
+    props.steps,
+    props.discussionInput.chat,
   );
+  const [stageFollowUps, setStageFollowUps] = useState<DiscussionStageReviewFollowUps>(
+    () =>
+      (inheritedStageReviewDefaults.enabled ? inheritedStageReviewDefaults.followUps : undefined) ??
+      DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  );
+  const [stageAutoSummarize] = useState<boolean | undefined>(() =>
+    inheritedStageReviewDefaults.enabled ? inheritedStageReviewDefaults.autoSummarize : undefined,
+  );
+  const stageFollowUpOptions: ReadonlyArray<DiscussionStageReviewFollowUps> = (
+    STAGE_REVIEW_FOLLOW_UP_PRESETS as ReadonlyArray<number>
+  ).includes(stageFollowUps)
+    ? STAGE_REVIEW_FOLLOW_UP_PRESETS
+    : [...STAGE_REVIEW_FOLLOW_UP_PRESETS, stageFollowUps];
   const [stageMaxAutoRevisions, setStageMaxAutoRevisions] =
     useState<DiscussionStageReviewMaxAutoRevisions>(0);
   const [brief, setBrief] = useState(initialBriefState.brief);
@@ -575,6 +590,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
           ...(stageName.trim() ? { stage: stageName.trim() } : {}),
           ...(stageFocus.trim() ? { focus: stageFocus.trim() } : {}),
           followUps: stageFollowUps,
+          ...(stageAutoSummarize === undefined ? {} : { autoSummarize: stageAutoSummarize }),
           ...(supportsDiscussionStageAutoRevise && stageMaxAutoRevisions > 0
             ? { maxAutoRevisions: stageMaxAutoRevisions }
             : {}),
@@ -1499,7 +1515,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                         aria-label={gt`Discussion follow-ups`}
                         className="inline-flex items-center rounded-lg bg-muted/50 p-0.5 text-xs"
                       >
-                        {STAGE_REVIEW_FOLLOW_UP_PRESETS.map((preset) => (
+                        {stageFollowUpOptions.map((preset) => (
                           <button
                             key={preset}
                             type="button"

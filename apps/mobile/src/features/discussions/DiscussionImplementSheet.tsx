@@ -66,6 +66,7 @@ export interface DiscussionImplementDraft {
   readonly stageName: string;
   readonly stageFocus: string;
   readonly stageFollowUps: DiscussionStageReviewFollowUps;
+  readonly stageAutoSummarize?: boolean | undefined;
   readonly stageMaxAutoRevisions: DiscussionStageReviewMaxAutoRevisions;
   readonly resolveStageReviewId: string | null;
   readonly brief: string;
@@ -797,8 +798,13 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
                 />
                 <View className="flex-row items-center justify-between gap-2">
                   <Text className="text-2xs text-foreground-muted">{gt`Discussion follow-ups`}</Text>
-                  <View className="flex-row items-center gap-1">
-                    {STAGE_REVIEW_FOLLOW_UP_PRESETS.map((preset) => {
+                  <View className="flex-row flex-wrap items-center justify-end gap-1">
+                    {((STAGE_REVIEW_FOLLOW_UP_PRESETS as ReadonlyArray<number>).includes(
+                      draft.stageFollowUps,
+                    )
+                      ? STAGE_REVIEW_FOLLOW_UP_PRESETS
+                      : [...STAGE_REVIEW_FOLLOW_UP_PRESETS, draft.stageFollowUps]
+                    ).map((preset) => {
                       const selected = draft.stageFollowUps === preset;
                       return (
                         <Pressable

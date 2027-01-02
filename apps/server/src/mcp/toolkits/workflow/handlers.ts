@@ -14,6 +14,7 @@ import {
   resolveDiscussionMemberModels,
   resolveDiscussionRoster,
   resolveDiscussionStageReviews,
+  resolveEffectiveDiscussionAiStageReviewDefaults,
   type DiscussionImplementationLink,
   type DiscussionStageReviewFollowUps,
   type WorkflowStartDiscussionImplementationInput,
@@ -422,19 +423,31 @@ export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
                   review.threadId === continueTarget.threadId,
               );
         const resolveStageReviewId = awaitingReview?.reviewId;
-        const previousFollowUps =
+        const aiReviewDefaults = resolveEffectiveDiscussionAiStageReviewDefaults(
+          steps,
+          discussion.chat,
+        );
+        const previousReview =
           (continueTarget !== null
-            ? stageReviews.findLast((item) => item.threadId === continueTarget.threadId)?.followUps
-            : undefined) ?? stageReviews.at(-1)?.followUps;
+            ? stageReviews.findLast((item) => item.threadId === continueTarget.threadId)
+            : undefined) ?? stageReviews.at(-1);
         const inheritedFollowUps: DiscussionStageReviewFollowUps =
-          previousFollowUps === 0 || previousFollowUps === 2 || previousFollowUps === 4
-            ? previousFollowUps
-            : DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS;
+          (aiReviewDefaults.enabled ? aiReviewDefaults.followUps : undefined) ??
+          previousReview?.followUps ??
+          DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS;
+        const resolvedFollowUps = input.followUps ?? inheritedFollowUps;
+        const inheritedAutoSummarize =
+          (aiReviewDefaults.enabled ? aiReviewDefaults.autoSummarize : undefined) ??
+          previousReview?.autoSummarize;
+        const resolvedAutoSummarize = input.autoSummarize ?? inheritedAutoSummarize;
         const stageReview = wantStageReview
           ? {
               ...(input.stage === undefined ? {} : { stage: input.stage }),
               ...(input.focus === undefined ? {} : { focus: input.focus }),
-              followUps: input.followUps ?? inheritedFollowUps,
+              followUps: resolvedFollowUps,
+              ...(resolvedAutoSummarize === undefined
+                ? {}
+                : { autoSummarize: resolvedAutoSummarize }),
               maxAutoRevisions: 0 as const,
             }
           : undefined;

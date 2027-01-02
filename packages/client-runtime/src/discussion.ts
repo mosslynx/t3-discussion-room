@@ -47,6 +47,7 @@ import {
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
   DISCUSSION_WORKFLOW,
+  DiscussionAiFollowUpConfigChange,
   DiscussionAutopilotImplementerConfig,
   DiscussionAutopilotPauseRule,
   DiscussionAutopilotPhase,
@@ -63,6 +64,7 @@ import {
   MAX_DISCUSSION_FOLLOW_UPS,
   MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS,
   MIN_DISCUSSION_FOLLOW_UPS,
+  discussionAiFollowUpConfigStep,
   discussionAudienceOf,
   discussionAutopilotStep,
   discussionDeliveryStep,
@@ -82,6 +84,7 @@ import {
   isDiscussionValidReplyText,
   nextDiscussionAutopilotSeq,
   resolveActiveDiscussionStageReview,
+  resolveDiscussionAiFollowUpConfig,
   resolveDiscussionAutopilot,
   resolveDiscussionAutopilotWithSeq,
   resolveDiscussionImplementationThreads,
@@ -92,6 +95,7 @@ import {
   resolveDiscussionStageReviewForThread,
   resolveDiscussionStageReviews,
   resolveDiscussionTurnDeliveries,
+  resolveEffectiveDiscussionAiStageReviewDefaults,
   type DiscussionAutopilotBindingChangeField,
   type DiscussionAutopilotResumePreflightResult,
   type DiscussionAutopilotResumeUnrecoverableReason,
@@ -6921,6 +6925,7 @@ export {
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
+  DiscussionAiFollowUpConfigChange,
   DiscussionAutopilotImplementerConfig,
   DiscussionAutopilotPauseRule,
   DiscussionAutopilotPhase,
@@ -6932,6 +6937,7 @@ export {
   DiscussionPlanVerdictDecision,
   DiscussionStageReviewActionKind,
   MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS,
+  discussionAiFollowUpConfigStep,
   discussionAutopilotStep,
   discussionDeliveryStep,
   indexDiscussionStageReviews,
@@ -6942,6 +6948,7 @@ export {
   isDiscussionValidReplyText,
   nextDiscussionAutopilotSeq,
   resolveActiveDiscussionStageReview,
+  resolveDiscussionAiFollowUpConfig,
   resolveDiscussionAutopilot,
   resolveDiscussionAutopilotWithSeq,
   resolveDiscussionStageReviewByTurn,
@@ -6950,6 +6957,7 @@ export {
   isDiscussionStageReviewSuperseded,
   resolveDiscussionMemberDelivery,
   resolveDiscussionTurnDeliveries,
+  resolveEffectiveDiscussionAiStageReviewDefaults,
   type DiscussionAutopilotBindingChangeField,
   type DiscussionAutopilotResumePreflightResult,
   type DiscussionAutopilotResumeUnrecoverableReason,
@@ -7828,7 +7836,9 @@ export function resolveDiscussionStageReviewRearmPlan(input: {
   const resolve = input.resolve ?? mSource;
   const stage = formatDiscussionStageReviewStage(record.stage, resolve);
   const followUps: DiscussionStageReviewFollowUps =
-    record.followUps === 0 || record.followUps === 2 || record.followUps === 4
+    Number.isSafeInteger(record.followUps) &&
+    record.followUps >= 0 &&
+    record.followUps <= MAX_DISCUSSION_FOLLOW_UPS
       ? record.followUps
       : DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS;
   const maxAutoRevisions: DiscussionStageReviewMaxAutoRevisions | undefined =
@@ -7845,6 +7855,7 @@ export function resolveDiscussionStageReviewRearmPlan(input: {
     ...(!isDefaultDiscussionStageReviewStage(record.stage) ? { stage: record.stage.trim() } : {}),
     ...(record.focus !== undefined ? { focus: record.focus } : {}),
     followUps,
+    ...(record.autoSummarize === undefined ? {} : { autoSummarize: record.autoSummarize }),
     ...(maxAutoRevisions !== undefined ? { maxAutoRevisions } : {}),
   };
 

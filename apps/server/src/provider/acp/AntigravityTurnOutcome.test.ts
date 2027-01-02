@@ -160,6 +160,9 @@ const NETWORK_BANNER_EOF_ERROR = Buffer.from(
 const REQUEST_EOF_ERROR = Buffer.from(
   'API error (attempt 1): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF2&419c72e6-5854-4d01-8691-a181bc37a8e0-1',
 );
+const REQUEST_BAD_GATEWAY_ERROR = Buffer.from(
+  'Agent execution terminated due to error.\u0012\u0081\u0001agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": Bad Gateway\u001a\u0090\ragent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": Bad Gateway\n(1) attached stack trace',
+);
 const STREAM_UNEXPECTED_EOF_ERROR = Buffer.from(
   "API error (attempt 1): stream reading error: unexpected EOF2'778b0295-6b4e-4b03-b65f-932f3d10dc43-72",
 );
@@ -397,6 +400,7 @@ describe("watchAntigravityPromptOutcome", () => {
       for (const error of [
         NETWORK_BANNER_EOF_ERROR,
         REQUEST_EOF_ERROR,
+        REQUEST_BAD_GATEWAY_ERROR,
         STREAM_UNEXPECTED_EOF_ERROR,
       ]) {
         assert.deepEqual(

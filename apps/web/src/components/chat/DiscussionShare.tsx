@@ -159,7 +159,7 @@ function FollowUpCustomControl({
   readonly onDraftTextChange: (next: string | null) => void;
   readonly disabled: boolean;
   readonly onSelect: (count: number) => void;
-  readonly onSubmit?: () => void;
+  readonly onSubmit?: (committedFollowUps?: number) => void;
 }) {
   const gt = useGT();
   const canonical = clampDiscussionFollowUps(followUps);
@@ -175,7 +175,7 @@ function FollowUpCustomControl({
       onSelect(parsed);
     }
     if (closeAfter) {
-      onSubmit?.();
+      onSubmit?.(parsed ?? undefined);
     }
   };
 
@@ -392,6 +392,9 @@ export function DiscussionModeBar({
   onOpenAutopilot,
   t3Tools = false,
   onT3ToolsChange,
+  aiFollowUpInherit,
+  onAiFollowUpInheritChange,
+  onFollowUpPopoverClose,
 }: {
   readonly audience: Audience;
   readonly members: Members;
@@ -416,6 +419,22 @@ export function DiscussionModeBar({
   readonly onOpenAutopilot?: (() => void) | undefined;
   readonly t3Tools?: boolean | undefined;
   readonly onT3ToolsChange?: ((value: boolean) => void) | undefined;
+  readonly aiFollowUpInherit?: boolean | undefined;
+  readonly onAiFollowUpInheritChange?:
+    | ((
+        value: boolean,
+        override?: {
+          readonly followUps?: number | undefined;
+          readonly response?: "normal" | "free" | undefined;
+        },
+      ) => void)
+    | undefined;
+  readonly onFollowUpPopoverClose?:
+    | ((override?: {
+        readonly followUps?: number | undefined;
+        readonly response?: "normal" | "free" | undefined;
+      }) => void)
+    | undefined;
 }) {
   const gt = useGT();
   const [followUpOpen, setFollowUpOpen] = useState(false);
@@ -426,14 +445,23 @@ export function DiscussionModeBar({
     if (customDraft !== null) setCustomDraft(null);
   }
   const handleFollowUpOpenChange = (nextOpen: boolean) => {
+    let committedFollowUps: number | undefined;
     if (!nextOpen && customDraft !== null) {
       const parsed = parseDiscussionFollowUpsInput(customDraft);
       if (parsed !== null) {
         onSelectFollowUps(parsed);
+        committedFollowUps = parsed;
       }
       setCustomDraft(null);
     }
     setFollowUpOpen(nextOpen);
+    if (!nextOpen) {
+      onFollowUpPopoverClose?.(
+        committedFollowUps !== undefined
+          ? { followUps: committedFollowUps, response: "free" }
+          : undefined,
+      );
+    }
   };
   const multiMemberDisabledReason = !canUseMultiMemberModes
     ? gt`Needs at least 2 active members`
@@ -610,6 +638,7 @@ export function DiscussionModeBar({
                     setCustomDraft(null);
                     onDisableAutoFollowUp();
                     setFollowUpOpen(false);
+                    onFollowUpPopoverClose?.({ response: "normal" });
                   }}
                 >
                   <span>
@@ -643,20 +672,57 @@ export function DiscussionModeBar({
                   onDraftTextChange={setCustomDraft}
                   disabled={disabled}
                   onSelect={onSelectFollowUps}
-                  onSubmit={() => setFollowUpOpen(false)}
+                  onSubmit={(committedFollowUps) => {
+                    setFollowUpOpen(false);
+                    onFollowUpPopoverClose?.(
+                      committedFollowUps !== undefined
+                        ? { followUps: committedFollowUps, response: "free" }
+                        : undefined,
+                    );
+                  }}
                 />
-                {response === "free" ? (
-                  <div className="mt-1 border-t border-border/60 pt-1.5">
-                    <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground">
-                      <Checkbox
-                        checked={autoSummarize}
-                        disabled={disabled}
-                        onCheckedChange={(checked) => onAutoSummarizeChange(checked === true)}
-                      />
-                      <span>
-                        <T>Auto-summarize when done</T>
-                      </span>
-                    </label>
+                {response === "free" || onAiFollowUpInheritChange ? (
+                  <div className="mt-1 grid gap-0.5 border-t border-border/60 pt-1.5">
+                    {response === "free" ? (
+                      <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground">
+                        <Checkbox
+                          checked={autoSummarize}
+                          disabled={disabled}
+                          onCheckedChange={(checked) => onAutoSummarizeChange(checked === true)}
+                        />
+                        <span>
+                          <T>Auto-summarize when done</T>
+                        </span>
+                      </label>
+                    ) : null}
+                    {onAiFollowUpInheritChange ? (
+                      <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground">
+                        <Checkbox
+                          checked={aiFollowUpInherit ?? true}
+                          disabled={disabled}
+                          onCheckedChange={(checked) => {
+                            let committedFollowUps: number | undefined;
+                            if (customDraft !== null) {
+                              const parsed = parseDiscussionFollowUpsInput(customDraft);
+                              setCustomDraft(null);
+                              if (parsed !== null) {
+                                onSelectFollowUps(parsed);
+                                committedFollowUps = parsed;
+                              }
+                            }
+                            onAiFollowUpInheritChange(
+                              checked === true,
+                              committedFollowUps !== undefined
+                                ? { followUps: committedFollowUps, response: "free" }
+                                : undefined,
+                            );
+                          }}
+                        />
+                        <span>
+                          <T>AI dispatches use this config</T>
+                        </span>
+                      </label>
+                    ) : null}
                   </div>
                 ) : null}
               </div>

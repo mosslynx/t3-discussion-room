@@ -971,6 +971,104 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           created_at: DateTime.formatIso(DateTime.subtract(now, { minutes: 3 })),
         });
         expect(yield* pending()).toBe(false);
+
+        const transcriptFile = path.join(
+          profile,
+          "antigravity-acp",
+          "brain",
+          ROOT,
+          ".system_generated",
+          "logs",
+          "transcript.jsonl",
+        );
+        const writeSteps = (steps: ReadonlyArray<Record<string, unknown>>) =>
+          fs.writeFileString(
+            transcriptFile,
+            `${steps.map((step) => JSON.stringify(step)).join("\n")}\n`,
+          );
+
+        // Fresh auto-compaction CHECKPOINT holds continuation turns open until PLANNER_RESPONSE arrives.
+        yield* writeSteps([
+          {
+            step_index: 5,
+            source: "SYSTEM",
+            type: "CHECKPOINT",
+            status: "DONE",
+            content: "# Resuming from a compaction\nYou are continuing work...",
+            created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 10 })),
+          },
+        ]);
+        expect(yield* pending()).toBe(true);
+
+        // Post-compaction PLANNER_RESPONSE with tool calls (and completed GENERIC results) stays pending until a turn-ending PLANNER_RESPONSE lands.
+        yield* writeSteps([
+          {
+            step_index: 5,
+            source: "SYSTEM",
+            type: "CHECKPOINT",
+            status: "DONE",
+            content: "# Resuming from a compaction",
+            created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 25 })),
+          },
+          {
+            step_index: 6,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            tool_calls: [{ name: "run_command", args: { CommandLine: '"git status"' } }],
+            created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 4 })),
+          },
+        ]);
+        expect(yield* pending()).toBe(true);
+
+        yield* writeSteps([
+          {
+            step_index: 6,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            tool_calls: [{ name: "run_command", args: { CommandLine: '"git status"' } }],
+            created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 8 })),
+          },
+          {
+            step_index: 7,
+            source: "MODEL",
+            type: "GENERIC",
+            status: "DONE",
+            content: "Command exited with code 0.",
+            created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 2 })),
+          },
+        ]);
+        expect(yield* pending()).toBe(true);
+
+        // Once the turn-ending PLANNER_RESPONSE (no tool_calls) arrives, nothing is pending.
+        yield* writeSteps([
+          {
+            step_index: 6,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            tool_calls: [{ name: "run_command", args: { CommandLine: '"git status"' } }],
+            created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 8 })),
+          },
+          {
+            step_index: 7,
+            source: "MODEL",
+            type: "GENERIC",
+            status: "DONE",
+            content: "Command exited with code 0.",
+            created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 3 })),
+          },
+          {
+            step_index: 8,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            content: "All checks passed.",
+            created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 1 })),
+          },
+        ]);
+        expect(yield* pending()).toBe(false);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 

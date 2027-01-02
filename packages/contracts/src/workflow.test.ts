@@ -37,6 +37,7 @@ import {
   WorkflowRunGetInput,
   WorkflowStartDiscussionImplementationInput,
   WorkflowStartDiscussionImplementationResult,
+  discussionAiFollowUpConfigStep,
   discussionAutopilotStep,
   discussionImplStep,
   discussionMemberModelStep,
@@ -53,6 +54,7 @@ import {
   nextDiscussionImplementationSeq,
   nextDiscussionStageReviewSeq,
   resolveActiveDiscussionStageReview,
+  resolveDiscussionAiFollowUpConfig,
   resolveDiscussionAutopilot,
   resolveDiscussionAutopilotWithSeq,
   resolveDiscussionImplementationThreads,
@@ -62,6 +64,7 @@ import {
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviewForThread,
   resolveDiscussionStageReviews,
+  resolveEffectiveDiscussionAiStageReviewDefaults,
 } from "./workflow.ts";
 
 const decodeAction = Schema.decodeSync(DiscussionAction);
@@ -597,15 +600,18 @@ describe("discussion implementation & review workflow contracts", () => {
     expect(interleaved.active).toEqual(review2Armed);
     expect(interleaved.latestByThread.get(t1)).toEqual(review2Armed);
 
-    // V1 followUps must be strictly 0 | 2 | 4, V2 maxAutoRevisions must be strictly 0 | 1 | 2 | 3,
-    // and standalone resolveStageReview only accepts "accepted".
+    // Stage review followUps accepts 0..50, autoSummarize is optional boolean,
+    // V2 maxAutoRevisions must be strictly 0 | 1 | 2 | 3, and standalone resolveStageReview only accepts "accepted".
     const decodeStageReq = Schema.decodeUnknownOption(DiscussionStageReviewRequest);
     expect(Option.isSome(decodeStageReq({ followUps: 0 }))).toBe(true);
+    expect(Option.isSome(decodeStageReq({ followUps: 1 }))).toBe(true);
     expect(Option.isSome(decodeStageReq({ followUps: 2 }))).toBe(true);
     expect(Option.isSome(decodeStageReq({ followUps: 4 }))).toBe(true);
-    expect(Option.isNone(decodeStageReq({ followUps: 1 }))).toBe(true);
-    expect(Option.isNone(decodeStageReq({ followUps: 3 }))).toBe(true);
-    expect(Option.isNone(decodeStageReq({ followUps: 50 }))).toBe(true);
+    expect(Option.isSome(decodeStageReq({ followUps: 20, autoSummarize: false }))).toBe(true);
+    expect(Option.isSome(decodeStageReq({ followUps: 50, autoSummarize: true }))).toBe(true);
+    expect(Option.isNone(decodeStageReq({ followUps: -1 }))).toBe(true);
+    expect(Option.isNone(decodeStageReq({ followUps: 51 }))).toBe(true);
+    expect(Option.isNone(decodeStageReq({ followUps: 1.5 }))).toBe(true);
     expect(Option.isSome(decodeStageReq({ maxAutoRevisions: 0 }))).toBe(true);
     expect(Option.isSome(decodeStageReq({ maxAutoRevisions: 1 }))).toBe(true);
     expect(Option.isSome(decodeStageReq({ maxAutoRevisions: 2 }))).toBe(true);
@@ -660,6 +666,99 @@ describe("discussion implementation & review workflow contracts", () => {
         }),
       ),
     ).toBe(true);
+
+    expect(
+      Option.isSome(
+        decodeActionOption({
+          runId: "run-1",
+          turn: 0,
+          action: {
+            _tag: "setAiFollowUpConfig",
+            enabled: true,
+            followUps: 20,
+            autoSummarize: false,
+          },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Option.isNone(
+        decodeActionOption({
+          runId: "run-1",
+          turn: 0,
+          action: {
+            _tag: "setAiFollowUpConfig",
+            enabled: true,
+            followUps: 51,
+          },
+        }),
+      ),
+    ).toBe(true);
+    const aiFollowUpSteps = [
+      {
+        name: discussionMessageStep(1),
+        status: "completed" as const,
+        result: {
+          visibility: "public",
+          recipients: [0, 1],
+          automatic: true,
+          followUps: 20,
+          quotes: [],
+          question: "Use 20 follow-ups",
+          models: [{ model: "gpt-5.4" }, { model: "claude-opus-4-6" }],
+        },
+      },
+      {
+        name: discussionAiFollowUpConfigStep(0),
+        status: "completed" as const,
+        result: {
+          enabled: true,
+          followUps: 15,
+          autoSummarize: true,
+          afterTurn: 1,
+        },
+      },
+    ];
+    expect(resolveDiscussionAiFollowUpConfig(aiFollowUpSteps)).toEqual({
+      enabled: true,
+      followUps: 15,
+      autoSummarize: true,
+      afterTurn: 1,
+      nextStepSeq: 1,
+    });
+    expect(resolveEffectiveDiscussionAiStageReviewDefaults(aiFollowUpSteps)).toEqual({
+      enabled: true,
+      followUps: 15,
+      autoSummarize: true,
+      latestUserGroupTurn: 1,
+      nextStepSeq: 1,
+    });
+    // A newer user group turn supersedes an older explicit ai-follow-up snapshot when enabled.
+    expect(
+      resolveEffectiveDiscussionAiStageReviewDefaults([
+        ...aiFollowUpSteps,
+        {
+          name: discussionMessageStep(2),
+          status: "completed" as const,
+          result: {
+            visibility: "public",
+            recipients: [0, 1],
+            automatic: true,
+            followUps: 12,
+            autoSummarize: true,
+            quotes: [],
+            question: "Use 12 follow-ups with summary",
+            models: [{ model: "gpt-5.4" }, { model: "claude-opus-4-6" }],
+          },
+        },
+      ]),
+    ).toEqual({
+      enabled: true,
+      followUps: 12,
+      autoSummarize: true,
+      latestUserGroupTurn: 2,
+      nextStepSeq: 1,
+    });
 
     expect(isDiscussionValidReplyText("Looks good")).toBe(true);
     expect(isDiscussionValidReplyText("   ")).toBe(false);

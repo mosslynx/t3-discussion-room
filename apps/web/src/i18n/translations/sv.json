@@ -13477,6 +13477,7 @@
   "b6c1b8ce67a8b0de": "Gruppchatt",
   "91bbeafdb84a419a": "Oberoende",
   "63c2fafcf84e577b": "Av (en runda)",
+  "8d194019962076c7": "AI-utskick använder denna konfiguration",
   "4b6e9dc2ac14de1a": "Autopilot förberedd",
   "80086ed7cbcfd30d": "Delade meddelanden",
   "707c33514f122147": ["Varje modell förbrukar din kvot och använder ett eget arbetsträd från commit", " ", { "i": 1, "v": "v" }, ". Bifoga ändringar som inte har checkats in för att dela dem."],

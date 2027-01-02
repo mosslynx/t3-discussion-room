@@ -13697,6 +13697,7 @@
   "b6c1b8ce67a8b0de": "Chat em grupo",
   "91bbeafdb84a419a": "Independente",
   "63c2fafcf84e577b": "Desativado (rodada única)",
+  "8d194019962076c7": "Despachos da IA usam esta configuração",
   "4b6e9dc2ac14de1a": "Autopilot pronto",
   "80086ed7cbcfd30d": "Mensagens compartilhadas",
   "707c33514f122147": ["Cada modelo consome sua cota e usa uma árvore de trabalho separada a partir do commit", " ", { "i": 1, "v": "v" }, ". Anexe as alterações sem commit para compartilhá-las."],

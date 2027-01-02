@@ -43,6 +43,10 @@ export interface DiscussionTurnOptionsSheetProps {
   readonly onChangeRuntimeMode: (mode: RuntimeMode) => void;
   readonly t3Tools?: boolean | undefined;
   readonly onChangeT3Tools?: ((enabled: boolean) => void) | undefined;
+  readonly aiFollowUpInherit?: boolean | undefined;
+  readonly onChangeAiFollowUpInherit?:
+    | ((enabled: boolean, committedFollowUps?: number) => void)
+    | undefined;
   readonly showSummaryModelRow?: boolean;
   readonly summaryModel?: ModelSelection | null;
   readonly serverConfig?: ServerConfig | null;
@@ -50,7 +54,7 @@ export interface DiscussionTurnOptionsSheetProps {
   readonly onEditSummaryModel?: () => void;
   readonly onClearSummaryModel?: () => void;
   readonly busy?: boolean;
-  readonly onClose: () => void;
+  readonly onClose: (committedFollowUps?: number) => void;
 }
 
 type TopLevelMode = "group" | "independent";
@@ -86,10 +90,16 @@ export function DiscussionTurnOptionsSheet(props: DiscussionTurnOptionsSheetProp
   };
 
   const handleClose = () => {
+    let committedFollowUps: number | undefined;
     if (customDraft !== null) {
-      commitCustomDraft(customDraft);
+      const parsed = parseDiscussionFollowUpsInput(customDraft);
+      setCustomDraft(null);
+      if (parsed !== null) {
+        applyFollowUps(parsed);
+        committedFollowUps = parsed;
+      }
     }
-    props.onClose();
+    props.onClose(committedFollowUps);
   };
 
   const canDecrement = !disabled && effectiveFollowUps > MIN_DISCUSSION_FOLLOW_UPS;
@@ -267,6 +277,28 @@ export function DiscussionTurnOptionsSheet(props: DiscussionTurnOptionsSheetProp
                       props.onChangeAutoSummarize(enabled);
                     }}
                   />
+                  {props.onChangeAiFollowUpInherit ? (
+                    <ListToggleRow
+                      icon="robot"
+                      label={gt`AI dispatches use this config`}
+                      description={gt`Apply this follow-up and summary setting when AI dispatches stage reviews.`}
+                      value={Boolean(props.aiFollowUpInherit)}
+                      disabled={disabled}
+                      onValueChange={(enabled) => {
+                        void Haptics.selectionAsync();
+                        let committedFollowUps: number | undefined;
+                        if (customDraft !== null) {
+                          const parsed = parseDiscussionFollowUpsInput(customDraft);
+                          setCustomDraft(null);
+                          if (parsed !== null) {
+                            applyFollowUps(parsed);
+                            committedFollowUps = parsed;
+                          }
+                        }
+                        props.onChangeAiFollowUpInherit?.(enabled, committedFollowUps);
+                      }}
+                    />
+                  ) : null}
                 </ListSection>
               </>
             ) : props.priorRoundCount > 0 ? (
